@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 
+use serde::{Deserialize, Serialize};
+
 use super::protocol::Fields;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AlbumKey {
     pub artist: String,
     pub title: String,
@@ -99,6 +101,36 @@ pub(super) fn playlist_tracks(fields: &Fields, albums: &[Album]) -> Vec<Playlist
             album: tag(tags, "Album").unwrap_or_default().into(),
             duration: duration(tags),
             key: keys.get(path).map(|key| (*key).clone()),
+        })
+        .collect()
+}
+
+pub struct QueueSong {
+    pub id: u32,
+    pub file: String,
+    pub title: String,
+    pub artist: String,
+    pub duration: f64,
+    pub key: Option<AlbumKey>,
+}
+
+pub(super) fn queue_songs(fields: &Fields, albums: &[Album]) -> Vec<QueueSong> {
+    let keys = albums
+        .iter()
+        .flat_map(|album| album.tracks.iter().map(|track| (&track.file, &album.key)))
+        .collect::<HashMap<_, _>>();
+    files(fields)
+        .filter_map(|(path, tags)| {
+            Some(QueueSong {
+                id: tag(tags, "Id")?.parse().ok()?,
+                file: path.clone(),
+                title: tag(tags, "Title")
+                    .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path))
+                    .into(),
+                artist: artists(tags),
+                duration: duration(tags),
+                key: keys.get(path).map(|key| (*key).clone()),
+            })
         })
         .collect()
 }

@@ -7,10 +7,10 @@ use super::{
     App, IconButton, NowPlayingBars, PlayButton, PlaylistData, View,
     albums::{Header, count_text, page_header},
     covers::CoverImage,
-    format_time, menu_item,
+    format_time, menu_item, queue,
 };
 use crate::{
-    mpd::{Action, AlbumKey, Playback, PlaylistPlay, PlaylistTrack},
+    mpd::{Action, AlbumKey, Playback, PlaylistPlay, PlaylistTrack, Source},
     theme::{self, icons as icon},
 };
 
@@ -28,9 +28,9 @@ pub(super) enum Dialog {
 }
 
 pub(super) struct Drag {
-    from: usize,
+    pub from: usize,
     /// Insertion point in the list as it was before the move: 0 is above the first row.
-    slot: usize,
+    pub slot: usize,
 }
 
 enum Pick {
@@ -53,13 +53,19 @@ struct Row {
 }
 
 /// The index the row must have afterwards for `playlistmove`, or `None` when it stays put.
-fn move_destination(from: usize, slot: usize) -> Option<usize> {
+pub(super) fn move_destination(from: usize, slot: usize) -> Option<usize> {
     let to = if slot > from { slot - 1 } else { slot };
     (to != from).then_some(to)
 }
 
 /// The insertion point nearest to the pointer, given where the first drawn row starts.
-fn slot_at(pointer_y: f32, first_top: f32, first_row: usize, pitch: f32, len: usize) -> usize {
+pub(super) fn slot_at(
+    pointer_y: f32,
+    first_top: f32,
+    first_row: usize,
+    pitch: f32,
+    len: usize,
+) -> usize {
     let slot = first_row as f32 + (pointer_y - first_top) / pitch;
     slot.round().clamp(0.0, len as f32) as usize
 }
@@ -133,6 +139,15 @@ impl App {
         if !self.model.playlists.contains(to) {
             return;
         }
+        if let Some(queue::Context {
+            source: Source::Playlist(name),
+            ..
+        }) = &mut self.state.context
+            && name == from
+        {
+            name.clone_from(to);
+            self.state_dirty = true;
+        }
         for view in self.history.iter_mut().chain([&mut self.view]) {
             if matches!(view, View::Playlist(name) if name == from) {
                 *view = View::Playlist(to.clone());
@@ -193,7 +208,7 @@ impl App {
         });
 
         ui.add_space(theme::PLAYER_GAP);
-        self.playlist_actions(ui, name, tracks.is_empty());
+        self.playlist_actions(ui, name, tracks);
         ui.add_space(theme::PLAYER_GAP);
         self.playlist_table(ui, name, tracks);
     }
@@ -235,12 +250,14 @@ impl App {
         }
     }
 
-    fn playlist_actions(&mut self, ui: &mut Ui, name: &str, empty: bool) {
+    fn playlist_actions(&mut self, ui: &mut Ui, name: &str, tracks: &[PlaylistTrack]) {
+        let keep = self.keep_files();
         ui.horizontal(|ui| {
-            let enabled = self.model.connected && !empty;
+            let enabled = self.model.connected && !tracks.is_empty();
             let play = |mode| Action::PlayPlaylist {
                 name: name.to_owned(),
                 mode,
+                keep: keep.clone(),
             };
             if ui
                 .add_enabled(
@@ -259,6 +276,12 @@ impl App {
                 .clicked()
             {
                 self.dispatch(play(PlaylistPlay::Shuffled));
+            }
+            if ui
+                .add_enabled(enabled, IconButton(icon::LIST_PLUS, "Add to queue", false))
+                .clicked()
+            {
+                self.play_next(tracks.iter().map(|track| track.file.clone()).collect());
             }
             let more = ui.add_enabled(
                 self.model.connected,
@@ -385,6 +408,7 @@ impl App {
             self.dispatch(Action::PlayPlaylist {
                 name: name.to_owned(),
                 mode: PlaylistPlay::From(index),
+                keep: self.keep_files(),
             });
         }
         self.finish_drag(ui, name, tracks);
@@ -432,10 +456,21 @@ impl App {
         if !self.model.connected {
             return;
         }
-        let mut pick = None;
+        let (mut pick, mut queue) = (None, false);
         row.context_menu(|ui| {
-            ui.menu_button("Add to playlist", |ui| pick = self.playlist_choices(ui));
+            if menu_item(ui, Some(icon::LIST_PLUS), "Add to queue", true).clicked() {
+                queue = true;
+                ui.close();
+            }
+            let label = (
+                theme::icon(icon::PLAYLIST, theme::OUTPUT_ICON_SIZE),
+                "Add to playlist",
+            );
+            ui.menu_button(label, |ui| pick = self.playlist_choices(ui));
         });
+        if queue {
+            self.play_next(vec![file.to_owned()]);
+        }
         self.apply_pick(pick, vec![file.to_owned()]);
     }
 

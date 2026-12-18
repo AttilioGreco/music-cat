@@ -47,6 +47,18 @@ Regole per tutto il codice di `crates/mcat-gui`. Spunti presi da FigCraft
   non nella risposta della riga (una riga può uscire dall'area visibile durante
   lo scroll automatico); il rilascio si legge dall'input del puntatore.
 
+## Coda e contesto
+
+- MPD ha una sola coda. La GUI ricorda da dove è partita la riproduzione
+  (album o playlist) come contesto: gli `Id` dei brani caricati, salvati in
+  `$XDG_STATE_HOME/music-cat/gui-state.json` (`MCAT_GUI_STATE_DIR` per
+  cambiarlo) insieme ai brani aggiunti a mano ("Add to queue") e allo stato del
+  pannello. A ogni aggiornamento della coda il contesto che non coincide più
+  (esclusi i brani manuali) viene scartato: la barra mostra "Playing from Queue".
+- "Add to queue" inserisce dopo il brano corrente e dopo i brani manuali ancora
+  in attesa; "Play" su un album/playlist sostituisce la coda e reinserisce i
+  brani manuali dopo il nuovo primo brano.
+
 ## Liste e immagini
 
 - Liste lunghe (brani, coda, playlist da 500+ voci): `ScrollArea::show_rows`,

@@ -37,6 +37,8 @@ pub struct Status {
     pub repeat: bool,
     pub elapsed: f64,
     pub duration: f64,
+    /// Queue position of the current song.
+    pub position: Option<usize>,
 }
 
 impl Status {
@@ -68,12 +70,14 @@ impl Status {
                 .and_then(seconds)
                 .or_else(|| seconds(time?.1))
                 .unwrap_or_default(),
+            position: field("song").and_then(|n| n.parse().ok()),
         }
     }
 }
 
 #[derive(Default)]
 pub struct Song {
+    pub id: Option<u32>,
     pub file: String,
     pub title: String,
     pub artist: String,
@@ -88,6 +92,7 @@ impl Song {
                 .and_then(|file| file.rsplit('/').next())
         });
         Self {
+            id: fields.values("Id").next().and_then(|id| id.parse().ok()),
             file: fields.values("file").next().unwrap_or_default().into(),
             title: title.unwrap_or_default().into(),
             artist: fields.values("Artist").collect::<Vec<_>>().join(", "),

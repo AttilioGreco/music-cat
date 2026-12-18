@@ -17,9 +17,10 @@ mod library;
 mod protocol;
 
 pub use cover::{Cover, SIZE as COVER_PIXELS};
-pub use library::{Album, AlbumKey, PlaylistTrack, Track};
+pub use library::{Album, AlbumKey, PlaylistTrack, QueueSong, Track};
 use protocol::{Connection, Error, Fields, Result, outputs, quote};
 pub use protocol::{Output, Playback, Song, Status};
+use serde::{Deserialize, Serialize};
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -123,9 +124,11 @@ pub enum Action {
     Output(u32),
     Discover,
     WatchPlaylist(String),
+    /// Replaces the queue; `keep` are the manually queued files to put back after the first song.
     PlayPlaylist {
         name: String,
         mode: PlaylistPlay,
+        keep: Vec<String>,
     },
     CreatePlaylist {
         name: String,
@@ -153,7 +156,26 @@ pub enum Action {
     QueueAlbum {
         key: AlbumKey,
         mode: AlbumQueue,
+        keep: Vec<String>,
     },
+    /// Inserts after the current song and the `pending` manually queued songs after it.
+    PlayNext {
+        files: Vec<String>,
+        pending: usize,
+    },
+    PlayId(u32),
+    DeleteIds(Vec<u32>),
+    MoveId {
+        id: u32,
+        to: usize,
+    },
+}
+
+/// What a playback context was started from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Source {
+    Album(AlbumKey),
+    Playlist(String),
 }
 
 pub enum PlaylistPlay {
@@ -165,7 +187,6 @@ pub enum PlaylistPlay {
 pub enum AlbumQueue {
     Play,
     PlayFrom(String),
-    Append,
 }
 
 pub enum Event {
@@ -175,6 +196,14 @@ pub enum Event {
     Disconnected,
     Playback(Status, Song, Instant),
     Playlists(Vec<String>),
+    Queue(Vec<QueueSong>),
+    /// A context replaced the queue: the ids it loaded and the re-inserted manual songs.
+    Started {
+        source: Source,
+        ids: Vec<u32>,
+        manual: Vec<u32>,
+    },
+    Queued(Vec<u32>),
     /// Contents of the watched playlist; `None` once it no longer exists.
     Playlist(String, Option<Vec<PlaylistTrack>>),
     Outputs(Vec<Output>),
@@ -194,6 +223,7 @@ struct Refresh {
     playback: bool,
     playlists: bool,
     playlist: bool,
+    queue: bool,
     outputs: bool,
     database: bool,
 }
@@ -203,6 +233,7 @@ impl Refresh {
         playback: true,
         playlists: true,
         playlist: true,
+        queue: true,
         outputs: true,
         database: false,
     };
@@ -210,6 +241,15 @@ impl Refresh {
         playback: false,
         playlists: true,
         playlist: true,
+        queue: false,
+        outputs: false,
+        database: false,
+    };
+    const QUEUE: Self = Self {
+        playback: true,
+        playlists: false,
+        playlist: false,
+        queue: true,
         outputs: false,
         database: false,
     };
@@ -219,11 +259,15 @@ impl Refresh {
         for change in fields.values("changed") {
             match change {
                 "player" | "mixer" | "options" => refresh.playback = true,
+                "playlist" => refresh.queue = true,
                 "stored_playlist" => {
                     refresh.playlists = true;
                     refresh.playlist = true;
                 }
-                "database" => refresh.database = true,
+                "database" => {
+                    refresh.database = true;
+                    refresh.queue = true;
+                }
                 "output" => {
                     refresh.outputs = true;
                     refresh.playback = true;
@@ -273,6 +317,10 @@ impl Refresh {
         if self.database {
             *albums = Arc::new(library::albums(&conn.command("listallinfo")?));
             publish(Event::Albums(Arc::clone(albums)));
+        }
+        if self.queue {
+            let fields = conn.command("playlistinfo")?;
+            publish(Event::Queue(library::queue_songs(&fields, albums)));
         }
         Ok(())
     }
@@ -435,6 +483,12 @@ impl Action {
             | Self::AddToPlaylist { .. }
             | Self::RemoveFromPlaylist { .. }
             | Self::MoveInPlaylist { .. } => Refresh::PLAYLISTS,
+            Self::PlayPlaylist { .. }
+            | Self::QueueAlbum { .. }
+            | Self::PlayNext { .. }
+            | Self::PlayId(_)
+            | Self::DeleteIds(_)
+            | Self::MoveId { .. } => Refresh::QUEUE,
             Self::Output(_) => Refresh {
                 outputs: true,
                 playback: true,
@@ -473,18 +527,21 @@ impl Action {
                 return result.map(|_| ());
             }
             Self::WatchPlaylist(_) => return Ok(()),
-            Self::PlayPlaylist { name, mode } => {
-                let name = playlist_name(&name)?;
-                let mut list = format!("command_list_begin\nclear\nload {name}\n");
-                match mode {
-                    PlaylistPlay::All => list.push_str("play\n"),
-                    PlaylistPlay::From(index) => {
-                        let _ = writeln!(list, "play {index}");
-                    }
-                    PlaylistPlay::Shuffled => list.push_str("shuffle\nplay\n"),
-                }
-                list.push_str("command_list_end");
-                list
+            Self::PlayPlaylist { name, mode, keep } => {
+                let quoted = playlist_name(&name)?;
+                let shuffle = if matches!(mode, PlaylistPlay::Shuffled) {
+                    "shuffle\n"
+                } else {
+                    ""
+                };
+                conn.command(&format!(
+                    "command_list_begin\nclear\nload {quoted}\n{shuffle}command_list_end"
+                ))?;
+                let from = match mode {
+                    PlaylistPlay::From(index) => index,
+                    _ => 0,
+                };
+                return start(conn, Source::Playlist(name), from, &keep, publish);
             }
             Self::CreatePlaylist { name, seed } => {
                 let quoted = playlist_name(&name)?;
@@ -536,13 +593,30 @@ impl Action {
                 }
                 return Ok(());
             }
-            Self::QueueAlbum { key, mode } => {
+            Self::QueueAlbum { key, mode, keep } => {
                 let album = albums
                     .iter()
                     .find(|album| album.key == key)
                     .ok_or(Error::Argument("This album is no longer in the library"))?;
-                return queue_album(conn, album, mode);
+                return queue_album(conn, album, mode, &keep, publish);
             }
+            Self::PlayNext { files, pending } => {
+                let status = Status::from_fields(&conn.command("status")?);
+                let at = play_next_position(status.state, status.position, pending);
+                let added = conn.command(&play_next_list(&files, at)?)?;
+                publish(Event::Queued(ids(&added)));
+                return Ok(());
+            }
+            Self::PlayId(id) => format!("playid {id}"),
+            Self::DeleteIds(queue_ids) => {
+                let mut list = String::from("command_list_begin\n");
+                for id in queue_ids {
+                    let _ = writeln!(list, "deleteid {id}");
+                }
+                list.push_str("command_list_end");
+                list
+            }
+            Self::MoveId { id, to } => format!("moveid {id} {to}"),
             Self::FetchCover(key) => {
                 conn.set_read_timeout(COVER_TIMEOUT)?;
                 let result = albums
@@ -577,37 +651,135 @@ fn playlist_name(name: &str) -> Result<String> {
     quote(name).ok_or(Error::Argument("Playlist names must fit on one line"))
 }
 
-fn queue_album(conn: &mut Connection, album: &Album, mode: AlbumQueue) -> Result<()> {
-    let play = match mode {
-        AlbumQueue::Play => Some("play".to_owned()),
-        AlbumQueue::PlayFrom(file) => {
-            let index = album
-                .tracks
-                .iter()
-                .position(|track| track.file == file)
-                .ok_or(Error::Argument("This track is no longer on the album"))?;
-            Some(format!("play {index}"))
-        }
-        AlbumQueue::Append => None,
+fn queue_album(
+    conn: &mut Connection,
+    album: &Album,
+    mode: AlbumQueue,
+    keep: &[String],
+    publish: &impl Fn(Event),
+) -> Result<()> {
+    let from = match mode {
+        AlbumQueue::Play => 0,
+        AlbumQueue::PlayFrom(file) => album
+            .tracks
+            .iter()
+            .position(|track| track.file == file)
+            .ok_or(Error::Argument("This track is no longer on the album"))?,
     };
-    let mut list = String::from("command_list_begin\n");
-    if play.is_some() {
-        list.push_str("clear\n");
-    }
+    let mut list = String::from("command_list_begin\nclear\n");
     for track in &album.tracks {
         let file = quote(&track.file).ok_or(Error::Argument("Invalid track URI"))?;
         let _ = writeln!(list, "add {file}");
     }
-    if let Some(play) = play {
-        let _ = writeln!(list, "{play}");
-    }
     list.push_str("command_list_end");
     conn.command(&list)?;
+    start(conn, Source::Album(album.key.clone()), from, keep, publish)
+}
+
+/// Plays `from` in the freshly loaded queue, then puts the manually queued songs back right
+/// after it. The context ids are read first so they do not include those songs.
+fn start(
+    conn: &mut Connection,
+    source: Source,
+    from: usize,
+    keep: &[String],
+    publish: &impl Fn(Event),
+) -> Result<()> {
+    let loaded = ids(&conn.command("playlistinfo")?);
+    let added = conn.command(&start_list(from, keep)?)?;
+    publish(Event::Started {
+        source,
+        ids: loaded,
+        manual: ids(&added),
+    });
     Ok(())
+}
+
+fn ids(fields: &Fields) -> Vec<u32> {
+    fields
+        .values("Id")
+        .filter_map(|id| id.parse().ok())
+        .collect()
+}
+
+fn start_list(from: usize, keep: &[String]) -> Result<String> {
+    let mut list = format!("command_list_begin\nplay {from}\n");
+    for (offset, file) in keep.iter().enumerate() {
+        let file = quote(file).ok_or(Error::Argument("Invalid track URI"))?;
+        let _ = writeln!(list, "addid {file} {}", from + 1 + offset);
+    }
+    list.push_str("command_list_end");
+    Ok(list)
+}
+
+/// Spotify's "play next": after the current song and the manual songs still waiting after it.
+/// `None` appends, which keeps a stopped player stopped.
+fn play_next_position(state: Playback, current: Option<usize>, pending: usize) -> Option<usize> {
+    match (state, current) {
+        (Playback::Stopped, _) | (_, None) => None,
+        (_, Some(current)) => Some(current + 1 + pending),
+    }
+}
+
+fn play_next_list(files: &[String], at: Option<usize>) -> Result<String> {
+    let mut list = String::from("command_list_begin\n");
+    for (offset, file) in files.iter().enumerate() {
+        let file = quote(file).ok_or(Error::Argument("Invalid track URI"))?;
+        match at {
+            Some(at) => writeln!(list, "addid {file} {}", at + offset),
+            None => writeln!(list, "addid {file}"),
+        }
+        .expect("writing to a String cannot fail");
+    }
+    list.push_str("command_list_end");
+    Ok(list)
 }
 
 #[cfg(test)]
 pub(crate) fn test_library(response: &str) -> Vec<Album> {
     let fields = protocol::read_response(&mut response.as_bytes(), None).unwrap();
     library::albums(&fields)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn play_next_goes_after_current_and_pending_manual_songs() {
+        assert_eq!(play_next_position(Playback::Playing, Some(4), 0), Some(5));
+        assert_eq!(play_next_position(Playback::Paused, Some(4), 2), Some(7));
+        assert_eq!(play_next_position(Playback::Stopped, Some(4), 2), None);
+        assert_eq!(play_next_position(Playback::Playing, None, 0), None);
+    }
+
+    #[test]
+    fn play_next_inserts_in_order() {
+        let files = ["a.mp3".to_owned(), "b.mp3".to_owned()];
+        assert_eq!(
+            play_next_list(&files, Some(6)).unwrap(),
+            "command_list_begin\naddid \"a.mp3\" 6\naddid \"b.mp3\" 7\ncommand_list_end"
+        );
+        assert_eq!(
+            play_next_list(&files[..1], None).unwrap(),
+            "command_list_begin\naddid \"a.mp3\"\ncommand_list_end"
+        );
+    }
+
+    #[test]
+    fn replacing_the_queue_reinserts_manual_songs_after_the_new_first_song() {
+        let keep = ["m1.mp3".to_owned(), "m2.mp3".to_owned()];
+        assert_eq!(
+            start_list(0, &keep).unwrap(),
+            "command_list_begin\nplay 0\naddid \"m1.mp3\" 1\naddid \"m2.mp3\" 2\ncommand_list_end"
+        );
+        assert_eq!(
+            start_list(3, &keep[..1]).unwrap(),
+            "command_list_begin\nplay 3\naddid \"m1.mp3\" 4\ncommand_list_end"
+        );
+        assert_eq!(
+            start_list(2, &[]).unwrap(),
+            "command_list_begin\nplay 2\ncommand_list_end"
+        );
+    }
 }

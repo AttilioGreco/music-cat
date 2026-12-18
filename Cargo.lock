@@ -1678,6 +1678,8 @@ dependencies = [
  "directories",
  "eframe",
  "image",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

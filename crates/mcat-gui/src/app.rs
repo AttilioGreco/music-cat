@@ -10,7 +10,10 @@ use eframe::egui::{
 };
 
 use crate::{
-    mpd::{Action, Album, AlbumKey, Client, Event, Output, Playback, PlaylistTrack, Song, Status},
+    mpd::{
+        Action, Album, AlbumKey, Client, Event, Output, Playback, PlaylistTrack, QueueSong, Song,
+        Status,
+    },
     screenshot::Screenshot,
     theme,
 };
@@ -18,6 +21,7 @@ use crate::{
 mod albums;
 mod covers;
 mod playlists;
+mod queue;
 
 const TOAST_DURATION: Duration = Duration::from_secs(5);
 const VOLUME_DEBOUNCE: Duration = Duration::from_millis(160);
@@ -56,6 +60,7 @@ struct Model {
     can_discover: bool,
     albums: Option<Arc<Vec<Album>>>,
     playlist: Option<PlaylistData>,
+    queue: Vec<QueueSong>,
 }
 
 /// Contents of the playlist page; `tracks` is `None` once the playlist is gone.
@@ -75,13 +80,15 @@ pub struct App {
     seek: Option<f64>,
     volume: u8,
     volume_due: Option<Instant>,
-    queue_open: bool,
+    state: queue::State,
+    state_dirty: bool,
+    queue_drag: Option<playlists::Drag>,
     dialog: Option<playlists::Dialog>,
     new_playlist: Option<String>,
     watching: Option<String>,
     renamed: Option<(String, String)>,
     drag: Option<playlists::Drag>,
-    error: Option<(String, Instant)>,
+    toast: Option<(String, Instant)>,
     screenshot: Option<Screenshot>,
 }
 
@@ -93,6 +100,8 @@ impl App {
             .strip_prefix("album:")
             .and_then(|index| index.parse().ok());
         let startup_playlist = startup.strip_prefix("playlist:").map(str::to_owned);
+        let mut state = queue::State::load();
+        state.queue_open |= std::env::var_os("MCAT_GUI_QUEUE").is_some();
         let start_in_albums = startup == "albums" || startup_album.is_some();
         Ok(Self {
             mpd: Client::spawn(move || ctx.request_repaint())?,
@@ -113,13 +122,15 @@ impl App {
             seek: None,
             volume: 0,
             volume_due: None,
-            queue_open: false,
+            state,
+            state_dirty: false,
+            queue_drag: None,
             dialog: None,
             new_playlist: None,
             watching: None,
             renamed: None,
             drag: None,
-            error: None,
+            toast: None,
             screenshot: Screenshot::from_env(),
         })
     }
@@ -278,7 +289,7 @@ impl App {
         });
     }
 
-    fn track(&self, ui: &mut Ui) {
+    fn track(&mut self, ui: &mut Ui) {
         ui.add(CoverPlaceholder);
         ui.add_space(theme::PLAYER_GAP);
         let title = if self.model.song.title.is_empty() {
@@ -286,17 +297,24 @@ impl App {
         } else {
             &self.model.song.title
         };
-        let mut height = ui.text_style_height(&egui::TextStyle::Body);
-        if !self.model.song.artist.is_empty() {
-            height += ui.spacing().item_spacing.y
-                + ui.fonts_mut(|fonts| {
-                    fonts.row_height(&egui::FontId::proportional(theme::SMALL_FONT_SIZE))
-                });
+        let small = ui.fonts_mut(|fonts| {
+            fonts.row_height(&egui::FontId::proportional(theme::SMALL_FONT_SIZE))
+        });
+        let from = self.playing_from();
+        let mut height = ui
+            .text_style_height(&egui::TextStyle::Body)
+            .max(ui.spacing().interact_size.y);
+        for shown in [!self.model.song.artist.is_empty(), from.is_some()] {
+            if shown {
+                height += theme::TABLE_ROW_GAP + small;
+            }
         }
+        let mut open = None;
         ui.allocate_ui_with_layout(
             vec2(ui.available_width(), height),
             Layout::top_down(Align::Min),
             |ui| {
+                ui.spacing_mut().item_spacing.y = theme::TABLE_ROW_GAP;
                 ui.horizontal(|ui| {
                     if self.model.status.state != Playback::Stopped {
                         ui.add(NowPlayingBars {
@@ -315,8 +333,32 @@ impl App {
                         .truncate(),
                     );
                 }
+                if let Some((text, view)) = from {
+                    let label = egui::Label::new(
+                        RichText::new(text)
+                            .color(theme::SECONDARY)
+                            .size(theme::SMALL_FONT_SIZE),
+                    )
+                    .truncate();
+                    match view {
+                        Some(view) => {
+                            let response = ui
+                                .add(label.sense(Sense::click()))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if response.clicked() {
+                                open = Some(view);
+                            }
+                        }
+                        None => {
+                            ui.add(label);
+                        }
+                    }
+                }
             },
         );
+        if let Some(view) = open {
+            self.navigate(view);
+        }
     }
 
     fn transport(&mut self, ui: &mut Ui) {
@@ -417,10 +459,11 @@ impl App {
 
     fn player_options(&mut self, ui: &mut Ui) {
         if ui
-            .add(IconButton(icon::QUEUE, "Queue", self.queue_open))
+            .add(IconButton(icon::QUEUE, "Queue", self.state.queue_open))
             .clicked()
         {
-            self.queue_open = !self.queue_open;
+            self.state.queue_open = !self.state.queue_open;
+            self.state_dirty = true;
         }
         let volume = ui.add_enabled(
             self.model.connected && self.model.status.volume.is_some(),
@@ -489,13 +532,13 @@ impl App {
         }
     }
 
-    fn error_toast(&mut self, ctx: &egui::Context) {
-        let Some((error, expires)) = &self.error else {
+    fn show_toast(&mut self, ctx: &egui::Context) {
+        let Some((error, expires)) = &self.toast else {
             return;
         };
         let remaining = expires.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            self.error = None;
+            self.toast = None;
             return;
         }
         ctx.request_repaint_after(remaining);
@@ -522,7 +565,7 @@ impl App {
             })
             .inner;
         if dismiss {
-            self.error = None;
+            self.toast = None;
         }
     }
 
@@ -554,19 +597,16 @@ impl App {
                     .inner_margin(theme::SIDEBAR_MARGIN),
             )
             .show(ui, |ui| self.sidebar(ui));
-        if self.queue_open {
-            egui::Panel::right("queue")
-                .exact_size(theme::SIDEBAR_WIDTH)
-                .resizable(false)
-                .frame(
-                    Frame::new()
-                        .fill(theme::SURFACE)
-                        .inner_margin(theme::QUEUE_MARGIN),
-                )
-                .show(ui, |ui| {
-                    ui.label(theme::bold("Queue").size(theme::QUEUE_TITLE_SIZE));
-                });
-        }
+        let mut open = self.state.queue_open;
+        egui::Panel::right("queue")
+            .exact_size(theme::QUEUE_WIDTH)
+            .resizable(false)
+            .frame(
+                Frame::new()
+                    .fill(theme::SURFACE)
+                    .inner_margin(theme::QUEUE_MARGIN),
+            )
+            .show_collapsible(ui, &mut open, |ui| self.queue_panel(ui));
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
@@ -608,7 +648,7 @@ impl App {
                 }
             });
         self.dialog(ui.ctx());
-        self.error_toast(ui.ctx());
+        self.show_toast(ui.ctx());
     }
 }
 
@@ -619,7 +659,7 @@ impl eframe::App for App {
                 Event::Connected { can_discover } => {
                     self.model.can_discover = can_discover;
                     self.model.connected = true;
-                    self.error = None;
+                    self.toast = None;
                 }
                 Event::Disconnected => {
                     self.model.status.elapsed = self.elapsed();
@@ -633,6 +673,7 @@ impl eframe::App for App {
                     self.covers.pending.clear();
                     self.watching = None;
                     self.drag = None;
+                    self.queue_drag = None;
                 }
                 Event::Playback(status, song, received) => {
                     if self.volume_due.is_none() {
@@ -643,6 +684,23 @@ impl eframe::App for App {
                     self.model.received = Some(received);
                 }
                 Event::Playlists(playlists) => self.playlists_changed(playlists),
+                Event::Queue(queue) => {
+                    self.state_dirty |= self.state.reconcile(&queue);
+                    self.model.queue = queue;
+                }
+                Event::Started {
+                    source,
+                    ids,
+                    manual,
+                } => {
+                    self.state.context = Some(queue::Context { source, ids });
+                    self.state.manual = manual;
+                    self.state_dirty = true;
+                }
+                Event::Queued(ids) => {
+                    self.state.manual.extend(ids);
+                    self.state_dirty = true;
+                }
                 Event::Playlist(name, tracks) => {
                     self.model.playlist = Some(PlaylistData { name, tracks });
                 }
@@ -658,8 +716,11 @@ impl eframe::App for App {
                 }
                 Event::Cover(key, cover) => self.covers.receive(ctx, key, cover),
                 Event::DiscoveryFinished => self.discovering = false,
-                Event::Error(error) => self.error = Some((error, Instant::now() + TOAST_DURATION)),
+                Event::Error(error) => self.toast = Some((error, Instant::now() + TOAST_DURATION)),
             }
+        }
+        if std::mem::take(&mut self.state_dirty) {
+            self.state.save();
         }
         if let Some(due) = self.volume_due {
             let remaining = due.saturating_duration_since(Instant::now());

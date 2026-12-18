@@ -195,6 +195,11 @@ impl App {
 
         self.album_header(ui, album);
         ui.add_space(theme::PLAYER_GAP);
+        let files = album
+            .tracks
+            .iter()
+            .map(|track| track.file.clone())
+            .collect::<Vec<_>>();
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(
@@ -215,10 +220,9 @@ impl App {
                 )
                 .clicked()
             {
-                self.queue_album(album, AlbumQueue::Append);
+                self.play_next(files.clone());
             }
-            let files = album.tracks.iter().map(|track| track.file.clone());
-            self.add_to_playlist_button(ui, files.collect());
+            self.add_to_playlist_button(ui, files);
         });
         ui.add_space(theme::PLAYER_GAP);
         self.track_table(ui, album);
@@ -297,6 +301,7 @@ impl App {
         self.dispatch(Action::QueueAlbum {
             key: album.key.clone(),
             mode,
+            keep: self.keep_files(),
         });
     }
 
