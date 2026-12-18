@@ -4,21 +4,14 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering::*},
+        Arc,
+        atomic::Ordering::*,
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
-    thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use cpal::{
-    FromSample, SampleFormat, SizedSample, StreamConfig,
-    traits::{DeviceTrait, HostTrait, StreamTrait},
-};
-use mcat_core::Track;
-use rtrb::{Consumer, Producer, RingBuffer};
 use symphonia::{
     core::{
         codecs::{
@@ -33,286 +26,16 @@ use symphonia::{
     },
     default::{get_codecs, get_probe},
 };
-use tokio::sync::mpsc::UnboundedSender;
 
-use crate::output::{Output, OutputEvent};
+use super::{
+    Command, Playback, PlaybackSync, Song, Timeline,
+    stream::{BLOCK_SAMPLES, Block, DeviceCommand, Format, Pipe},
+};
+use crate::output::OutputEvent;
 
-const BLOCK_SAMPLES: usize = 256;
 const POLL: Duration = Duration::from_millis(2);
 
-fn nanos(duration: Duration) -> u64 {
-    duration.as_nanos().min(u128::from(u64::MAX)) as u64
-}
-
-pub(crate) struct PlaybackSync {
-    transitions: Arc<Mutex<()>>,
-    gate: AtomicBool,
-    started: AtomicBool,
-    started_id: AtomicI64,
-    events: UnboundedSender<OutputEvent>,
-    generation: AtomicU64,
-    paused: AtomicBool,
-    volume: AtomicU32,
-}
-
-pub(crate) struct CallbackGuard<'a>(&'a AtomicBool);
-
-impl Drop for CallbackGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Release);
-    }
-}
-
-impl PlaybackSync {
-    fn new(events: UnboundedSender<OutputEvent>) -> Self {
-        Self {
-            transitions: Arc::default(),
-            gate: AtomicBool::new(false),
-            started: AtomicBool::new(false),
-            started_id: AtomicI64::new(0),
-            events,
-            generation: AtomicU64::new(0),
-            paused: AtomicBool::new(false),
-            volume: AtomicU32::new(1.0_f32.to_bits()),
-        }
-    }
-
-    pub(crate) fn transitions(&self) -> Arc<Mutex<()>> {
-        Arc::clone(&self.transitions)
-    }
-
-    fn try_gate(&self) -> Option<CallbackGuard<'_>> {
-        self.gate
-            .compare_exchange(false, true, Acquire, Relaxed)
-            .ok()
-            .map(|_| CallbackGuard(&self.gate))
-    }
-
-    pub(crate) fn lock_and_flush(&self) -> CallbackGuard<'_> {
-        // Only a track boundary needs to synchronize with MPD commands. Regular rendering
-        // keeps running while the server holds this gate, and the callback never waits on it.
-        let guard = loop {
-            if let Some(guard) = self.try_gate() {
-                break guard;
-            }
-            thread::yield_now();
-        };
-        if self.started.swap(false, Relaxed) {
-            let _ = self
-                .events
-                .send(OutputEvent::Started(self.started_id.load(Relaxed)));
-        }
-        guard
-    }
-}
-
-#[derive(Default)]
-struct Timeline {
-    generation: u64,
-    audible: AtomicU64,
-    next: AtomicU64,
-    elapsed: AtomicU64,
-    rendering: AtomicBool,
-}
-
-#[derive(Clone)]
-struct Song {
-    track: Arc<Track>,
-    token: u64,
-}
-
-enum Command {
-    Play(Playback),
-    Next(Option<Song>),
-    Stop,
-    Shutdown,
-}
-
-struct Playback {
-    song: Song,
-    next: Option<Song>,
-    position: Duration,
-    timeline: Arc<Timeline>,
-}
-
-pub(crate) struct LocalOutput {
-    shared: Arc<PlaybackSync>,
-    timeline: Arc<Timeline>,
-    current: Option<Song>,
-    next: Option<Song>,
-    token: u64,
-    commands: Sender<Command>,
-    decoder: Option<JoinHandle<()>>,
-}
-
-impl LocalOutput {
-    pub(crate) fn new(root: PathBuf, events: UnboundedSender<OutputEvent>) -> Result<Self> {
-        let shared = Arc::new(PlaybackSync::new(events));
-        let (device_tx, device_rx) = mpsc::channel();
-        let (ready_tx, ready_rx) = mpsc::channel();
-        let device = thread::Builder::new().name("mcat-audio".into()).spawn({
-            let shared = Arc::clone(&shared);
-            move || device_thread(device_rx, ready_tx, shared)
-        })?;
-        let (commands, rx) = mpsc::channel();
-        if let Err(error) = ready_rx
-            .recv()
-            .context("audio thread exited")
-            .and_then(|result| result)
-        {
-            let _ = device.join();
-            return Err(error);
-        }
-        let decoder = thread::Builder::new().name("mcat-decode".into()).spawn({
-            let shared = Arc::clone(&shared);
-            move || {
-                decode_thread(root, rx, &device_tx, &shared);
-                drop(device_tx);
-                let _ = device.join();
-            }
-        })?;
-        Ok(Self {
-            shared,
-            timeline: Arc::default(),
-            current: None,
-            next: None,
-            token: 0,
-            commands,
-            decoder: Some(decoder),
-        })
-    }
-
-    pub(crate) fn playback_sync(&self) -> Arc<PlaybackSync> {
-        Arc::clone(&self.shared)
-    }
-
-    fn send(&self, command: Command) -> Result<()> {
-        self.commands
-            .send(command)
-            .map_err(|_| anyhow!("decoder thread exited"))
-    }
-
-    fn song(&mut self, track: &Track) -> Song {
-        self.token += 1;
-        Song {
-            track: Arc::new(track.clone()),
-            token: self.token,
-        }
-    }
-
-    fn promote(&mut self) -> bool {
-        let audible = self.timeline.audible.load(Acquire);
-        if self.next.as_ref().is_some_and(|song| song.token == audible) {
-            self.current = self.next.take();
-            return true;
-        }
-        false
-    }
-
-    fn start(&mut self, song: Song, position: Duration, paused: bool) -> Result<()> {
-        let generation = self.shared.generation.fetch_add(1, AcqRel) + 1;
-        self.timeline = Arc::new(Timeline {
-            generation,
-            audible: AtomicU64::new(song.token),
-            next: AtomicU64::new(self.next.as_ref().map_or(0, |song| song.token)),
-            elapsed: AtomicU64::new(nanos(position)),
-            rendering: AtomicBool::new(false),
-        });
-        self.shared.paused.store(paused, Release);
-        self.current = Some(song.clone());
-        self.send(Command::Play(Playback {
-            song,
-            next: self.next.clone(),
-            position,
-            timeline: Arc::clone(&self.timeline),
-        }))
-    }
-}
-
-impl Drop for LocalOutput {
-    fn drop(&mut self) {
-        let _ = self.send(Command::Shutdown);
-        if let Some(decoder) = self.decoder.take() {
-            let _ = decoder.join();
-        }
-    }
-}
-
-impl Output for LocalOutput {
-    fn name(&self) -> &str {
-        "local"
-    }
-
-    fn play(&mut self, track: &Track) -> Result<()> {
-        self.next = None;
-        let song = self.song(track);
-        self.start(song, Duration::ZERO, false)
-    }
-
-    fn set_next(&mut self, track: Option<&Track>) -> Result<()> {
-        let switched = self.promote();
-        if !switched && self.next.as_ref().map(|song| song.track.id) == track.map(|track| track.id)
-        {
-            return Ok(());
-        }
-        self.next = track.map(|track| self.song(track));
-        self.timeline
-            .next
-            .store(self.next.as_ref().map_or(0, |song| song.token), Release);
-        self.send(Command::Next(self.next.clone()))
-    }
-
-    fn pause(&mut self) -> Result<()> {
-        self.shared.paused.store(true, SeqCst);
-        // A callback that started just before pause may still be publishing its position.
-        while self.timeline.rendering.load(SeqCst) {
-            thread::yield_now();
-        }
-        Ok(())
-    }
-
-    fn resume(&mut self) -> Result<()> {
-        self.shared.paused.store(false, Release);
-        Ok(())
-    }
-
-    fn stop(&mut self) -> Result<()> {
-        self.shared.generation.fetch_add(1, AcqRel);
-        self.timeline = Arc::default();
-        self.current = None;
-        self.next = None;
-        self.send(Command::Stop)
-    }
-
-    fn seek(&mut self, pos: Duration) -> Result<()> {
-        self.promote();
-        let song = self.current.clone().context("no track to seek")?;
-        let position = if song.track.duration.is_zero() {
-            pos
-        } else {
-            pos.min(song.track.duration)
-        };
-        self.start(song, position, self.shared.paused.load(Acquire))
-    }
-
-    fn elapsed(&self) -> Duration {
-        Duration::from_nanos(self.timeline.elapsed.load(Acquire))
-    }
-
-    fn set_volume(&mut self, percent: u8) {
-        // A squared gain gives finer control at low volumes.
-        let gain = (f32::from(percent.min(100)) / 100.0).powi(2);
-        self.shared.volume.store(gain.to_bits(), Relaxed);
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Format {
-    rate: u32,
-    channels: usize,
-}
-
-struct Decoder {
+pub(super) struct Decoder {
     reader: Box<dyn FormatReader>,
     codec: Box<dyn AudioDecoder>,
     track_id: u32,
@@ -321,7 +44,7 @@ struct Decoder {
     aac_window: Option<Range<u64>>,
     aac: bool,
     position: Duration,
-    format: Format,
+    pub(super) format: Format,
     samples: Vec<f32>,
     cursor: usize,
     frames: u64,
@@ -329,7 +52,7 @@ struct Decoder {
 }
 
 impl Decoder {
-    fn open(path: &Path, position: Duration) -> Result<Self> {
+    pub(super) fn open(path: &Path, position: Duration) -> Result<Self> {
         let source = MediaSourceStream::new(Box::new(File::open(path)?), Default::default());
         let mut hint = Hint::new();
         if let Some(extension) = path.extension().and_then(|ext| ext.to_str()) {
@@ -483,7 +206,7 @@ impl Decoder {
         }
     }
 
-    fn push(&mut self, track_id: i64, token: u64, pipe: &mut Pipe) -> Result<bool> {
+    pub(super) fn push(&mut self, track_id: i64, token: u64, pipe: &mut Pipe) -> Result<bool> {
         while pipe.blocks.slots() > 0 {
             if self.cursor == self.samples.len() && (self.eof || !self.packet()?) {
                 self.eof = true;
@@ -623,359 +346,6 @@ fn mp4_atom(file: &mut File, mut parent: Range<u64>, kind: &[u8; 4]) -> Option<(
         parent.start = end;
     }
     None
-}
-
-struct Block {
-    token: u64,
-    track_id: i64,
-    frames: usize,
-    start_frame: u64,
-    position: Duration,
-    samples: [f32; BLOCK_SAMPLES],
-}
-
-struct PipeState {
-    pending: AtomicUsize,
-    tail: AtomicU64,
-    failed: AtomicBool,
-    ready: AtomicBool,
-    clock: Instant,
-}
-
-struct Pipe {
-    format: Format,
-    blocks: Producer<Block>,
-    state: Arc<PipeState>,
-    prefill: usize,
-}
-
-impl Pipe {
-    fn new(format: Format) -> (Self, Consumer<Block>) {
-        let frames_per_block = BLOCK_SAMPLES / format.channels;
-        let capacity = (format.rate as usize * 3 / 4)
-            .div_ceil(frames_per_block)
-            .max(1);
-        let (blocks, consumer) = RingBuffer::new(capacity);
-        let state = Arc::new(PipeState {
-            pending: AtomicUsize::new(0),
-            tail: AtomicU64::new(0),
-            failed: AtomicBool::new(false),
-            ready: AtomicBool::new(false),
-            clock: Instant::now(),
-        });
-        (
-            Self {
-                format,
-                blocks,
-                state,
-                prefill: (capacity / 10).max(1),
-            },
-            consumer,
-        )
-    }
-
-    fn drained(&self) -> bool {
-        self.state.pending.load(Acquire) == 0
-            && nanos(self.state.clock.elapsed()) >= self.state.tail.load(Acquire)
-    }
-}
-
-struct Renderer {
-    blocks: Consumer<Block>,
-    state: Arc<PipeState>,
-    timeline: Arc<Timeline>,
-    shared: Arc<PlaybackSync>,
-    format: Format,
-    block: Option<Block>,
-    frame: usize,
-}
-
-impl Renderer {
-    fn render<T: SizedSample + FromSample<f32>>(
-        &mut self,
-        data: &mut [T],
-        channels: usize,
-        latency: Duration,
-    ) {
-        data.fill(T::from_sample(0.0));
-        if !self.state.ready.load(Acquire) || self.shared.paused.load(SeqCst) {
-            return;
-        }
-        self.timeline.rendering.store(true, SeqCst);
-        let rendering = CallbackGuard(&self.timeline.rendering);
-        if self.shared.paused.load(SeqCst) {
-            return;
-        }
-        let gain = f32::from_bits(self.shared.volume.load(Relaxed));
-        let mut written = 0;
-        let mut released = 0;
-        // A queue edit can invalidate a predecoded suffix. Bound the work spent discarding
-        // it in a callback even if the decoder is adding more blocks concurrently.
-        let mut discarded = 0;
-        while written < data.len() / channels
-            && self.shared.generation.load(Acquire) == self.timeline.generation
-            && !self.shared.paused.load(Acquire)
-        {
-            if self.block.is_none() {
-                self.block = self.blocks.pop().ok();
-                self.frame = 0;
-            }
-            let Some(block) = &self.block else {
-                break;
-            };
-            let switching = block.token != self.timeline.audible.load(Relaxed);
-            let _guard = if switching {
-                let Some(guard) = self.shared.try_gate() else {
-                    break;
-                };
-                if block.token != self.timeline.next.load(Acquire) {
-                    self.block = None;
-                    released += 1;
-                    discarded += 1;
-                    if discarded == 16 {
-                        break;
-                    }
-                    continue;
-                }
-                if self.shared.generation.load(Acquire) != self.timeline.generation
-                    || self.shared.paused.load(Acquire)
-                {
-                    break;
-                }
-                Some(guard)
-            } else {
-                None
-            };
-
-            let frames = (block.frames - self.frame).min(data.len() / channels - written);
-            for dst in
-                data[written * channels..(written + frames) * channels].chunks_exact_mut(channels)
-            {
-                let start = self.frame * self.format.channels;
-                let src = &block.samples[start..start + self.format.channels];
-                if src.len() == 1 {
-                    dst.fill(T::from_sample(src[0] * gain));
-                } else {
-                    for (dst, sample) in dst.iter_mut().zip(src) {
-                        *dst = T::from_sample(*sample * gain);
-                    }
-                }
-                self.frame += 1;
-            }
-            written += frames;
-            let position = block.position
-                + Duration::from_secs_f64(
-                    (block.start_frame + self.frame as u64) as f64 / f64::from(self.format.rate),
-                );
-            self.timeline.elapsed.store(nanos(position), Release);
-            if switching {
-                self.timeline.audible.store(block.token, Release);
-                self.shared.started_id.store(block.track_id, Relaxed);
-                self.shared.started.store(true, Release);
-            }
-            if self.frame == block.frames {
-                self.block = None;
-                released += 1;
-            }
-        }
-        if written != 0 {
-            let duration = Duration::from_secs_f64(written as f64 / f64::from(self.format.rate));
-            self.state.tail.store(
-                nanos(self.state.clock.elapsed() + latency + duration),
-                Release,
-            );
-        }
-        self.state.pending.fetch_sub(released, Release);
-        drop(rendering);
-    }
-}
-
-enum DeviceCommand {
-    Open(Format, Arc<Timeline>, Sender<Result<Pipe>>),
-    Close,
-}
-
-fn device_thread(
-    commands: Receiver<DeviceCommand>,
-    ready: Sender<Result<()>>,
-    shared: Arc<PlaybackSync>,
-) {
-    let setup = (|| {
-        let device = cpal::default_host()
-            .default_output_device()
-            .context("no default audio device")?;
-        let default = device
-            .default_output_config()
-            .context("reading default output configuration")?;
-        let config = default.config();
-        let format = Format {
-            rate: config.sample_rate,
-            channels: usize::from(config.channels),
-        };
-        ensure!(
-            (1..=BLOCK_SAMPLES).contains(&format.channels),
-            "unsupported default channel count"
-        );
-        let (stream, _) = build_stream(
-            &device,
-            format,
-            &config,
-            default.sample_format(),
-            Arc::default(),
-            &shared,
-        )
-        .context("opening default audio device")?;
-        drop(stream);
-        Ok((device, default))
-    })();
-    let (device, default) = match setup {
-        Ok(setup) => setup,
-        Err(error) => {
-            let _ = ready.send(Err(error));
-            return;
-        }
-    };
-    if ready.send(Ok(())).is_err() {
-        return;
-    }
-    let mut stream = None;
-    for command in commands {
-        drop(stream.take());
-        let DeviceCommand::Open(format, timeline, reply) = command else {
-            continue;
-        };
-        match open_stream(&device, &default, format, timeline, &shared) {
-            Ok((opened, pipe)) => {
-                if reply.send(Ok(pipe)).is_ok() {
-                    stream = Some(opened);
-                }
-            }
-            Err(error) => {
-                let _ = reply.send(Err(error));
-            }
-        }
-    }
-}
-
-fn open_stream(
-    device: &cpal::Device,
-    default: &cpal::SupportedStreamConfig,
-    format: Format,
-    timeline: Arc<Timeline>,
-    shared: &Arc<PlaybackSync>,
-) -> Result<(cpal::Stream, Pipe)> {
-    let native = StreamConfig {
-        sample_rate: format.rate,
-        channels: format.channels as u16,
-        ..default.config()
-    };
-    let default_sample = default.sample_format();
-    let mut last_error = match build_stream(
-        device,
-        format,
-        &native,
-        default_sample,
-        Arc::clone(&timeline),
-        shared,
-    ) {
-        Ok(opened) => return Ok(opened),
-        Err(error) => error,
-    };
-    tracing::warn!(
-        rate = format.rate, channels = format.channels, %last_error,
-        "Native audio configuration rejected, trying compatible device formats"
-    );
-
-    // ponytail: No resampler. Add rubato if a device rejects a track's sample rate.
-    let mut configs: Vec<_> = device
-        .supported_output_configs()?
-        .filter_map(|range| range.try_with_sample_rate(format.rate))
-        .filter(|config| {
-            let channels = usize::from(config.channels());
-            channels == format.channels || (format.channels == 1 && channels == 2)
-        })
-        .collect();
-    configs.sort_by_key(|config| {
-        (
-            usize::from(config.channels()).abs_diff(format.channels),
-            config.sample_format() != default_sample,
-        )
-    });
-    for config in configs {
-        let sample = config.sample_format();
-        let config = config.config();
-        if config.channels == native.channels && sample == default_sample {
-            continue;
-        }
-        match build_stream(
-            device,
-            format,
-            &config,
-            sample,
-            Arc::clone(&timeline),
-            shared,
-        ) {
-            Ok(opened) => return Ok(opened),
-            Err(error) => last_error = error,
-        }
-    }
-    Err(last_error).with_context(|| {
-        format!(
-            "no compatible output for {} Hz, {} channels",
-            format.rate, format.channels
-        )
-    })
-}
-
-fn build_stream(
-    device: &cpal::Device,
-    format: Format,
-    config: &StreamConfig,
-    sample: SampleFormat,
-    timeline: Arc<Timeline>,
-    shared: &Arc<PlaybackSync>,
-) -> Result<(cpal::Stream, Pipe)> {
-    let (pipe, blocks) = Pipe::new(format);
-    let mut renderer = Renderer {
-        blocks,
-        state: Arc::clone(&pipe.state),
-        timeline,
-        shared: Arc::clone(shared),
-        format,
-        block: None,
-        frame: 0,
-    };
-    let channels = usize::from(config.channels);
-    let failed = Arc::clone(&pipe.state);
-    macro_rules! build {
-        ($sample:ty) => {
-            device.build_output_stream(
-                *config,
-                move |data: &mut [$sample], info| {
-                    let ts = info.timestamp();
-                    renderer.render(data, channels, ts.playback.duration_since(ts.callback));
-                },
-                move |_| failed.failed.store(true, Release),
-                None,
-            )?
-        };
-    }
-    let stream = match sample {
-        SampleFormat::F32 => build!(f32),
-        SampleFormat::F64 => build!(f64),
-        SampleFormat::I8 => build!(i8),
-        SampleFormat::I16 => build!(i16),
-        SampleFormat::I24 => build!(cpal::I24),
-        SampleFormat::I32 => build!(i32),
-        SampleFormat::I64 => build!(i64),
-        SampleFormat::U8 => build!(u8),
-        SampleFormat::U16 => build!(u16),
-        SampleFormat::U32 => build!(u32),
-        SampleFormat::U64 => build!(u64),
-        _ => bail!("unsupported device sample format {sample}"),
-    };
-    stream.play()?;
-    Ok((stream, pipe))
 }
 
 struct DecodeJob {
@@ -1126,7 +496,7 @@ fn request_stream(
     result.recv().context("audio thread exited")?
 }
 
-fn decode_thread(
+pub(super) fn decode_thread(
     root: PathBuf,
     commands: Receiver<Command>,
     device: &Sender<DeviceCommand>,
@@ -1209,17 +579,17 @@ fn decode_thread(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::io::Write;
 
     use super::*;
 
-    const WAV: Format = Format {
+    pub(in crate::local) const WAV: Format = Format {
         rate: 8_000,
         channels: 1,
     };
 
-    fn write_wav(path: &Path, frames: u32, sample: i16) -> Result<()> {
+    pub(in crate::local) fn write_wav(path: &Path, frames: u32, sample: i16) -> Result<()> {
         let mut file = File::create(path)?;
         let bytes = frames * 2;
         file.write_all(b"RIFF")?;
@@ -1266,63 +636,6 @@ mod tests {
         let mut decoder = Decoder::open(&path, Duration::from_millis(37))?;
         assert!(decoder.push(10, 1, &mut pipe)?);
         assert_eq!(decoder.frames, 805 - 296);
-        Ok(())
-    }
-
-    #[test]
-    fn decoder_gapless_wav_boundary() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let (mut pipe, blocks) = Pipe::new(WAV);
-        for (token, (id, length, sample)) in [(10, 305, 16_384), (20, 193, -16_384)]
-            .into_iter()
-            .enumerate()
-        {
-            let path = temp.path().join(format!("{id}.wav"));
-            write_wav(&path, length, sample)?;
-            let mut decoder = Decoder::open(&path, Duration::ZERO)?;
-            assert_eq!(decoder.format, WAV);
-            assert!(decoder.push(id, token as u64 + 1, &mut pipe)?);
-        }
-
-        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
-        let shared = Arc::new(PlaybackSync::new(tx));
-        let timeline = Arc::new(Timeline {
-            audible: AtomicU64::new(1),
-            next: AtomicU64::new(2),
-            ..Timeline::default()
-        });
-        let mut renderer = Renderer {
-            blocks,
-            state: Arc::clone(&pipe.state),
-            timeline: Arc::clone(&timeline),
-            shared: Arc::clone(&shared),
-            format: WAV,
-            block: None,
-            frame: 0,
-        };
-        pipe.state.ready.store(true, Release);
-        let mut audio = [0.0_f32; 499];
-        renderer.render(&mut audio[..304], 1, Duration::ZERO);
-        drop(shared.lock_and_flush());
-        assert!(events.try_recv().is_err());
-        assert_eq!(timeline.elapsed.load(Acquire), 38_000_000);
-
-        shared.paused.store(true, SeqCst);
-        let mut paused = [1.0_f32; 32];
-        renderer.render(&mut paused, 1, Duration::ZERO);
-        assert_eq!(paused, [0.0; 32]);
-        assert_eq!(timeline.elapsed.load(Acquire), 38_000_000);
-        shared.paused.store(false, Release);
-
-        renderer.render(&mut audio[304..], 1, Duration::ZERO);
-        drop(shared.lock_and_flush());
-        assert!(matches!(events.try_recv(), Ok(OutputEvent::Started(20))));
-        assert!(events.try_recv().is_err());
-        assert_eq!(audio[..305], [0.5; 305]);
-        assert_eq!(audio[305..498], [-0.5; 193]);
-        assert_eq!(audio[498], 0.0);
-        assert_eq!(timeline.elapsed.load(Acquire), 24_125_000);
-        assert_eq!(pipe.state.pending.load(Acquire), 0);
         Ok(())
     }
 }

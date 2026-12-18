@@ -1,13 +1,13 @@
 use std::{
     borrow::Cow,
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     fmt::Write as _,
     future::poll_fn,
     io,
     path::PathBuf,
     str::FromStr,
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     task::Poll,
@@ -385,10 +385,15 @@ fn split_command(line: &str) -> (&str, &str) {
 }
 
 fn parse_args(command: &str, input: &str) -> Result<Vec<String>> {
-    let (_, min, max) = COMMANDS
-        .iter()
-        .find(|&&(name, _, _)| name == command)
-        .ok_or(Error::UNKNOWN)?;
+    static UNSUPPORTED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+    let Some((_, min, max)) = COMMANDS.iter().find(|&&(name, _, _)| name == command) else {
+        let first_seen = UNSUPPORTED.lock().unwrap().insert(command.to_owned());
+        if first_seen {
+            tracing::info!(command, "unsupported MPD command");
+        }
+        return Err(Error::UNKNOWN);
+    };
     let args = tokenize(input)?;
     if !(*min..=*max).contains(&args.len()) {
         return Err(Error::arg("wrong number of arguments"));
