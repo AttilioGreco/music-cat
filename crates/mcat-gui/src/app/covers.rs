@@ -89,6 +89,7 @@ pub(super) struct CoverTexture {
 pub(super) struct CoverImage<'a> {
     pub size: f32,
     pub cover: Option<&'a CoverTexture>,
+    pub initial: Option<char>,
 }
 
 impl Widget for CoverImage<'_> {
@@ -103,20 +104,30 @@ impl Widget for CoverImage<'_> {
             ui.style().animation_time,
         );
         let painter = ui.painter();
-        painter.add(theme::ALBUM_CARD_SHADOW.as_shape(rect, theme::CARD));
-        painter.rect_filled(rect, theme::CARD, theme::SURFACE);
+        let radius = if self.initial.is_some() {
+            theme::PILL
+        } else {
+            theme::CARD
+        };
+        painter.add(theme::ALBUM_CARD_SHADOW.as_shape(rect, radius));
+        painter.rect_filled(rect, radius, theme::SURFACE);
         if opacity < 1.0 {
+            let size = self.size * theme::ALBUM_COVER_ICON_SCALE;
+            let (placeholder, font) = match self.initial {
+                Some(initial) => (initial.to_string(), egui::FontId::proportional(size)),
+                None => (icon::MUSIC_NOTE.to_owned(), theme::icon_font(size)),
+            };
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                icon::MUSIC_NOTE,
-                theme::icon_font(self.size * theme::ALBUM_COVER_ICON_SCALE),
+                placeholder,
+                font,
                 theme::SECONDARY.gamma_multiply(1.0 - opacity),
             );
         }
         if let Some(cover) = self.cover {
             egui::Image::new(&cover.texture)
-                .corner_radius(theme::CARD)
+                .corner_radius(radius)
                 .tint(Color32::WHITE.gamma_multiply(opacity))
                 .paint_at(ui, rect);
         }

@@ -225,7 +225,11 @@ impl App {
             .collect::<Vec<_>>();
         if usable.len() < 2 {
             let cover = usable.first().and_then(|key| self.covers.get(key));
-            art.add(CoverImage { size, cover });
+            art.add(CoverImage {
+                size,
+                cover,
+                initial: None,
+            });
             return;
         }
         let (rect, _) = art.allocate_exact_size(Vec2::splat(size), Sense::hover());

@@ -17,7 +17,10 @@ mod library;
 mod protocol;
 
 pub use cover::{Cover, SIZE as COVER_PIXELS};
-pub use library::{Album, AlbumKey, PlaylistTrack, QueueSong, SearchResults, Track};
+use library::ArtistTag;
+pub use library::{
+    Album, AlbumKey, Artist, ArtistDetails, PlaylistTrack, QueueSong, SearchResults, Track,
+};
 use protocol::{Connection, Error, Fields, Result, outputs, quote};
 pub use protocol::{Output, Playback, Song, Status};
 use serde::{Deserialize, Serialize};
@@ -127,6 +130,15 @@ pub enum Action {
         revision: u64,
         query: String,
     },
+    LoadArtist {
+        revision: u64,
+        name: String,
+    },
+    PlayArtist {
+        name: String,
+        shuffle: bool,
+        keep: Vec<String>,
+    },
     WatchPlaylist(String),
     /// Replaces the queue; `keep` are the manually queued files to put back after the first song.
     PlayPlaylist {
@@ -180,6 +192,7 @@ pub enum Action {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Source {
     Album(AlbumKey),
+    Artist(String),
     Playlist(String),
 }
 
@@ -213,6 +226,8 @@ pub enum Event {
     Playlist(String, Option<Vec<PlaylistTrack>>),
     Outputs(Vec<Output>),
     Albums(Arc<Vec<Album>>),
+    Artists(std::result::Result<Arc<Vec<Artist>>, String>),
+    Artist(u64, std::result::Result<Arc<ArtistDetails>, String>),
     Search(u64, std::result::Result<Arc<SearchResults>, String>),
     Cover(AlbumKey, Option<Cover>),
     DiscoveryFinished,
@@ -222,6 +237,12 @@ pub enum Event {
 enum Request {
     Action(Action),
     Refresh(Refresh),
+}
+
+#[derive(Default)]
+struct Library {
+    albums: Arc<Vec<Album>>,
+    artist_tag: ArtistTag,
 }
 
 #[derive(Default)]
@@ -287,7 +308,7 @@ impl Refresh {
     fn run(
         self,
         conn: &mut Connection,
-        albums: &mut Arc<Vec<Album>>,
+        library: &mut Library,
         watched: Option<&str>,
         publish: &impl Fn(Event),
     ) -> Result<()> {
@@ -311,7 +332,7 @@ impl Refresh {
             match conn.command(&format!("listplaylistinfo {quoted}")) {
                 Ok(fields) => publish(Event::Playlist(
                     name.to_owned(),
-                    Some(library::playlist_tracks(&fields, albums)),
+                    Some(library::playlist_tracks(&fields, &library.albums)),
                 )),
                 Err(Error::Ack(_)) => publish(Event::Playlist(name.to_owned(), None)),
                 Err(error) => return Err(error),
@@ -321,12 +342,25 @@ impl Refresh {
             publish(Event::Outputs(outputs(&conn.command("outputs")?)));
         }
         if self.database {
-            *albums = Arc::new(library::albums(&conn.command("listallinfo")?));
-            publish(Event::Albums(Arc::clone(albums)));
+            let fields = conn.command("listallinfo")?;
+            library.albums = Arc::new(library::albums(&fields));
+            publish(Event::Albums(Arc::clone(&library.albums)));
+            let artists = query_result(list_artists(|command| conn.command(command)).map(
+                |(tag, names)| {
+                    library.artist_tag = tag;
+                    Arc::new(library::artist_index(
+                        names.into_iter(),
+                        tag,
+                        &fields,
+                        &library.albums,
+                    ))
+                },
+            ))?;
+            publish(Event::Artists(artists));
         }
         if self.queue {
             let fields = conn.command("playlistinfo")?;
-            publish(Event::Queue(library::queue_songs(&fields, albums)));
+            publish(Event::Queue(library::queue_songs(&fields, &library.albums)));
         }
         Ok(())
     }
@@ -343,7 +377,7 @@ fn command_loop(
     while running.load(Ordering::Relaxed) {
         let mut session = || -> Result<()> {
             let mut conn = config.connect()?;
-            let mut albums = Arc::default();
+            let mut library = Library::default();
             let mut can_discover = false;
             report_ack(
                 conn.command("commands").map(|fields| {
@@ -365,7 +399,7 @@ fn command_loop(
                 ..Refresh::STATUS
             };
             report_ack(
-                initial.run(&mut conn, &mut albums, watched.as_deref(), &publish),
+                initial.run(&mut conn, &mut library, watched.as_deref(), &publish),
                 &publish,
             )?;
             delay = FIRST_RETRY;
@@ -378,19 +412,19 @@ fn command_loop(
                             ..Refresh::default()
                         };
                         report_ack(
-                            refresh.run(&mut conn, &mut albums, watched.as_deref(), &publish),
+                            refresh.run(&mut conn, &mut library, watched.as_deref(), &publish),
                             &publish,
                         )?;
                     }
                     Ok(Request::Action(action)) => {
                         let refresh = action.refresh();
                         let discovering = matches!(action, Action::Discover);
-                        let result = action.run(&mut conn, &albums, &publish);
+                        let result = action.run(&mut conn, &library, &publish);
                         let should_refresh = result.is_ok() || !discovering;
                         report_ack(result, &publish)?;
                         if should_refresh {
                             report_ack(
-                                refresh.run(&mut conn, &mut albums, watched.as_deref(), &publish),
+                                refresh.run(&mut conn, &mut library, watched.as_deref(), &publish),
                                 &publish,
                             )?;
                         }
@@ -400,7 +434,7 @@ fn command_loop(
                     }
                     Ok(Request::Refresh(refresh)) => {
                         report_ack(
-                            refresh.run(&mut conn, &mut albums, watched.as_deref(), &publish),
+                            refresh.run(&mut conn, &mut library, watched.as_deref(), &publish),
                             &publish,
                         )?;
                     }
@@ -482,9 +516,10 @@ fn idle_loop(config: &Config, requests: &Sender<Request>, running: &AtomicBool) 
 impl Action {
     fn refresh(&self) -> Refresh {
         match self {
-            Self::FetchCover(_) | Self::WatchPlaylist(_) | Self::Search { .. } => {
-                Refresh::default()
-            }
+            Self::FetchCover(_)
+            | Self::WatchPlaylist(_)
+            | Self::Search { .. }
+            | Self::LoadArtist { .. } => Refresh::default(),
             Self::CreatePlaylist { .. }
             | Self::RenamePlaylist { .. }
             | Self::DeletePlaylist(_)
@@ -492,6 +527,7 @@ impl Action {
             | Self::RemoveFromPlaylist { .. }
             | Self::MoveInPlaylist { .. } => Refresh::PLAYLISTS,
             Self::PlayPlaylist { .. }
+            | Self::PlayArtist { .. }
             | Self::QueueAlbum { .. }
             | Self::PlayNext { .. }
             | Self::AddAndPlay(_)
@@ -514,7 +550,8 @@ impl Action {
         }
     }
 
-    fn run(self, conn: &mut Connection, albums: &[Album], publish: &impl Fn(Event)) -> Result<()> {
+    fn run(self, conn: &mut Connection, library: &Library, publish: &impl Fn(Event)) -> Result<()> {
+        let albums = &library.albums;
         let command = match self {
             Self::PlayPause(state) => match state {
                 Playback::Playing => "pause 1",
@@ -537,14 +574,33 @@ impl Action {
             }
             Self::WatchPlaylist(_) => return Ok(()),
             Self::Search { revision, query } => {
-                let result = search_command(&query).and_then(|command| conn.command(&command));
-                let results = match result {
-                    Ok(fields) => Ok(Arc::new(library::search_results(&fields))),
-                    Err(error @ Error::Io(_)) => return Err(error),
-                    Err(error) => Err(error.to_string()),
-                };
+                let result = search_command(&query)
+                    .and_then(|command| conn.command(&command))
+                    .map(|fields| {
+                        Arc::new(library::search_results(&fields, library.artist_tag, &query))
+                    });
+                let results = query_result(result)?;
                 publish(Event::Search(revision, results));
                 return Ok(());
+            }
+            Self::LoadArtist { revision, name } => {
+                let result = find_artist(conn, library.artist_tag, &name)
+                    .map(|fields| Arc::new(library::artist_details(&fields, albums)));
+                publish(Event::Artist(revision, query_result(result)?));
+                return Ok(());
+            }
+            Self::PlayArtist {
+                name,
+                shuffle,
+                keep,
+            } => {
+                let fields = find_artist(conn, library.artist_tag, &name)?;
+                let mut files = library::song_files(&fields).peekable();
+                if files.peek().is_none() {
+                    return Err(Error::Argument("This artist has no songs in the library"));
+                }
+                replace_with_files(conn, files, shuffle)?;
+                return start(conn, Source::Artist(name), 0, &keep, publish);
             }
             Self::PlayPlaylist { name, mode, keep } => {
                 let quoted = playlist_name(&name)?;
@@ -681,6 +737,40 @@ fn search_command(query: &str) -> Result<String> {
     Ok(format!("search any {query}"))
 }
 
+fn query_result<T>(result: Result<T>) -> Result<std::result::Result<T, String>> {
+    match result {
+        Ok(value) => Ok(Ok(value)),
+        Err(error @ Error::Io(_)) => Err(error),
+        Err(error) => Ok(Err(error.to_string())),
+    }
+}
+
+fn list_artists(
+    mut command: impl FnMut(&str) -> Result<Fields>,
+) -> Result<(ArtistTag, Vec<String>)> {
+    let names = |fields: Fields, tag: ArtistTag| {
+        fields
+            .values(tag.name())
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let album_artists = names(command("list albumartist")?, ArtistTag::AlbumArtist);
+    if album_artists.is_empty() {
+        Ok((
+            ArtistTag::Artist,
+            names(command("list artist")?, ArtistTag::Artist),
+        ))
+    } else {
+        Ok((ArtistTag::AlbumArtist, album_artists))
+    }
+}
+
+fn find_artist(conn: &mut Connection, tag: ArtistTag, name: &str) -> Result<Fields> {
+    let name = quote(name).ok_or(Error::Argument("Artist names must fit on one line"))?;
+    conn.command(&format!("find {} {name}", tag.name()))
+}
+
 fn playlist_name(name: &str) -> Result<String> {
     quote(name).ok_or(Error::Argument("Playlist names must fit on one line"))
 }
@@ -700,14 +790,30 @@ fn queue_album(
             .position(|track| track.file == file)
             .ok_or(Error::Argument("This track is no longer on the album"))?,
     };
+    replace_with_files(
+        conn,
+        album.tracks.iter().map(|track| track.file.as_str()),
+        false,
+    )?;
+    start(conn, Source::Album(album.key.clone()), from, keep, publish)
+}
+
+fn replace_with_files<'a>(
+    conn: &mut Connection,
+    files: impl Iterator<Item = &'a str>,
+    shuffle: bool,
+) -> Result<()> {
     let mut list = String::from("command_list_begin\nclear\n");
-    for track in &album.tracks {
-        let file = quote(&track.file).ok_or(Error::Argument("Invalid track URI"))?;
+    for file in files {
+        let file = quote(file).ok_or(Error::Argument("Invalid track URI"))?;
         let _ = writeln!(list, "add {file}");
+    }
+    if shuffle {
+        list.push_str("shuffle\n");
     }
     list.push_str("command_list_end");
     conn.command(&list)?;
-    start(conn, Source::Album(album.key.clone()), from, keep, publish)
+    Ok(())
 }
 
 /// Plays `from` in the freshly loaded queue, then puts the manually queued songs back right
@@ -778,6 +884,37 @@ pub(crate) fn test_library(response: &str) -> Vec<Album> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artist_list_falls_back_only_when_album_artist_is_empty() {
+        let mut commands = Vec::new();
+        let (tag, names) = list_artists(|command| {
+            commands.push(command.to_owned());
+            Ok(Fields(vec![
+                ("AlbumArtist".into(), "".into()),
+                ("AlbumArtist".into(), "Björk".into()),
+            ]))
+        })
+        .unwrap();
+        assert_eq!(tag, ArtistTag::AlbumArtist);
+        assert_eq!(names, ["Björk"]);
+        assert_eq!(commands, ["list albumartist"]);
+
+        commands.clear();
+        let (tag, names) = list_artists(|command| {
+            commands.push(command.to_owned());
+            let (key, value) = match command {
+                "list albumartist" => ("AlbumArtist", " "),
+                "list artist" => ("Artist", "Track credit"),
+                other => panic!("unexpected command: {other}"),
+            };
+            Ok(Fields(vec![(key.into(), value.into())]))
+        })
+        .unwrap();
+        assert_eq!(tag, ArtistTag::Artist);
+        assert_eq!(names, ["Track credit"]);
+        assert_eq!(commands, ["list albumartist", "list artist"]);
+    }
 
     #[test]
     fn search_quotes_mpd_arguments() {

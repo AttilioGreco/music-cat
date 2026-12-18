@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use crate::theme::icons as icon;
 use chrono::Timelike;
 use eframe::egui::{
@@ -53,27 +55,12 @@ impl App {
             return;
         };
 
-        let available = ui.available_width();
-        let gap = theme::ALBUM_GAP;
-        let columns = (((available + gap) / (theme::ALBUM_CARD_MIN + gap)) as usize).max(1);
-        let width = ((available + gap) / columns as f32 - gap).max(0.0);
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = gap;
-            egui::ScrollArea::vertical()
-                .id_salt("album-grid")
-                .show_rows(
-                    ui,
-                    width + theme::ALBUM_CARD_LABELS,
-                    albums.len().div_ceil(columns),
-                    |ui, rows| {
-                        for row in rows {
-                            let start = row * columns;
-                            let end = (start + columns).min(albums.len());
-                            self.album_cards(ui, albums[start..end].iter(), width, true);
-                        }
-                    },
-                );
-        });
+        card_grid(
+            ui,
+            egui::ScrollArea::vertical().id_salt("album-grid"),
+            albums.len(),
+            |ui, row, width| self.album_cards(ui, albums[row].iter(), width, true),
+        );
     }
 
     fn library(&self, ui: &mut Ui) -> Option<std::sync::Arc<Vec<Album>>> {
@@ -95,40 +82,15 @@ impl App {
         width: f32,
         show_play: bool,
     ) {
-        let height = width + theme::ALBUM_CARD_LABELS;
-        let stride = width + theme::ALBUM_GAP;
-        let row_width = albums.len() as f32 * stride - theme::ALBUM_GAP;
-        let (_, row) = ui.allocate_space(vec2(row_width, height));
-        for (index, album) in albums.enumerate() {
-            let rect = Rect::from_min_size(
-                row.min + vec2(stride * index as f32, 0.0),
-                vec2(width, height),
-            );
-            if ui.is_rect_visible(rect) {
-                self.album_card(ui, album, rect, show_play);
-            }
-        }
+        card_row(ui, albums, width, |ui, album, rect| {
+            self.album_card(ui, album, rect, show_play);
+        });
     }
 
     fn album_card(&mut self, ui: &mut Ui, album: &Album, rect: Rect, show_play: bool) {
         let id = ui.make_persistent_id(&album.key);
-        let response = ui.interact(rect, id, Sense::click());
-        response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &album.key.title));
+        let (response, fade) = card_response(ui, rect, id, &album.key.title);
         let active = response.container_contains_pointer() || response.has_focus();
-        let fade =
-            ui.ctx()
-                .animate_bool_with_time(id.with("hover"), active, ui.style().animation_time);
-        ui.painter()
-            .rect_filled(rect, theme::CARD, theme::ELEVATED.gamma_multiply(fade));
-        if response.has_focus() {
-            ui.painter().rect_stroke(
-                rect,
-                theme::CARD,
-                egui::Stroke::new(1.0, theme::SECONDARY),
-                egui::StrokeKind::Inside,
-            );
-        }
 
         let inner = rect.shrink(theme::ALBUM_CARD_PADDING);
         let cover_rect = Rect::from_min_size(inner.min, Vec2::splat(inner.width()));
@@ -140,6 +102,7 @@ impl App {
         contents.add(CoverImage {
             size: inner.width(),
             cover,
+            initial: None,
         });
         contents.add_space(theme::ALBUM_CARD_PADDING - theme::TABLE_ROW_GAP);
         contents.add(
@@ -256,7 +219,11 @@ impl App {
         page_header(ui, header, |art, size, rect| {
             self.request_cover(art, rect, &album.key);
             let cover = self.covers.get(&album.key);
-            art.add(CoverImage { size, cover });
+            art.add(CoverImage {
+                size,
+                cover,
+                initial: None,
+            });
         });
     }
 
@@ -316,6 +283,81 @@ impl App {
             self.dispatch(Action::FetchCover(key.clone()));
         }
     }
+}
+
+pub(super) fn card_grid(
+    ui: &mut Ui,
+    scroll: egui::ScrollArea,
+    len: usize,
+    mut draw_row: impl FnMut(&mut Ui, Range<usize>, f32),
+) {
+    let available = ui.available_width();
+    let gap = theme::ALBUM_GAP;
+    let columns = (((available + gap) / (theme::ALBUM_CARD_MIN + gap)) as usize).max(1);
+    let width = ((available + gap) / columns as f32 - gap).max(0.0);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = gap;
+        scroll.show_rows(
+            ui,
+            width + theme::ALBUM_CARD_LABELS,
+            len.div_ceil(columns),
+            |ui, rows| {
+                for row in rows {
+                    let start = row * columns;
+                    draw_row(ui, start..(start + columns).min(len), width);
+                }
+            },
+        );
+    });
+}
+
+pub(super) fn card_row<T>(
+    ui: &mut Ui,
+    items: impl ExactSizeIterator<Item = T>,
+    width: f32,
+    mut draw_card: impl FnMut(&mut Ui, T, Rect),
+) {
+    if items.len() == 0 {
+        return;
+    }
+    let height = width + theme::ALBUM_CARD_LABELS;
+    let stride = width + theme::ALBUM_GAP;
+    let row_width = items.len() as f32 * stride - theme::ALBUM_GAP;
+    let (_, row) = ui.allocate_space(vec2(row_width, height));
+    for (index, item) in items.enumerate() {
+        let rect = Rect::from_min_size(
+            row.min + vec2(stride * index as f32, 0.0),
+            vec2(width, height),
+        );
+        if ui.is_rect_visible(rect) {
+            draw_card(ui, item, rect);
+        }
+    }
+}
+
+pub(super) fn card_response(
+    ui: &Ui,
+    rect: Rect,
+    id: egui::Id,
+    title: &str,
+) -> (egui::Response, f32) {
+    let response = ui.interact(rect, id, Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
+    let active = response.container_contains_pointer() || response.has_focus();
+    let fade = ui
+        .ctx()
+        .animate_bool_with_time(id.with("hover"), active, ui.style().animation_time);
+    ui.painter()
+        .rect_filled(rect, theme::CARD, theme::ELEVATED.gamma_multiply(fade));
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            theme::CARD,
+            egui::Stroke::new(1.0, theme::SECONDARY),
+            egui::StrokeKind::Inside,
+        );
+    }
+    (response, fade)
 }
 
 pub(super) struct Header<'a> {

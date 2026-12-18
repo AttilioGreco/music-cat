@@ -6,12 +6,12 @@ use std::{
 use eframe::egui::{self, RichText, Ui};
 
 use super::{
-    App,
+    App, IconButton, View,
     playlists::{Row, track_row, track_table_header},
 };
 use crate::{
     mpd::{Action, Playback, SearchResults},
-    theme,
+    theme::{self, icons as icon},
 };
 
 const DEBOUNCE: Duration = Duration::from_millis(200);
@@ -89,13 +89,12 @@ impl App {
         if std::mem::take(&mut self.search.focus) {
             ui.memory_mut(|memory| memory.request_focus(field));
         }
-        let edit = ui.add(
-            egui::TextEdit::singleline(&mut self.search.input)
-                .id(field)
-                .desired_width(ui.available_width())
-                .hint_text("Title, artist, or album"),
-        );
-        if edit.changed() {
+        if search_field(
+            ui,
+            &mut self.search.input,
+            field,
+            "What do you want to listen to?",
+        ) {
             self.search.restart(now);
         }
         if self.model.connected {
@@ -132,21 +131,25 @@ impl App {
         let revision = self.search.revision;
         if !results.artists.is_empty() {
             ui.label(theme::bold("Artists").size(theme::QUEUE_TITLE_SIZE));
-            egui::ScrollArea::horizontal()
-                .id_salt(("search-artists", revision))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        for artist in &results.artists {
-                            let chip = egui::Button::new(artist)
-                                .corner_radius(theme::PILL)
-                                .fill(theme::ELEVATED);
-                            if ui.add(chip).clicked() {
-                                self.search.set_query(artist.clone(), Instant::now());
-                                ui.ctx().request_repaint();
-                            }
-                        }
-                    });
-                });
+            let width = (theme::SEARCH_ARTIST_CHIP_WIDTH.min(ui.available_width())
+                - 2.0 * ui.spacing().button_padding.x)
+                .max(0.0);
+            ui.horizontal_wrapped(|ui| {
+                for artist in &results.artists {
+                    let label = egui::WidgetText::from(artist).into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Truncate),
+                        width,
+                        egui::TextStyle::Button,
+                    );
+                    let chip = egui::Button::new(egui::WidgetText::from(label))
+                        .corner_radius(theme::PILL)
+                        .fill(theme::ELEVATED);
+                    if ui.add(chip).on_hover_text(artist).clicked() {
+                        self.navigate(View::Artist(artist.clone()));
+                    }
+                }
+            });
             ui.add_space(theme::PLAYER_GAP);
         }
         if let Some(library) = self.model.albums.clone() {
@@ -214,6 +217,50 @@ impl App {
                 );
         });
     }
+}
+
+/// Pill-shaped text field with a clear button; returns whether the text changed.
+pub(super) fn search_field(ui: &mut Ui, text: &mut String, id: egui::Id, hint: &str) -> bool {
+    egui::Frame::new()
+        .fill(theme::ELEVATED)
+        .corner_radius(theme::PILL)
+        .inner_margin(theme::SEARCH_FIELD_MARGIN)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    egui::Vec2::splat(theme::CONTROL_SIZE),
+                    egui::Label::new(
+                        theme::icon(icon::SEARCH, theme::CONTROL_ICON_SIZE).color(theme::SECONDARY),
+                    ),
+                );
+                let show_clear = !text.is_empty();
+                let clear_width = if show_clear {
+                    theme::CONTROL_SIZE + ui.spacing().item_spacing.x
+                } else {
+                    0.0
+                };
+                let width = (ui.available_width() - clear_width).max(0.0);
+                let changed = ui
+                    .add(
+                        egui::TextEdit::singleline(text)
+                            .id(id)
+                            .frame(egui::Frame::NONE)
+                            .min_size(egui::vec2(0.0, theme::CONTROL_SIZE))
+                            .align(egui::Align2::LEFT_CENTER)
+                            .desired_width(width)
+                            .hint_text(hint),
+                    )
+                    .changed();
+                let clear = show_clear && ui.add(IconButton(icon::X, "Clear", false)).clicked();
+                if clear {
+                    text.clear();
+                    ui.memory_mut(|memory| memory.request_focus(id));
+                }
+                changed || clear
+            })
+            .inner
+        })
+        .inner
 }
 
 #[cfg(test)]

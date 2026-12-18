@@ -163,6 +163,10 @@ impl App {
                     format!("Playing from Album · {}", key.title),
                     Some(View::Album(key.clone())),
                 ),
+                Some(Source::Artist(name)) => (
+                    format!("Playing from Artist · {name}"),
+                    Some(View::Artist(name.clone())),
+                ),
                 Some(Source::Playlist(name)) => (
                     format!("Playing from Playlist · {name}"),
                     Some(View::Playlist(name.clone())),
@@ -195,7 +199,9 @@ impl App {
         if !rest.is_empty() {
             items.push(match self.state.context.as_ref().map(|c| &c.source) {
                 Some(Source::Album(key)) => header(&format!("Next from {}", key.title), false),
-                Some(Source::Playlist(name)) => header(&format!("Next from {name}"), false),
+                Some(Source::Artist(name) | Source::Playlist(name)) => {
+                    header(&format!("Next from {name}"), false)
+                }
                 None => header("Next up", false),
             });
             items.extend(rest.into_iter().map(Item::Song));
@@ -609,6 +615,18 @@ mod tests {
                 .context
                 .is_none()
         );
+    }
+
+    #[test]
+    fn artist_context_survives_reload_and_is_validated_against_the_queue() {
+        let mut original = state(&[1, 2], &[7]);
+        original.context.as_mut().unwrap().source = Source::Artist("Björk".into());
+        let mut loaded: State =
+            serde_json::from_str(&serde_json::to_string(&original).unwrap()).unwrap();
+        assert_eq!(loaded.context, original.context);
+        assert!(!loaded.reconcile(&queue(&[1, 7, 2])));
+        assert!(loaded.reconcile(&queue(&[2, 7, 1])));
+        assert!(loaded.context.is_none());
     }
 
     #[test]

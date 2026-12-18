@@ -11,14 +11,15 @@ use eframe::egui::{
 
 use crate::{
     mpd::{
-        Action, Album, AlbumKey, Client, Event, Output, Playback, PlaylistTrack, QueueSong, Song,
-        Status,
+        Action, Album, AlbumKey, Artist, Client, Event, Output, Playback, PlaylistTrack, QueueSong,
+        Song, Status,
     },
     screenshot::Screenshot,
     theme,
 };
 
 mod albums;
+mod artists;
 mod covers;
 mod playlists;
 mod queue;
@@ -33,6 +34,7 @@ enum View {
     Albums,
     Album(AlbumKey),
     Artists,
+    Artist(String),
     Search,
     Playlist(String),
 }
@@ -45,7 +47,7 @@ impl View {
             Self::Album(key) => &key.title,
             Self::Artists => "Artists",
             Self::Search => "Search",
-            Self::Playlist(name) => name,
+            Self::Artist(name) | Self::Playlist(name) => name,
         }
     }
 }
@@ -60,6 +62,7 @@ struct Model {
     outputs: Option<Vec<Output>>,
     can_discover: bool,
     albums: Option<Arc<Vec<Album>>>,
+    artists: Option<Result<Arc<Vec<Artist>>, String>>,
     playlist: Option<PlaylistData>,
     queue: Vec<QueueSong>,
 }
@@ -76,6 +79,7 @@ pub struct App {
     history: Vec<View>,
     startup_album: Option<usize>,
     search: search::State,
+    artists: artists::State,
     covers: covers::Covers,
     model: Model,
     discovering: bool,
@@ -101,29 +105,34 @@ impl App {
         let startup_album = startup
             .strip_prefix("album:")
             .and_then(|index| index.parse().ok());
-        let startup_playlist = startup.strip_prefix("playlist:").map(str::to_owned);
         let startup_search = startup.strip_prefix("search:");
         let mut state = queue::State::load();
         state.queue_open |= std::env::var_os("MCAT_GUI_QUEUE").is_some();
-        let start_in_albums = startup == "albums" || startup_album.is_some();
+        let view = if let Some(name) = startup.strip_prefix("playlist:") {
+            View::Playlist(name.to_owned())
+        } else if let Some(name) = startup.strip_prefix("artist:") {
+            View::Artist(name.to_owned())
+        } else if startup_search.is_some() {
+            View::Search
+        } else if startup == "albums" || startup_album.is_some() {
+            View::Albums
+        } else if startup == "artists" {
+            View::Artists
+        } else {
+            View::Home
+        };
+        let history = match &view {
+            View::Home => Vec::new(),
+            View::Artist(_) => vec![View::Home, View::Artists],
+            _ => vec![View::Home],
+        };
         Ok(Self {
             mpd: Client::spawn(move || ctx.request_repaint())?,
-            view: match startup_playlist {
-                Some(name) => View::Playlist(name),
-                None if startup_search.is_some() => View::Search,
-                None if start_in_albums => View::Albums,
-                None => View::Home,
-            },
-            history: if start_in_albums
-                || startup.starts_with("playlist:")
-                || startup_search.is_some()
-            {
-                vec![View::Home]
-            } else {
-                Vec::new()
-            },
+            view,
+            history,
             startup_album,
             search: search::State::new(startup_search),
+            artists: artists::State::default(),
             covers: covers::Covers::default(),
             model: Model::default(),
             discovering: false,
@@ -146,6 +155,7 @@ impl App {
     fn navigate(&mut self, view: View) {
         self.startup_album = None;
         if self.view != view {
+            self.artists.invalidate();
             self.search.focus = view == View::Search;
             self.history.push(std::mem::replace(&mut self.view, view));
         }
@@ -154,6 +164,7 @@ impl App {
     fn back(&mut self) {
         self.startup_album = None;
         if let Some(view) = self.history.pop() {
+            self.artists.invalidate();
             self.search.focus = view == View::Search;
             self.view = view;
         }
@@ -197,8 +208,11 @@ impl App {
             (View::Artists, icon::MICROPHONE),
             (View::Search, icon::SEARCH),
         ] {
-            let active =
-                self.view == view || matches!((&self.view, &view), (View::Album(_), View::Albums));
+            let active = self.view == view
+                || matches!(
+                    (&self.view, &view),
+                    (View::Album(_), View::Albums) | (View::Artist(_), View::Artists)
+                );
             if nav_item(ui, glyph, view.title(), active) {
                 self.navigate(view);
             }
@@ -657,9 +671,10 @@ impl App {
                     View::Home => self.home(ui),
                     View::Albums => self.albums(ui),
                     View::Album(key) => self.album_page(ui, &key),
+                    View::Artists => self.artists_page(ui),
+                    View::Artist(name) => self.artist_page(ui, &name),
                     View::Playlist(name) => self.playlist_page(ui, &name),
                     View::Search => self.search_page(ui),
-                    view => albums::page_title(ui, view.title()),
                 }
             });
         self.dialog(ui.ctx());
@@ -690,6 +705,7 @@ impl eframe::App for App {
                     self.drag = None;
                     self.queue_drag = None;
                     self.search.restart(Instant::now());
+                    self.artists.invalidate();
                 }
                 Event::Playback(status, song, received) => {
                     if self.volume_due.is_none() {
@@ -731,6 +747,12 @@ impl eframe::App for App {
                     self.model.albums = Some(albums);
                 }
                 Event::Cover(key, cover) => self.covers.receive(ctx, key, cover),
+                Event::Artists(artists) => {
+                    self.model.artists = Some(artists);
+                    self.artists.invalidate();
+                    self.search.restart(Instant::now());
+                }
+                Event::Artist(revision, details) => self.artists.receive(revision, details),
                 Event::Search(revision, results) => self.search.receive(revision, results),
                 Event::DiscoveryFinished => self.discovering = false,
                 Event::Error(error) => self.toast = Some((error, Instant::now() + TOAST_DURATION)),
@@ -761,6 +783,8 @@ impl eframe::App for App {
             && self.model.outputs.is_some()
             && self.model.albums.is_some()
             && (self.view != View::Search || self.search.loaded())
+            && (self.view != View::Artists || self.model.artists.is_some())
+            && (!matches!(self.view, View::Artist(_)) || self.artists.loaded())
             && self.covers.pending.is_empty();
         if self
             .screenshot

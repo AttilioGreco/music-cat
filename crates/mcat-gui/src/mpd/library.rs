@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +25,88 @@ impl Album {
     pub fn cover_uri(&self) -> &str {
         &self.tracks[0].file
     }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) enum ArtistTag {
+    #[default]
+    AlbumArtist,
+    Artist,
+}
+
+impl ArtistTag {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AlbumArtist => "albumartist",
+            Self::Artist => "artist",
+        }
+    }
+
+    fn values(self, tags: &[(String, String)]) -> impl Iterator<Item = &str> {
+        tags.iter()
+            .filter(move |(key, value)| {
+                key.eq_ignore_ascii_case(self.name()) && !value.trim().is_empty()
+            })
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+pub struct Artist {
+    pub name: String,
+    pub cover: Option<AlbumKey>,
+}
+
+pub struct ArtistDetails {
+    pub albums: Vec<AlbumKey>,
+    pub songs: usize,
+}
+
+pub(super) fn artist_index(
+    names: impl Iterator<Item = String>,
+    tag: ArtistTag,
+    fields: &Fields,
+    albums: &[Album],
+) -> Vec<Artist> {
+    let tags_by_file: HashMap<_, _> = files(fields).collect();
+    let mut first_albums = HashMap::new();
+    for album in albums {
+        for track in &album.tracks {
+            if let Some(tags) = tags_by_file.get(&track.file) {
+                for name in tag.values(tags) {
+                    first_albums.entry(name).or_insert(&album.key);
+                }
+            }
+        }
+    }
+    let mut artists: Vec<_> = names
+        .map(|name| Artist {
+            cover: first_albums.get(name.as_str()).map(|key| (*key).clone()),
+            name,
+        })
+        .collect();
+    artists.sort_by_cached_key(|artist| artist.name.to_lowercase());
+    artists
+}
+
+pub(super) fn artist_details(fields: &Fields, albums: &[Album]) -> ArtistDetails {
+    let paths: HashSet<_> = song_files(fields).collect();
+    ArtistDetails {
+        albums: albums
+            .iter()
+            .filter(|album| {
+                album
+                    .tracks
+                    .iter()
+                    .any(|track| paths.contains(track.file.as_str()))
+            })
+            .map(|album| album.key.clone())
+            .collect(),
+        songs: paths.len(),
+    }
+}
+
+pub(super) fn song_files(fields: &Fields) -> impl Iterator<Item = &str> {
+    files(fields).map(|(path, _)| path.as_str())
 }
 
 pub struct Track {
@@ -66,9 +148,7 @@ fn artists(tags: &[(String, String)]) -> String {
 }
 
 fn artist_tags(tags: &[(String, String)]) -> impl Iterator<Item = &str> {
-    tags.iter()
-        .filter(|(key, value)| key.eq_ignore_ascii_case("Artist") && !value.trim().is_empty())
-        .map(|(_, value)| value.trim())
+    ArtistTag::Artist.values(tags).map(str::trim)
 }
 
 fn duration(tags: &[(String, String)]) -> f64 {
@@ -119,19 +199,15 @@ pub struct SearchResults {
     pub total: usize,
 }
 
-pub(super) fn search_results(fields: &Fields) -> SearchResults {
+pub(super) fn search_results(fields: &Fields, artist_tag: ArtistTag, query: &str) -> SearchResults {
     const GROUP_LIMIT: usize = 8;
     const SONG_LIMIT: usize = 200;
     let mut results = SearchResults::default();
+    let mut seen = HashSet::new();
     for (path, tags) in files(fields) {
-        if results.artists.len() < GROUP_LIMIT {
-            for artist in artist_tags(tags) {
-                if !results.artists.iter().any(|name| name == artist) {
-                    results.artists.push(artist.into());
-                    if results.artists.len() == GROUP_LIMIT {
-                        break;
-                    }
-                }
+        for artist in artist_tag.values(tags) {
+            if seen.insert(artist) {
+                results.artists.push(artist.into());
             }
         }
         if results.albums.len() < GROUP_LIMIT
@@ -155,6 +231,13 @@ pub(super) fn search_results(fields: &Fields) -> SearchResults {
         }
         results.total += 1;
     }
+    // Hits also come from titles and albums, so artists named like the query go first.
+    let query = query.trim().to_lowercase();
+    results.artists.sort_by_cached_key(|artist| {
+        let artist = artist.to_lowercase();
+        (!artist.starts_with(&query), !artist.contains(&query))
+    });
+    results.artists.truncate(GROUP_LIMIT);
     results
 }
 
@@ -356,11 +439,11 @@ mod tests {
                 ("AlbumArtist".into(), album_artist),
             ]);
         }
-        let results = search_results(&fields);
+        let results = search_results(&fields, ArtistTag::Artist, "guest 209");
         assert_eq!(results.total, 210);
         assert_eq!(results.songs.len(), 200);
         assert_eq!(results.artists.len(), 8);
-        assert_eq!(&results.artists[..2], ["Singer", "Guest 200"]);
+        assert_eq!(&results.artists[..2], ["Guest 209", "Singer"]);
         assert_eq!(results.albums.len(), 8);
         assert_eq!(results.albums[0].artist, "Band");
         assert_eq!(results.albums[0].directory, "copy 0");
