@@ -1,0 +1,741 @@
+use std::{
+    borrow::Cow,
+    collections::BTreeSet,
+    fmt::Write as _,
+    io,
+    path::PathBuf,
+    str::FromStr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
+};
+
+use mcat_core::{Library, Tag, Track};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    net::{TcpListener, TcpStream, tcp::OwnedReadHalf},
+    sync::broadcast::{self, error::TryRecvError},
+};
+
+use crate::player::Player;
+
+const MANY: usize = usize::MAX;
+const COMMANDS: &[(&str, usize, usize)] = &[
+    ("add", 1, 1),
+    ("addid", 1, 2),
+    ("binarylimit", 1, 1),
+    ("channels", 0, 0),
+    ("clear", 0, 0),
+    ("close", 0, 0),
+    ("commands", 0, 0),
+    ("config", 0, 0),
+    ("consume", 1, 1),
+    ("count", 0, MANY),
+    ("crossfade", 1, 1),
+    ("currentsong", 0, 0),
+    ("decoders", 0, 0),
+    ("delete", 1, 1),
+    ("deleteid", 1, 1),
+    ("disableoutput", 1, 1),
+    ("enableoutput", 1, 1),
+    ("find", 1, MANY),
+    ("getvol", 0, 0),
+    ("idle", 0, MANY),
+    ("list", 1, MANY),
+    ("listall", 0, 1),
+    ("listallinfo", 0, 1),
+    ("listplaylists", 0, 0),
+    ("lsinfo", 0, 1),
+    ("move", 2, 2),
+    ("moveid", 2, 2),
+    ("next", 0, 0),
+    ("noidle", 0, 0),
+    ("notcommands", 0, 0),
+    ("outputs", 0, 0),
+    ("password", 1, 1),
+    ("pause", 0, 1),
+    ("ping", 0, 0),
+    ("play", 0, 1),
+    ("playid", 0, 1),
+    ("plchanges", 1, 1),
+    ("plchangesposid", 1, 1),
+    ("playlistfind", 1, MANY),
+    ("playlistid", 0, 1),
+    ("playlistinfo", 0, 1),
+    ("playlistsearch", 1, MANY),
+    ("previous", 0, 0),
+    ("random", 1, 1),
+    ("readmessages", 0, 0),
+    ("repeat", 1, 1),
+    ("replay_gain_status", 0, 0),
+    ("rescan", 0, 1),
+    ("search", 1, MANY),
+    ("seek", 2, 2),
+    ("seekcur", 1, 1),
+    ("seekid", 2, 2),
+    ("setvol", 1, 1),
+    ("shuffle", 0, 1),
+    ("single", 1, 1),
+    ("stats", 0, 0),
+    ("status", 0, 0),
+    ("stop", 0, 0),
+    ("tagtypes", 0, MANY),
+    ("toggleoutput", 1, 1),
+    ("update", 0, 1),
+    ("urlhandlers", 0, 0),
+    ("volume", 1, 1),
+];
+const TAGS: &[(Tag, &str)] = &[
+    (Tag::Artist, "Artist"),
+    (Tag::AlbumArtist, "AlbumArtist"),
+    (Tag::Title, "Title"),
+    (Tag::Album, "Album"),
+    (Tag::Track, "Track"),
+    (Tag::Disc, "Disc"),
+    (Tag::Date, "Date"),
+    (Tag::Genre, "Genre"),
+];
+const SUBSYSTEMS: [&str; 7] = [
+    "database", "update", "playlist", "player", "mixer", "options", "output",
+];
+
+struct State {
+    library: Library,
+    player: Player,
+    last_scan: Option<SystemTime>,
+}
+
+struct Server {
+    state: Mutex<State>,
+    events: broadcast::Sender<&'static str>,
+    scanning: AtomicBool,
+    db_path: PathBuf,
+    music_dir: PathBuf,
+    started: Instant,
+}
+
+#[derive(Debug)]
+pub(crate) struct Error(u8, &'static str);
+
+pub(crate) type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    pub(crate) const UNKNOWN: Self = Self(5, "unknown command");
+    pub(crate) const MISSING_SONG: Self = Self(50, "no such song");
+
+    pub(crate) fn arg(message: &'static str) -> Self {
+        Self(2, message)
+    }
+
+    fn ack(self, out: &mut String, index: usize, command: &str) {
+        let _ = writeln!(out, "ACK [{}@{index}] {{{command}}} {}", self.0, self.1);
+    }
+}
+
+impl From<mcat_core::Error> for Error {
+    fn from(error: mcat_core::Error) -> Self {
+        if matches!(error, mcat_core::Error::UnknownTag(_)) {
+            return Self::arg("unknown tag");
+        }
+        tracing::error!(%error, "MPD library command failed");
+        Self(52, "library operation failed")
+    }
+}
+
+pub async fn serve(
+    listener: TcpListener,
+    library: Library,
+    db_path: PathBuf,
+    music_dir: PathBuf,
+    last_scan: Option<SystemTime>,
+) -> io::Result<()> {
+    let (events, _) = broadcast::channel(64);
+    let server = Arc::new(Server {
+        state: Mutex::new(State {
+            library,
+            player: Player::new(),
+            last_scan,
+        }),
+        events,
+        scanning: AtomicBool::new(false),
+        db_path,
+        music_dir,
+        started: Instant::now(),
+    });
+    loop {
+        let (socket, peer) = listener.accept().await?;
+        let server = Arc::clone(&server);
+        let events = server.events.subscribe();
+        tokio::spawn(async move {
+            if let Err(error) = connection(socket, &server, events).await {
+                tracing::debug!(%peer, %error, "MPD connection closed");
+            }
+        });
+    }
+}
+
+async fn connection(
+    socket: TcpStream,
+    server: &Arc<Server>,
+    mut events: broadcast::Receiver<&'static str>,
+) -> io::Result<()> {
+    let (read, mut write) = socket.into_split();
+    let mut lines = BufReader::new(read).lines();
+    let mut pending = BTreeSet::new();
+    let mut list: Option<(bool, Vec<String>)> = None;
+    write.write_all(b"OK MPD 0.24.0\n").await?;
+
+    'connection: while let Some(line) = lines.next_line().await? {
+        let (command, args) = split_command(&line);
+        let mut out = String::new();
+        let mut ok = true;
+        if let Some((_, commands)) = &mut list
+            && !(command == "command_list_end" && args.is_empty())
+        {
+            commands.push(line);
+            continue;
+        }
+        if let Some((list_ok, commands)) = list.take() {
+            for (index, line) in commands.iter().enumerate() {
+                let (command, args) = split_command(line);
+                match parse_args(command, args)
+                    .and_then(|args| server.command(command, &args, &mut out))
+                {
+                    Ok(false) if list_ok => out.push_str("list_OK\n"),
+                    Ok(false) => {}
+                    Ok(true) => {
+                        write.write_all(out.as_bytes()).await?;
+                        break 'connection;
+                    }
+                    Err(error) => {
+                        error.ack(&mut out, index, command);
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        } else if matches!(command, "command_list_begin" | "command_list_ok_begin") {
+            if args.is_empty() {
+                list = Some((command == "command_list_ok_begin", Vec::new()));
+                continue;
+            }
+            Error::arg("wrong number of arguments").ack(&mut out, 0, command);
+            ok = false;
+        } else {
+            match parse_args(command, args) {
+                Ok(args) if command == "idle" => {
+                    if !idle(&args, &mut lines, &mut events, &mut pending, &mut out).await? {
+                        break;
+                    }
+                    write.write_all(out.as_bytes()).await?;
+                    continue;
+                }
+                Ok(_) if command == "noidle" => continue,
+                Ok(args) => match server.command(command, &args, &mut out) {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(error) => {
+                        error.ack(&mut out, 0, command);
+                        ok = false;
+                    }
+                },
+                Err(error) => {
+                    error.ack(&mut out, 0, command);
+                    ok = false;
+                }
+            }
+        }
+        if ok {
+            out.push_str("OK\n");
+        }
+        write.write_all(out.as_bytes()).await?;
+    }
+    Ok(())
+}
+
+async fn idle(
+    args: &[String],
+    lines: &mut Lines<BufReader<OwnedReadHalf>>,
+    events: &mut broadcast::Receiver<&'static str>,
+    pending: &mut BTreeSet<&'static str>,
+    out: &mut String,
+) -> io::Result<bool> {
+    let requested = |name: &str| args.is_empty() || args.iter().any(|arg| arg == name);
+    loop {
+        loop {
+            match events.try_recv() {
+                Ok(name) => {
+                    pending.insert(name);
+                }
+                Err(TryRecvError::Lagged(_)) => pending.extend(SUBSYSTEMS),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Closed) => return Ok(false),
+            }
+        }
+        if pending.iter().copied().any(requested) {
+            pending.retain(|name| {
+                if requested(name) {
+                    let _ = writeln!(out, "changed: {name}");
+                    return false;
+                }
+                true
+            });
+            out.push_str("OK\n");
+            return Ok(true);
+        }
+        tokio::select! {
+            biased;
+            line = lines.next_line() => {
+                let Some(line) = line? else { return Ok(false) };
+                let (command, args) = split_command(&line);
+                match (command, args) {
+                    ("close", "") => return Ok(false),
+                    ("noidle", "") => out.push_str("OK\n"),
+                    _ => Error::arg("expected noidle while idling").ack(out, 0, command),
+                }
+                return Ok(true);
+            }
+            event = events.recv() => match event {
+                Ok(name) => { pending.insert(name); }
+                Err(broadcast::error::RecvError::Lagged(_)) => pending.extend(SUBSYSTEMS),
+                Err(broadcast::error::RecvError::Closed) => return Ok(false),
+            }
+        }
+    }
+}
+
+fn split_command(line: &str) -> (&str, &str) {
+    let line = line.trim_start_matches([' ', '\t']);
+    let (command, args) = line.split_once([' ', '\t']).unwrap_or((line, ""));
+    (command, args.trim_matches([' ', '\t']))
+}
+
+fn parse_args(command: &str, input: &str) -> Result<Vec<String>> {
+    let (_, min, max) = COMMANDS
+        .iter()
+        .find(|&&(name, _, _)| name == command)
+        .ok_or(Error::UNKNOWN)?;
+    let args = tokenize(input)?;
+    if !(*min..=*max).contains(&args.len()) {
+        return Err(Error::arg("wrong number of arguments"));
+    }
+    Ok(args)
+}
+
+fn tokenize(input: &str) -> Result<Vec<String>> {
+    let mut args = Vec::new();
+    let mut chars = input.chars().peekable();
+    while let Some(first) = chars.next() {
+        let mut arg = String::new();
+        match first {
+            ' ' | '\t' => continue,
+            '"' => {
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some(escaped @ ('"' | '\\')) => arg.push(escaped),
+                            _ => return Err(Error::arg("invalid escape")),
+                        },
+                        Some(ch) => arg.push(ch),
+                        None => return Err(Error::arg("unterminated quoted argument")),
+                    }
+                }
+                if chars.peek().is_some_and(|ch| !matches!(ch, ' ' | '\t')) {
+                    return Err(Error::arg("expected an argument separator"));
+                }
+            }
+            ch => {
+                arg.push(ch);
+                while let Some(&ch) = chars.peek().filter(|ch| !matches!(ch, ' ' | '\t')) {
+                    chars.next();
+                    arg.push(ch);
+                }
+            }
+        }
+        args.push(arg);
+    }
+    Ok(args)
+}
+
+pub(crate) fn number<T: FromStr>(arg: &str) -> Result<T> {
+    arg.parse().map_err(|_| Error::arg("invalid number"))
+}
+
+impl Server {
+    fn command(self: &Arc<Self>, command: &str, args: &[String], out: &mut String) -> Result<bool> {
+        let mut state = self.state.lock().unwrap();
+        let uri = args.first().map_or("", String::as_str);
+        match command {
+            "close" => return Ok(true),
+            "idle" | "noidle" => {
+                return Err(Error::arg("command is not allowed in a command list"));
+            }
+            "ping" | "password" | "binarylimit" | "notcommands" | "urlhandlers" | "decoders"
+            | "listplaylists" | "channels" | "readmessages" => {}
+            "config" => return Err(Error(4, "permission denied")),
+            "commands" => {
+                for &(name, _, _) in COMMANDS {
+                    if name != "config" {
+                        let _ = writeln!(out, "command: {name}");
+                    }
+                }
+            }
+            "tagtypes" if args.is_empty() => {
+                for name in [
+                    "Artist",
+                    "AlbumArtist",
+                    "Album",
+                    "Title",
+                    "Track",
+                    "Disc",
+                    "Date",
+                    "Genre",
+                ] {
+                    let _ = writeln!(out, "tagtype: {name}");
+                }
+            }
+            "tagtypes" if matches!(uri, "clear" | "all" | "enable" | "disable") => {}
+            "tagtypes" => return Err(Error::arg("unknown tagtypes operation")),
+            "outputs" => {
+                out.push_str("outputid: 0\noutputname: local\nplugin: null\noutputenabled: 1\n")
+            }
+            "enableoutput" | "disableoutput" | "toggleoutput" => {
+                if number::<u32>(uri)? != 0 {
+                    return Err(Error(50, "no such output"));
+                }
+                let _ = self.events.send("output");
+            }
+            "replay_gain_status" => out.push_str("replay_gain_mode: off\n"),
+            "status" => {
+                state.player.status(out);
+                if self.scanning.load(Ordering::Relaxed) {
+                    out.push_str("updating_db: 1\n");
+                }
+            }
+            "stats" => {
+                let stats = state.library.stats()?;
+                let db_update = state
+                    .last_scan
+                    .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+                    .map_or(0, |time| time.as_secs());
+                let _ = write!(
+                    out,
+                    "artists: {}\nalbums: {}\nsongs: {}\nuptime: {}\nplaytime: 0\ndb_playtime: {}\ndb_update: {db_update}\n",
+                    stats.artists,
+                    stats.albums,
+                    stats.songs,
+                    self.started.elapsed().as_secs(),
+                    stats.total_duration.as_secs(),
+                );
+            }
+            "update" | "rescan" => {
+                out.push_str("updating_db: 1\n");
+                if !self.scanning.swap(true, Ordering::Relaxed) {
+                    let _ = self.events.send("update");
+                    let server = Arc::clone(self);
+                    let force = command == "rescan";
+                    tokio::task::spawn_blocking(move || server.scan(force));
+                }
+            }
+            "add" | "addid" => {
+                let track = state.library.track_by_path(uri)?;
+                let tracks = match track {
+                    Some(track) => vec![track],
+                    None if command == "addid" => return Err(Error::MISSING_SONG),
+                    None => tracks_under(&state.library, uri)?,
+                };
+                let pos = args.get(1).map(|arg| number(arg)).transpose()?;
+                let id = state.player.add(tracks, pos, &self.events)?;
+                if command == "addid" {
+                    let _ = writeln!(out, "Id: {id}");
+                }
+            }
+            "lsinfo" | "listall" | "listallinfo" => browse(&state.library, command, uri, out)?,
+            "find" | "search" | "count" => {
+                let search = command == "search";
+                let filters = filters(args, search)?;
+                let tracks = filtered_tracks(&state.library, &filters, search)?;
+                if command == "count" {
+                    let duration: Duration = tracks.iter().map(|track| track.duration).sum();
+                    let _ = write!(
+                        out,
+                        "songs: {}\nplaytime: {}\n",
+                        tracks.len(),
+                        duration.as_secs()
+                    );
+                } else {
+                    for track in &tracks {
+                        song(out, track);
+                    }
+                }
+            }
+            "list" => list_values(&state.library, args, out)?,
+            _ => state.player.command(command, args, out, &self.events)?,
+        }
+        Ok(false)
+    }
+
+    fn scan(&self, force: bool) {
+        let result = Library::open(&self.db_path, &self.music_dir).and_then(|mut library| {
+            if force {
+                library.rescan()
+            } else {
+                library.update()
+            }
+        });
+        let mut state = self.state.lock().unwrap();
+        match result {
+            Ok(_) => {
+                state.last_scan = Some(SystemTime::now());
+                let _ = self.events.send("database");
+            }
+            Err(error) => tracing::error!(%error, "Music library scan failed"),
+        }
+        self.scanning.store(false, Ordering::Relaxed);
+        let _ = self.events.send("update");
+    }
+}
+
+fn tracks_under(library: &Library, path: &str) -> Result<Vec<Track>> {
+    let tracks = library.tracks_under(path)?;
+    if tracks.is_empty() && !path.trim_end_matches('/').is_empty() {
+        return Err(Error(50, "no such directory"));
+    }
+    Ok(tracks)
+}
+
+fn browse(library: &Library, command: &str, path: &str, out: &mut String) -> Result<()> {
+    let recursive = command != "lsinfo";
+    let (directories, tracks) = if let Some(track) = library.track_by_path(path)? {
+        (Vec::new(), vec![track])
+    } else if recursive {
+        let tracks = tracks_under(library, path)?;
+        let mut dirs = BTreeSet::new();
+        let offset = path.trim_end_matches('/').len();
+        for track in &tracks {
+            for (slash, _) in track
+                .path
+                .match_indices('/')
+                .filter(|&(slash, _)| slash > offset || offset == 0)
+            {
+                dirs.insert(&track.path[..slash]);
+            }
+        }
+        for dir in dirs {
+            let _ = writeln!(out, "directory: {dir}");
+        }
+        (Vec::new(), tracks)
+    } else {
+        let (dirs, tracks) = library.list_dir(path)?;
+        if dirs.is_empty() && tracks.is_empty() && !path.trim_end_matches('/').is_empty() {
+            return Err(Error(50, "no such directory"));
+        }
+        (dirs, tracks)
+    };
+    for dir in directories {
+        let _ = writeln!(out, "directory: {dir}");
+    }
+    for track in &tracks {
+        if command == "listall" {
+            let _ = writeln!(out, "file: {}", track.path);
+        } else {
+            song(out, track);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Field {
+    Tag(Tag),
+    File,
+    Any,
+}
+
+pub(crate) fn filters(args: &[String], search: bool) -> Result<Vec<(Field, String)>> {
+    if let [expression] = args
+        && expression.starts_with('(')
+    {
+        return Err(Error::arg("filter expressions not supported yet"));
+    }
+    let (pairs, remainder) = args.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(Error::arg("expected tag/value pairs"));
+    }
+    pairs
+        .iter()
+        .map(|[name, value]| {
+            let field = match name.to_ascii_lowercase().as_str() {
+                "file" => Field::File,
+                "any" if search => Field::Any,
+                "any" => return Ok(None),
+                name => Field::Tag(name.parse()?),
+            };
+            let value = if search {
+                value.to_lowercase()
+            } else {
+                value.clone()
+            };
+            Ok(Some((field, value)))
+        })
+        .filter_map(Result::transpose)
+        .collect()
+}
+
+fn tag_value(track: &Track, tag: Tag) -> Option<Cow<'_, str>> {
+    let value = match tag {
+        Tag::Artist => &track.artist,
+        Tag::AlbumArtist => &track.album_artist,
+        Tag::Title => &track.title,
+        Tag::Album => &track.album,
+        Tag::Track => return track.track_no.map(|n| Cow::Owned(n.to_string())),
+        Tag::Disc => return track.disc_no.map(|n| Cow::Owned(n.to_string())),
+        Tag::Date => &track.date,
+        Tag::Genre => &track.genre,
+    };
+    value.as_deref().map(Cow::Borrowed)
+}
+
+pub(crate) fn matches_filters(track: &Track, filters: &[(Field, String)], search: bool) -> bool {
+    filters.iter().all(|(field, value)| {
+        let matches = |candidate: &str| {
+            if search {
+                candidate.to_lowercase().contains(value)
+            } else {
+                candidate == value
+            }
+        };
+        match field {
+            Field::Tag(tag) => tag_value(track, *tag).is_some_and(|tag| matches(&tag)),
+            Field::File => matches(&track.path),
+            Field::Any => [&track.artist, &track.album, &track.title]
+                .into_iter()
+                .flatten()
+                .any(|tag| matches(tag)),
+        }
+    })
+}
+
+fn tag_filters(filters: &[(Field, String)]) -> Vec<(Tag, String)> {
+    filters
+        .iter()
+        .filter_map(|(field, value)| match field {
+            Field::Tag(tag) => Some((*tag, value.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn filtered_tracks(
+    library: &Library,
+    filters: &[(Field, String)],
+    search: bool,
+) -> Result<Vec<Track>> {
+    let tags = tag_filters(filters);
+    let mut tracks = if search {
+        library.search(&tags)?
+    } else {
+        library.find(&tags)?
+    };
+    if tags.len() != filters.len() {
+        tracks.retain(|track| matches_filters(track, filters, search));
+    }
+    Ok(tracks)
+}
+
+fn list_values(library: &Library, args: &[String], out: &mut String) -> Result<()> {
+    let tag: Tag = args[0].parse()?;
+    let name = TAGS.iter().find(|&&(field, _)| tag == field).unwrap().1;
+    let mut args = args[1..].to_vec();
+    if let [artist, groups @ ..] = args.as_slice()
+        && tag == Tag::Album
+        && !artist.starts_with('(')
+        && groups.len().is_multiple_of(2)
+        && groups
+            .iter()
+            .step_by(2)
+            .all(|arg| arg.eq_ignore_ascii_case("group"))
+    {
+        args.insert(0, "artist".into());
+    }
+    let mut i = 0;
+    while i + 1 < args.len() {
+        if args[i].eq_ignore_ascii_case("group") {
+            args.drain(i..i + 2);
+        } else {
+            i += 2;
+        }
+    }
+    let filters = filters(&args, false)?;
+    let tags = tag_filters(&filters);
+    if tags.len() == filters.len() {
+        for value in library.list_values(tag, &tags)? {
+            let _ = writeln!(out, "{name}: {value}");
+        }
+    } else {
+        let tracks = filtered_tracks(library, &filters, false)?;
+        let values: BTreeSet<_> = tracks
+            .iter()
+            .filter_map(|track| tag_value(track, tag))
+            .collect();
+        for value in values {
+            let _ = writeln!(out, "{name}: {value}");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn song(out: &mut String, track: &Track) {
+    let _ = write!(
+        out,
+        "file: {}\nLast-Modified: {}\n",
+        track.path,
+        utc_timestamp(track.mtime)
+    );
+    for &(tag, name) in TAGS {
+        if let Some(value) = tag_value(track, tag) {
+            let _ = writeln!(out, "{name}: {value}");
+        }
+    }
+    let _ = write!(
+        out,
+        "Time: {}\nduration: {:.3}\n",
+        track.duration.as_secs(),
+        track.duration.as_secs_f64(),
+    );
+}
+
+fn utc_timestamp(timestamp: i64) -> String {
+    // A March-based year puts the leap day at the end of the Gregorian cycle.
+    let days = timestamp.div_euclid(86_400) + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_from_march = (5 * day_of_year + 2) / 153;
+    let month = (month_from_march + 2) % 12 + 1;
+    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
+    let year = era * 400 + year_of_era + i64::from(month < 3);
+    let secs = timestamp.rem_euclid(86_400);
+    let (hour, minute, second) = (secs / 3600, secs / 60 % 60, secs % 60);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokenizes_mpd_arguments() {
+        assert_eq!(
+            tokenize(r#"  "two words" "\"" "\\" "" café  "#).unwrap(),
+            ["two words", "\"", "\\", "", "café"]
+        );
+        assert!(tokenize(r#""unterminated"#).is_err());
+        assert!(tokenize(r#""joined"word"#).is_err());
+    }
+}

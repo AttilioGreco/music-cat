@@ -1,0 +1,15 @@
+[package]
+name = "mcat-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lofty.workspace = true
+rusqlite.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

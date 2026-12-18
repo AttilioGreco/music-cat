@@ -1,0 +1,10 @@
+[Unit]
+Description=Music Cat library scan
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/mcatd
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
