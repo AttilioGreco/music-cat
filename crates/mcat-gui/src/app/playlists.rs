@@ -43,13 +43,14 @@ enum MoreMenu {
     Delete,
 }
 
-struct Row {
-    current: bool,
-    playing: bool,
-    show_album: bool,
-    connected: bool,
-    dragging: bool,
-    drag_active: bool,
+pub(super) struct Row {
+    pub current: bool,
+    pub playing: bool,
+    pub show_album: bool,
+    pub editable: bool,
+    pub show_remove: bool,
+    pub dragging: bool,
+    pub drag_active: bool,
 }
 
 /// The index the row must have afterwards for `playlistmove`, or `None` when it stays put.
@@ -311,31 +312,7 @@ impl App {
 
     fn playlist_table(&mut self, ui: &mut Ui, name: &str, tracks: &mut Vec<PlaylistTrack>) {
         let show_album = ui.available_width() >= theme::ALBUM_COLUMN_MIN_TABLE;
-        let (_, header) = ui.allocate_space(vec2(ui.available_width(), theme::TABLE_HEADER_HEIGHT));
-        let columns = playlist_columns(header, show_album);
-        let font = egui::FontId::proportional(theme::SMALL_FONT_SIZE);
-        let painter = ui.painter();
-        for (position, align, label, shown) in [
-            (columns[0].center(), Align2::CENTER_CENTER, "#", true),
-            (columns[1].left_center(), Align2::LEFT_CENTER, "Title", true),
-            (
-                columns[2].left_center(),
-                Align2::LEFT_CENTER,
-                "Album",
-                show_album,
-            ),
-            (
-                columns[3].right_center(),
-                Align2::RIGHT_CENTER,
-                "Duration",
-                true,
-            ),
-        ] {
-            if shown {
-                painter.text(position, align, label, font.clone(), theme::SECONDARY);
-            }
-        }
-        painter.hline(header.x_range(), header.bottom(), theme::DIVIDER);
+        track_table_header(ui, show_album, true);
 
         let pitch = theme::TRACK_ROW_HEIGHT + theme::TABLE_ROW_GAP;
         let dragging = self.drag.as_ref().map(|drag| drag.from);
@@ -352,11 +329,12 @@ impl App {
                             current: self.model.connected && self.model.song.file == track.file,
                             playing: self.model.status.state == Playback::Playing,
                             show_album,
-                            connected: self.model.connected,
+                            editable: self.model.connected,
+                            show_remove: true,
                             dragging: dragging == Some(index),
                             drag_active: dragging.is_some(),
                         };
-                        let (row, removed) = playlist_row(ui, track, index, &state);
+                        let (row, removed) = track_row(ui, track, index, &state);
                         if row.drag_started() && self.model.connected {
                             self.drag = Some(Drag {
                                 from: index,
@@ -608,10 +586,42 @@ fn name_field(ui: &mut Ui, name: &mut String, existing: &[String]) -> bool {
 }
 
 /// Number, title, album, duration and the hover action.
-fn playlist_columns(rect: Rect, show_album: bool) -> [Rect; 5] {
+pub(super) fn track_table_header(ui: &mut Ui, show_album: bool, show_remove: bool) {
+    let (_, header) = ui.allocate_space(vec2(ui.available_width(), theme::TABLE_HEADER_HEIGHT));
+    let columns = track_columns(header, show_album, show_remove);
+    let font = egui::FontId::proportional(theme::SMALL_FONT_SIZE);
+    let painter = ui.painter();
+    for (position, align, label, shown) in [
+        (columns[0].center(), Align2::CENTER_CENTER, "#", true),
+        (columns[1].left_center(), Align2::LEFT_CENTER, "Title", true),
+        (
+            columns[2].left_center(),
+            Align2::LEFT_CENTER,
+            "Album",
+            show_album,
+        ),
+        (
+            columns[3].right_center(),
+            Align2::RIGHT_CENTER,
+            "Duration",
+            true,
+        ),
+    ] {
+        if shown {
+            painter.text(position, align, label, font.clone(), theme::SECONDARY);
+        }
+    }
+    painter.hline(header.x_range(), header.bottom(), theme::DIVIDER);
+}
+
+fn track_columns(rect: Rect, show_album: bool, show_remove: bool) -> [Rect; 5] {
     let inner = rect.shrink2(vec2(theme::ALBUM_CARD_PADDING, 0.0));
     let number = inner.left() + theme::TRACK_NUMBER_WIDTH;
-    let action = inner.right() - theme::ROW_ACTION_WIDTH;
+    let action = if show_remove {
+        inner.right() - theme::ROW_ACTION_WIDTH
+    } else {
+        inner.right()
+    };
     let duration = action - theme::TRACK_DURATION_WIDTH;
     let album_width = if show_album {
         (duration - number) * theme::ALBUM_COLUMN_SHARE
@@ -629,15 +639,20 @@ fn playlist_columns(rect: Rect, show_album: bool) -> [Rect; 5] {
     ]
 }
 
-fn playlist_row(
+pub(super) fn track_row(
     ui: &mut Ui,
     track: &PlaylistTrack,
     index: usize,
     state: &Row,
 ) -> (egui::Response, bool) {
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), theme::TRACK_ROW_HEIGHT));
-    let id = ui.make_persistent_id(("playlist-row", index));
-    let response = ui.interact(rect, id, Sense::click_and_drag());
+    let id = ui.make_persistent_id(("track-row", index));
+    let sense = if state.editable {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    };
+    let response = ui.interact(rect, id, sense);
     response.widget_info(|| {
         let label = if state.current {
             format!("Current track, {}", track.title)
@@ -650,7 +665,8 @@ fn playlist_row(
     if hot || state.dragging || response.has_focus() {
         ui.painter().rect_filled(rect, theme::CARD, theme::ELEVATED);
     }
-    let [number, title, album, duration, action] = playlist_columns(rect, state.show_album);
+    let [number, title, album, duration, action] =
+        track_columns(rect, state.show_album, state.show_remove);
     let font = egui::FontId::proportional(theme::SMALL_FONT_SIZE);
     if state.current {
         let mut bars = ui.new_child(UiBuilder::new().max_rect(Rect::from_center_size(
@@ -726,7 +742,7 @@ fn playlist_row(
         label.add(egui::Label::new(RichText::new(&track.album).color(theme::SECONDARY)).truncate());
     }
 
-    let removed = state.connected && hot && {
+    let removed = state.show_remove && state.editable && hot && {
         let button = Rect::from_center_size(action.center(), Vec2::splat(theme::CONTROL_SIZE));
         let mut overlay =
             ui.new_child(UiBuilder::new().id_salt(("remove", index)).max_rect(button));

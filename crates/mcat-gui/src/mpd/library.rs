@@ -62,11 +62,13 @@ fn tag<'a>(tags: &'a [(String, String)], name: &str) -> Option<&'a str> {
 }
 
 fn artists(tags: &[(String, String)]) -> String {
+    artist_tags(tags).collect::<Vec<_>>().join(", ")
+}
+
+fn artist_tags(tags: &[(String, String)]) -> impl Iterator<Item = &str> {
     tags.iter()
         .filter(|(key, value)| key.eq_ignore_ascii_case("Artist") && !value.trim().is_empty())
         .map(|(_, value)| value.trim())
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 fn duration(tags: &[(String, String)]) -> f64 {
@@ -92,17 +94,68 @@ pub(super) fn playlist_tracks(fields: &Fields, albums: &[Album]) -> Vec<Playlist
         .flat_map(|album| album.tracks.iter().map(|track| (&track.file, &album.key)))
         .collect::<HashMap<_, _>>();
     files(fields)
-        .map(|(path, tags)| PlaylistTrack {
-            file: path.clone(),
-            title: tag(tags, "Title")
-                .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path))
-                .into(),
-            artist: artists(tags),
-            album: tag(tags, "Album").unwrap_or_default().into(),
-            duration: duration(tags),
-            key: keys.get(path).map(|key| (*key).clone()),
-        })
+        .map(|(path, tags)| playlist_track(path, tags, keys.get(path).copied().cloned()))
         .collect()
+}
+
+fn playlist_track(path: &str, tags: &[(String, String)], key: Option<AlbumKey>) -> PlaylistTrack {
+    PlaylistTrack {
+        file: path.into(),
+        title: tag(tags, "Title")
+            .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path))
+            .into(),
+        artist: artists(tags),
+        album: tag(tags, "Album").unwrap_or_default().into(),
+        duration: duration(tags),
+        key,
+    }
+}
+
+#[derive(Default)]
+pub struct SearchResults {
+    pub artists: Vec<String>,
+    pub albums: Vec<AlbumKey>,
+    pub songs: Vec<PlaylistTrack>,
+    pub total: usize,
+}
+
+pub(super) fn search_results(fields: &Fields) -> SearchResults {
+    const GROUP_LIMIT: usize = 8;
+    const SONG_LIMIT: usize = 200;
+    let mut results = SearchResults::default();
+    for (path, tags) in files(fields) {
+        if results.artists.len() < GROUP_LIMIT {
+            for artist in artist_tags(tags) {
+                if !results.artists.iter().any(|name| name == artist) {
+                    results.artists.push(artist.into());
+                    if results.artists.len() == GROUP_LIMIT {
+                        break;
+                    }
+                }
+            }
+        }
+        if results.albums.len() < GROUP_LIMIT
+            && let Some(title) = tag(tags, "Album")
+        {
+            let artist = tag(tags, "AlbumArtist").map_or_else(|| artists(tags), str::to_owned);
+            if !results
+                .albums
+                .iter()
+                .any(|key| key.artist == artist && key.title == title)
+            {
+                results.albums.push(AlbumKey {
+                    artist,
+                    title: title.into(),
+                    directory: album_directory(path).into(),
+                });
+            }
+        }
+        if results.songs.len() < SONG_LIMIT {
+            results.songs.push(playlist_track(path, tags, None));
+        }
+        results.total += 1;
+    }
+    results
 }
 
 pub struct QueueSong {
@@ -282,6 +335,38 @@ fn ellipsize(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_derives_distinct_artists_and_albums_and_caps_hits() {
+        let mut fields = Fields::default();
+        for index in 0..210 {
+            let artist = match index {
+                0..=199 => "Singer".to_owned(),
+                _ => format!("Guest {index}"),
+            };
+            let album_artist = match index {
+                0..=199 => "Band".to_owned(),
+                _ => artist.clone(),
+            };
+            fields.0.extend([
+                ("file".into(), format!("copy {index}/song.flac")),
+                ("Artist".into(), artist),
+                ("Artist".into(), "Singer".into()),
+                ("Album".into(), "Live".into()),
+                ("AlbumArtist".into(), album_artist),
+            ]);
+        }
+        let results = search_results(&fields);
+        assert_eq!(results.total, 210);
+        assert_eq!(results.songs.len(), 200);
+        assert_eq!(results.artists.len(), 8);
+        assert_eq!(&results.artists[..2], ["Singer", "Guest 200"]);
+        assert_eq!(results.albums.len(), 8);
+        assert_eq!(results.albums[0].artist, "Band");
+        assert_eq!(results.albums[0].directory, "copy 0");
+        assert_eq!(results.albums[1].artist, "Guest 200");
+        assert!(results.albums.iter().all(|album| album.title == "Live"));
+    }
     use crate::mpd::protocol::read_response;
 
     #[test]

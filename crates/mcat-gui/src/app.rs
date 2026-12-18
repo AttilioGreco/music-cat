@@ -22,6 +22,7 @@ mod albums;
 mod covers;
 mod playlists;
 mod queue;
+mod search;
 
 const TOAST_DURATION: Duration = Duration::from_secs(5);
 const VOLUME_DEBOUNCE: Duration = Duration::from_millis(160);
@@ -74,6 +75,7 @@ pub struct App {
     view: View,
     history: Vec<View>,
     startup_album: Option<usize>,
+    search: search::State,
     covers: covers::Covers,
     model: Model,
     discovering: bool,
@@ -100,6 +102,7 @@ impl App {
             .strip_prefix("album:")
             .and_then(|index| index.parse().ok());
         let startup_playlist = startup.strip_prefix("playlist:").map(str::to_owned);
+        let startup_search = startup.strip_prefix("search:");
         let mut state = queue::State::load();
         state.queue_open |= std::env::var_os("MCAT_GUI_QUEUE").is_some();
         let start_in_albums = startup == "albums" || startup_album.is_some();
@@ -107,15 +110,20 @@ impl App {
             mpd: Client::spawn(move || ctx.request_repaint())?,
             view: match startup_playlist {
                 Some(name) => View::Playlist(name),
+                None if startup_search.is_some() => View::Search,
                 None if start_in_albums => View::Albums,
                 None => View::Home,
             },
-            history: if start_in_albums || startup.starts_with("playlist:") {
+            history: if start_in_albums
+                || startup.starts_with("playlist:")
+                || startup_search.is_some()
+            {
                 vec![View::Home]
             } else {
                 Vec::new()
             },
             startup_album,
+            search: search::State::new(startup_search),
             covers: covers::Covers::default(),
             model: Model::default(),
             discovering: false,
@@ -138,6 +146,7 @@ impl App {
     fn navigate(&mut self, view: View) {
         self.startup_album = None;
         if self.view != view {
+            self.search.focus = view == View::Search;
             self.history.push(std::mem::replace(&mut self.view, view));
         }
     }
@@ -145,6 +154,7 @@ impl App {
     fn back(&mut self) {
         self.startup_album = None;
         if let Some(view) = self.history.pop() {
+            self.search.focus = view == View::Search;
             self.view = view;
         }
     }
@@ -579,6 +589,10 @@ impl App {
         {
             self.back();
         }
+        if ui.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::F)) {
+            self.navigate(View::Search);
+            self.search.focus = true;
+        }
         egui::Panel::bottom("player")
             .exact_size(theme::PLAYER_HEIGHT)
             .resizable(false)
@@ -644,6 +658,7 @@ impl App {
                     View::Albums => self.albums(ui),
                     View::Album(key) => self.album_page(ui, &key),
                     View::Playlist(name) => self.playlist_page(ui, &name),
+                    View::Search => self.search_page(ui),
                     view => albums::page_title(ui, view.title()),
                 }
             });
@@ -674,6 +689,7 @@ impl eframe::App for App {
                     self.watching = None;
                     self.drag = None;
                     self.queue_drag = None;
+                    self.search.restart(Instant::now());
                 }
                 Event::Playback(status, song, received) => {
                     if self.volume_due.is_none() {
@@ -715,6 +731,7 @@ impl eframe::App for App {
                     self.model.albums = Some(albums);
                 }
                 Event::Cover(key, cover) => self.covers.receive(ctx, key, cover),
+                Event::Search(revision, results) => self.search.receive(revision, results),
                 Event::DiscoveryFinished => self.discovering = false,
                 Event::Error(error) => self.toast = Some((error, Instant::now() + TOAST_DURATION)),
             }
@@ -743,6 +760,7 @@ impl eframe::App for App {
             && self.model.received.is_some()
             && self.model.outputs.is_some()
             && self.model.albums.is_some()
+            && (self.view != View::Search || self.search.loaded())
             && self.covers.pending.is_empty();
         if self
             .screenshot

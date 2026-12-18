@@ -17,7 +17,7 @@ mod library;
 mod protocol;
 
 pub use cover::{Cover, SIZE as COVER_PIXELS};
-pub use library::{Album, AlbumKey, PlaylistTrack, QueueSong, Track};
+pub use library::{Album, AlbumKey, PlaylistTrack, QueueSong, SearchResults, Track};
 use protocol::{Connection, Error, Fields, Result, outputs, quote};
 pub use protocol::{Output, Playback, Song, Status};
 use serde::{Deserialize, Serialize};
@@ -123,6 +123,10 @@ pub enum Action {
     Volume(u8),
     Output(u32),
     Discover,
+    Search {
+        revision: u64,
+        query: String,
+    },
     WatchPlaylist(String),
     /// Replaces the queue; `keep` are the manually queued files to put back after the first song.
     PlayPlaylist {
@@ -164,6 +168,7 @@ pub enum Action {
         pending: usize,
     },
     PlayId(u32),
+    AddAndPlay(String),
     DeleteIds(Vec<u32>),
     MoveId {
         id: u32,
@@ -208,6 +213,7 @@ pub enum Event {
     Playlist(String, Option<Vec<PlaylistTrack>>),
     Outputs(Vec<Output>),
     Albums(Arc<Vec<Album>>),
+    Search(u64, std::result::Result<Arc<SearchResults>, String>),
     Cover(AlbumKey, Option<Cover>),
     DiscoveryFinished,
     Error(String),
@@ -476,7 +482,9 @@ fn idle_loop(config: &Config, requests: &Sender<Request>, running: &AtomicBool) 
 impl Action {
     fn refresh(&self) -> Refresh {
         match self {
-            Self::FetchCover(_) | Self::WatchPlaylist(_) => Refresh::default(),
+            Self::FetchCover(_) | Self::WatchPlaylist(_) | Self::Search { .. } => {
+                Refresh::default()
+            }
             Self::CreatePlaylist { .. }
             | Self::RenamePlaylist { .. }
             | Self::DeletePlaylist(_)
@@ -486,6 +494,7 @@ impl Action {
             Self::PlayPlaylist { .. }
             | Self::QueueAlbum { .. }
             | Self::PlayNext { .. }
+            | Self::AddAndPlay(_)
             | Self::PlayId(_)
             | Self::DeleteIds(_)
             | Self::MoveId { .. } => Refresh::QUEUE,
@@ -527,6 +536,16 @@ impl Action {
                 return result.map(|_| ());
             }
             Self::WatchPlaylist(_) => return Ok(()),
+            Self::Search { revision, query } => {
+                let result = search_command(&query).and_then(|command| conn.command(&command));
+                let results = match result {
+                    Ok(fields) => Ok(Arc::new(library::search_results(&fields))),
+                    Err(error @ Error::Io(_)) => return Err(error),
+                    Err(error) => Err(error.to_string()),
+                };
+                publish(Event::Search(revision, results));
+                return Ok(());
+            }
             Self::PlayPlaylist { name, mode, keep } => {
                 let quoted = playlist_name(&name)?;
                 let shuffle = if matches!(mode, PlaylistPlay::Shuffled) {
@@ -608,6 +627,16 @@ impl Action {
                 return Ok(());
             }
             Self::PlayId(id) => format!("playid {id}"),
+            Self::AddAndPlay(file) => {
+                let file = quote(&file).ok_or(Error::Argument("Invalid track URI"))?;
+                let added = conn.command(&format!("addid {file}"))?;
+                let ids = ids(&added);
+                let id = *ids
+                    .first()
+                    .ok_or(Error::Argument("MPD did not return a song ID"))?;
+                publish(Event::Queued(ids));
+                format!("playid {id}")
+            }
             Self::DeleteIds(queue_ids) => {
                 let mut list = String::from("command_list_begin\n");
                 for id in queue_ids {
@@ -645,6 +674,11 @@ impl Action {
         conn.command(&command)?;
         Ok(())
     }
+}
+
+fn search_command(query: &str) -> Result<String> {
+    let query = quote(query).ok_or(Error::Argument("Invalid search query"))?;
+    Ok(format!("search any {query}"))
 }
 
 fn playlist_name(name: &str) -> Result<String> {
@@ -744,6 +778,15 @@ pub(crate) fn test_library(response: &str) -> Vec<Album> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_quotes_mpd_arguments() {
+        assert_eq!(
+            search_command(r#"Road "mix" \ live"#).unwrap(),
+            r#"search any "Road \"mix\" \\ live""#
+        );
+        assert!(search_command("name\nclear").is_err());
+    }
 
     #[test]
     fn play_next_goes_after_current_and_pending_manual_songs() {

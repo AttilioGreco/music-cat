@@ -43,7 +43,7 @@ impl App {
         let width = theme::ALBUM_CARD_MIN;
         egui::ScrollArea::horizontal()
             .id_salt("home-albums")
-            .show(ui, |ui| self.album_cards(ui, albums, width));
+            .show(ui, |ui| self.album_cards(ui, albums.iter(), width, true));
     }
 
     pub(super) fn albums(&mut self, ui: &mut Ui) {
@@ -69,7 +69,7 @@ impl App {
                         for row in rows {
                             let start = row * columns;
                             let end = (start + columns).min(albums.len());
-                            self.album_cards(ui, &albums[start..end], width);
+                            self.album_cards(ui, albums[start..end].iter(), width, true);
                         }
                     },
                 );
@@ -88,23 +88,29 @@ impl App {
         None
     }
 
-    fn album_cards(&mut self, ui: &mut Ui, albums: &[Album], width: f32) {
+    pub(super) fn album_cards<'a>(
+        &mut self,
+        ui: &mut Ui,
+        albums: impl ExactSizeIterator<Item = &'a Album>,
+        width: f32,
+        show_play: bool,
+    ) {
         let height = width + theme::ALBUM_CARD_LABELS;
         let stride = width + theme::ALBUM_GAP;
         let row_width = albums.len() as f32 * stride - theme::ALBUM_GAP;
         let (_, row) = ui.allocate_space(vec2(row_width, height));
-        for (index, album) in albums.iter().enumerate() {
+        for (index, album) in albums.enumerate() {
             let rect = Rect::from_min_size(
                 row.min + vec2(stride * index as f32, 0.0),
                 vec2(width, height),
             );
             if ui.is_rect_visible(rect) {
-                self.album_card(ui, album, rect);
+                self.album_card(ui, album, rect, show_play);
             }
         }
     }
 
-    fn album_card(&mut self, ui: &mut Ui, album: &Album, rect: Rect) {
+    fn album_card(&mut self, ui: &mut Ui, album: &Album, rect: Rect, show_play: bool) {
         let id = ui.make_persistent_id(&album.key);
         let response = ui.interact(rect, id, Sense::click());
         response
@@ -162,7 +168,7 @@ impl App {
         }
 
         let mut played = false;
-        if self.model.connected && (active || fade > 0.0) {
+        if show_play && self.model.connected && (active || fade > 0.0) {
             let button = Rect::from_min_size(
                 cover_rect.max - Vec2::splat(theme::ALBUM_CARD_PADDING + theme::PLAY_SIZE),
                 Vec2::splat(theme::PLAY_SIZE),

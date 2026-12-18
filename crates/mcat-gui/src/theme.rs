@@ -57,6 +57,7 @@ pub const DIALOG_WIDTH: f32 = 300.0;
 pub const DIALOG_TITLE_SIZE: f32 = 19.0;
 pub const SMALL_FONT_SIZE: f32 = 12.0;
 pub const ALBUM_CARD_MIN: f32 = 180.0;
+pub const SEARCH_ALBUM_CARD_WIDTH: f32 = 132.0;
 pub const ALBUM_GAP: f32 = 24.0;
 pub const ALBUM_CARD_PADDING: f32 = 8.0;
 pub const ALBUM_CARD_LABELS: f32 = 44.0;
