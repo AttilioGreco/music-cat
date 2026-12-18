@@ -42,7 +42,14 @@ fn expand_home(path: &Path) -> Result<PathBuf> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
+    // Decoder and tag crates warn on every slightly malformed file; like MPD,
+    // only our own messages are shown unless RUST_LOG asks for more.
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "error,mcatd=info,mcat_core=info".into()),
+        )
+        .init();
     let args = Args::parse();
     let dirs =
         ProjectDirs::from("", "", "music-cat").context("cannot locate project directories")?;

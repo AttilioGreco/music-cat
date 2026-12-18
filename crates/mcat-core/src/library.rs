@@ -7,7 +7,9 @@ use std::{
 };
 
 use lofty::{
+    config::{ParseOptions, ParsingMode},
     file::{AudioFile, TaggedFileExt},
+    probe::Probe,
     tag::{Accessor, ItemKey},
 };
 use rusqlite::{
@@ -250,7 +252,13 @@ impl Library {
                 if !force && previous == Some(mtime) {
                     continue;
                 }
-                let audio = match lofty::read_from_path(entry.path()) {
+                // Old rips often carry slightly broken tags that MPD (ffmpeg)
+                // still reads; strict parsing would drop the whole file.
+                let audio = match Probe::open(entry.path()).and_then(|probe| {
+                    probe
+                        .options(ParseOptions::new().parsing_mode(ParsingMode::Relaxed))
+                        .read()
+                }) {
                     Ok(audio) => audio,
                     Err(error) => {
                         tracing::warn!(path, %error, "Skipping unreadable audio");
