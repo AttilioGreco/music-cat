@@ -1,8 +1,8 @@
 [Unit]
-Description=Music Cat library scan
+Description=music-cat daemon (MPD-compatible music player)
+After=network-online.target sound.target
 
 [Service]
-Type=oneshot
 ExecStart=%h/.local/bin/mcatd
 Restart=on-failure
 
