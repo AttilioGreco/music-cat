@@ -57,7 +57,7 @@ impl App {
 
         card_grid(
             ui,
-            egui::ScrollArea::vertical().id_salt("album-grid"),
+            Some(egui::ScrollArea::vertical().id_salt("album-grid")),
             albums.len(),
             |ui, row, width| self.album_cards(ui, albums[row].iter(), width, true),
         );
@@ -289,7 +289,7 @@ impl App {
 
 pub(super) fn card_grid(
     ui: &mut Ui,
-    scroll: egui::ScrollArea,
+    scroll: Option<egui::ScrollArea>,
     len: usize,
     mut draw_row: impl FnMut(&mut Ui, Range<usize>, f32),
 ) {
@@ -299,18 +299,43 @@ pub(super) fn card_grid(
     let width = ((available + gap) / columns as f32 - gap).max(0.0);
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = gap;
-        scroll.show_rows(
-            ui,
-            width + theme::ALBUM_CARD_LABELS,
-            len.div_ceil(columns),
-            |ui, rows| {
-                for row in rows {
-                    let start = row * columns;
-                    draw_row(ui, start..(start + columns).min(len), width);
-                }
-            },
-        );
+        let height = width + theme::ALBUM_CARD_LABELS;
+        let count = len.div_ceil(columns);
+        let draw = |ui: &mut Ui, rows: Range<usize>| {
+            for row in rows {
+                let start = row * columns;
+                draw_row(ui, start..(start + columns).min(len), width);
+            }
+        };
+        if let Some(scroll) = scroll {
+            scroll.show_rows(ui, height, count, draw);
+        } else {
+            visible_rows(ui, height, count, draw);
+        }
     });
+}
+
+// Reserve the full section height so multiple virtualized sections share one scroll offset.
+pub(super) fn visible_rows(
+    ui: &mut Ui,
+    height: f32,
+    count: usize,
+    draw: impl FnOnce(&mut Ui, Range<usize>),
+) {
+    let gap = ui.spacing().item_spacing.y;
+    let pitch = height + gap;
+    let (_, rect) = ui.allocate_space(vec2(
+        ui.available_width(),
+        (pitch * count as f32 - gap).max(0.0),
+    ));
+    let clip = ui.clip_rect();
+    let first = ((clip.top() - rect.top() + gap) / pitch).floor() as usize;
+    let end = (((clip.bottom() - rect.top()) / pitch).ceil() as usize).min(count);
+    if first < end {
+        let rows_rect = Rect::from_min_max(rect.min + vec2(0.0, first as f32 * pitch), rect.max);
+        let mut rows = ui.new_child(UiBuilder::new().id_salt("visible-rows").max_rect(rows_rect));
+        draw(&mut rows, first..end);
+    }
 }
 
 pub(super) fn card_row<T>(

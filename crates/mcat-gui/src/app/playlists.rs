@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use eframe::egui::{
     self, Align, Align2, CornerRadius, Layout, Rect, RichText, Sense, Ui, UiBuilder, Vec2, pos2,
     vec2,
@@ -432,6 +434,32 @@ impl App {
             .show(|ui| self.playlist_choices(ui))
             .and_then(|popup| popup.inner);
         self.apply_pick(pick, files);
+    }
+
+    pub(super) fn song_rows(
+        &mut self,
+        ui: &mut Ui,
+        tracks: &[PlaylistTrack],
+        rows: Range<usize>,
+        show_album: bool,
+    ) {
+        for index in rows {
+            let track = &tracks[index];
+            let state = Row {
+                current: self.model.connected && self.model.song.file == track.file,
+                playing: self.model.status.state == Playback::Playing,
+                show_album,
+                editable: false,
+                show_remove: false,
+                dragging: false,
+                drag_active: false,
+            };
+            let (row, _) = track_row(ui, track, index, &state);
+            if self.model.connected && row.double_clicked() {
+                self.dispatch(Action::AddAndPlay(track.file.clone()));
+            }
+            self.track_context_menu(&row, &track.file);
+        }
     }
 
     pub(super) fn track_context_menu(&mut self, row: &egui::Response, file: &str) {

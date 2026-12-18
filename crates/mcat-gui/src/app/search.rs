@@ -5,12 +5,9 @@ use std::{
 
 use eframe::egui::{self, RichText, Ui};
 
-use super::{
-    App, IconButton, View,
-    playlists::{Row, track_row, track_table_header},
-};
+use super::{App, IconButton, View, playlists::track_table_header};
 use crate::{
-    mpd::{Action, Playback, SearchResults},
+    mpd::{Action, SearchResults},
     theme::{self, icons as icon},
 };
 
@@ -195,25 +192,7 @@ impl App {
                     ui,
                     theme::TRACK_ROW_HEIGHT,
                     results.songs.len(),
-                    |ui, rows| {
-                        for index in rows {
-                            let track = &results.songs[index];
-                            let state = Row {
-                                current: self.model.connected && self.model.song.file == track.file,
-                                playing: self.model.status.state == Playback::Playing,
-                                show_album: true,
-                                editable: false,
-                                show_remove: false,
-                                dragging: false,
-                                drag_active: false,
-                            };
-                            let (row, _) = track_row(ui, track, index, &state);
-                            if self.model.connected && row.double_clicked() {
-                                self.dispatch(Action::AddAndPlay(track.file.clone()));
-                            }
-                            self.track_context_menu(&row, &track.file);
-                        }
-                    },
+                    |ui, rows| self.song_rows(ui, &results.songs, rows, true),
                 );
         });
     }

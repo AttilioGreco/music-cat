@@ -4,8 +4,9 @@ use eframe::egui::{self, Align, Layout, Rect, RichText, Ui, UiBuilder, Vec2};
 
 use super::{
     App, IconButton, PlayButton, View,
-    albums::{Header, card_grid, card_response, card_row, page_header, page_title},
+    albums::{Header, card_grid, card_response, card_row, page_header, page_title, visible_rows},
     covers::CoverImage,
+    playlists::track_table_header,
     search::search_field,
 };
 use crate::{
@@ -75,7 +76,7 @@ impl App {
         if changed {
             scroll = scroll.vertical_scroll_offset(0.0);
         }
-        card_grid(ui, scroll, filtered.len(), |ui, row, width| {
+        card_grid(ui, Some(scroll), filtered.len(), |ui, row, width| {
             card_row(
                 ui,
                 filtered[row].iter().copied(),
@@ -148,7 +149,11 @@ impl App {
             top,
             eyebrow: "ARTIST",
             title: name,
-            details: format!("{album_count} {albums} · {song_count} {songs}"),
+            details: if album_count == 0 {
+                format!("{song_count} {songs}")
+            } else {
+                format!("{album_count} {albums} · {song_count} {songs}")
+            },
             chip: None,
         };
         page_header(ui, header, |ui, size, rect| {
@@ -173,22 +178,52 @@ impl App {
                 });
             }
         });
-        if let Some(library) = self.model.albums.clone()
-            && !details.albums.is_empty()
+        let library = self.model.albums.clone();
+        let albums = if let Some(library) = &library
+            && album_count > 0
         {
-            ui.add_space(theme::PLAYER_GAP);
             let keys: HashSet<_> = details.albums.iter().collect();
-            let albums: Vec<_> = library
+            library
                 .iter()
                 .filter(|album| keys.contains(&album.key))
-                .collect();
-            card_grid(
-                ui,
-                egui::ScrollArea::vertical().id_salt(("artist-albums", name)),
-                albums.len(),
-                |ui, row, width| self.album_cards(ui, albums[row].iter().copied(), width, false),
-            );
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        if albums.is_empty() && details.singles.is_empty() {
+            return;
         }
+        ui.add_space(theme::PLAYER_GAP);
+        let scroll = egui::ScrollArea::vertical().id_salt(("artist-albums", name));
+        let draw_albums = |app: &mut Self, ui: &mut Ui, scroll| {
+            card_grid(ui, scroll, albums.len(), |ui, row, width| {
+                app.album_cards(ui, albums[row].iter().copied(), width, false);
+            });
+        };
+        if details.singles.is_empty() {
+            draw_albums(self, ui, Some(scroll));
+            return;
+        }
+        scroll.show(ui, |ui| {
+            if !albums.is_empty() {
+                ui.label(theme::bold("Albums").size(theme::QUEUE_TITLE_SIZE));
+                draw_albums(self, ui, None);
+                ui.add_space(theme::PLAYER_GAP);
+            }
+            ui.label(theme::bold("Singles").size(theme::QUEUE_TITLE_SIZE));
+            track_table_header(ui, false, false);
+            ui.push_id(("artist-singles", name), |ui| {
+                ui.spacing_mut().item_spacing.y = theme::TABLE_ROW_GAP;
+                visible_rows(
+                    ui,
+                    theme::TRACK_ROW_HEIGHT,
+                    details.singles.len(),
+                    |ui, rows| {
+                        self.song_rows(ui, &details.singles, rows, false);
+                    },
+                );
+            });
+        });
     }
 
     fn artist_image(
@@ -227,6 +262,7 @@ fn filter_artists<'a>(artists: &'a [Artist], filter: &str) -> Vec<&'a Artist> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mpd::PlaylistTrack;
 
     #[test]
     fn artist_filter_matches_substrings_ignoring_case() {
@@ -254,10 +290,71 @@ mod tests {
             state.revision,
             Ok(Arc::new(ArtistDetails {
                 albums: vec![],
+                singles: vec![],
                 songs: 2,
                 cover: None,
             })),
         );
         assert!(state.loaded());
+    }
+
+    #[test]
+    fn artist_singles_only_draw_visible_rows() -> std::io::Result<()> {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut app = App::new(&ctx)?;
+        app.model.connected = true;
+        app.artists.requested = true;
+        app.artists.details = Some(Ok(Arc::new(ArtistDetails {
+            albums: vec![],
+            singles: (0..600)
+                .map(|index| {
+                    let file = format!("{index}.mp3");
+                    PlaylistTrack {
+                        cover: CoverKey::Song(file.clone()),
+                        file,
+                        title: format!("Single {index:03}"),
+                        artist: "Artist".into(),
+                        album: String::new(),
+                        duration: 200.0,
+                    }
+                })
+                .collect(),
+            songs: 600,
+            cover: None,
+        })));
+        app.view = View::Artist("Artist".into());
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ui| app.draw(ui),
+        );
+        output.textures_delta.clear();
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.contains(&"600 songs"));
+        assert!(labels.contains(&"Singles"));
+        assert!(labels.contains(&"Single 000"));
+        assert!(!labels.contains(&"Album"));
+        assert!(!labels.contains(&"Single 599"));
+        assert!(
+            labels
+                .iter()
+                .filter(|label| label.starts_with("Single "))
+                .count()
+                < 20
+        );
+        Ok(())
     }
 }

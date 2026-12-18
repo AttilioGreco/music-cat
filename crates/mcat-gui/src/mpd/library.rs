@@ -58,6 +58,7 @@ pub struct Artist {
 
 pub struct ArtistDetails {
     pub albums: Vec<AlbumKey>,
+    pub singles: Vec<PlaylistTrack>,
     pub songs: usize,
     pub cover: Option<CoverKey>,
 }
@@ -100,6 +101,10 @@ pub(super) fn artist_index(
 
 pub(super) fn artist_details(fields: &Fields, albums: &[Album]) -> ArtistDetails {
     let paths: HashSet<_> = song_files(fields).collect();
+    let singles: Vec<_> = files(fields)
+        .filter(|(_, tags)| tag(tags, "Album").is_none())
+        .map(|(path, tags)| playlist_track(path, tags, None))
+        .collect();
     let albums: Vec<_> = albums
         .iter()
         .filter(|album| {
@@ -110,13 +115,14 @@ pub(super) fn artist_details(fields: &Fields, albums: &[Album]) -> ArtistDetails
         })
         .map(|album| album.key.clone())
         .collect();
-    let cover = albums.first().cloned().map(CoverKey::Album).or_else(|| {
-        files(fields)
-            .find(|(_, tags)| tag(tags, "Album").is_none())
-            .map(|(path, _)| CoverKey::Song(path.clone()))
-    });
+    let cover = albums
+        .first()
+        .cloned()
+        .map(CoverKey::Album)
+        .or_else(|| singles.first().map(|track| track.cover.clone()));
     ArtistDetails {
         albums,
+        singles,
         songs: paths.len(),
         cover,
     }
@@ -484,6 +490,27 @@ mod tests {
 
         assert_eq!(artist_details(&singles, &albums).cover, Some(first));
         assert_eq!(artist_details(&mixed, &albums).cover, Some(album));
+    }
+
+    #[test]
+    fn artist_details_split_album_tracks_and_singles() {
+        let response = b"file: loose/z.flac\nArtist: Artist\nTitle: Z\nduration: 12.5\n\
+                         file: album/track.flac\nArtist: Artist\nAlbum: Album\n\
+                         file: loose/a.flac\nArtist: Artist\nOK\n";
+        let fields = read_response(&mut response.as_slice(), None).unwrap();
+        let albums = albums(&fields);
+        let details = artist_details(&fields, &albums);
+        assert_eq!(details.albums, [albums[0].key.clone()]);
+        assert_eq!(details.songs, 3);
+        let singles: Vec<_> = details
+            .singles
+            .iter()
+            .map(|track| track.file.as_str())
+            .collect();
+        assert_eq!(singles, ["loose/z.flac", "loose/a.flac"]);
+        assert_eq!(details.singles[0].title, "Z");
+        assert_eq!(details.singles[0].duration, 12.5);
+        assert_eq!(details.singles[1].title, "a.flac");
     }
 
     #[test]
