@@ -1,5 +1,7 @@
 use std::{
-    env, io,
+    env,
+    fmt::Write as _,
+    io,
     net::{TcpStream, ToSocketAddrs},
     sync::{
         Arc,
@@ -10,8 +12,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod cover;
+mod library;
 mod protocol;
 
+pub use cover::{Cover, SIZE as COVER_PIXELS};
+pub use library::{Album, AlbumKey, Track};
 use protocol::{Connection, Error, Fields, Result, outputs, quote};
 pub use protocol::{Output, Playback, Song, Status};
 
@@ -115,6 +121,14 @@ pub enum Action {
     Output(u32),
     Discover,
     SavePlaylist(String),
+    FetchCover(AlbumKey),
+    QueueAlbum { key: AlbumKey, mode: AlbumQueue },
+}
+
+pub enum AlbumQueue {
+    Play,
+    PlayFrom(String),
+    Append,
 }
 
 pub enum Event {
@@ -123,6 +137,8 @@ pub enum Event {
     Playback(Status, Song, Instant),
     Playlists(Vec<String>),
     Outputs(Vec<Output>),
+    Albums(Arc<Vec<Album>>),
+    Cover(AlbumKey, Option<Cover>),
     DiscoveryFinished,
     Error(String),
 }
@@ -137,13 +153,15 @@ struct Refresh {
     playback: bool,
     playlists: bool,
     outputs: bool,
+    database: bool,
 }
 
 impl Refresh {
-    const ALL: Self = Self {
+    const STATUS: Self = Self {
         playback: true,
         playlists: true,
         outputs: true,
+        database: false,
     };
 
     fn changes(fields: &Fields) -> Self {
@@ -152,6 +170,7 @@ impl Refresh {
             match change {
                 "player" | "mixer" | "options" => refresh.playback = true,
                 "stored_playlist" => refresh.playlists = true,
+                "database" => refresh.database = true,
                 "output" => {
                     refresh.outputs = true;
                     refresh.playback = true;
@@ -162,7 +181,12 @@ impl Refresh {
         refresh
     }
 
-    fn run(self, conn: &mut Connection, publish: &impl Fn(Event)) -> Result<()> {
+    fn run(
+        self,
+        conn: &mut Connection,
+        albums: &mut Arc<Vec<Album>>,
+        publish: &impl Fn(Event),
+    ) -> Result<()> {
         if self.playback {
             let status = Status::from_fields(&conn.command("status")?);
             let received = Instant::now();
@@ -178,6 +202,10 @@ impl Refresh {
         if self.outputs {
             publish(Event::Outputs(outputs(&conn.command("outputs")?)));
         }
+        if self.database {
+            *albums = Arc::new(library::albums(&conn.command("listallinfo")?));
+            publish(Event::Albums(Arc::clone(albums)));
+        }
         Ok(())
     }
 }
@@ -192,6 +220,7 @@ fn command_loop(
     while running.load(Ordering::Relaxed) {
         let mut session = || -> Result<()> {
             let mut conn = config.connect()?;
+            let mut albums = Arc::default();
             let mut can_discover = false;
             report_ack(
                 conn.command("commands").map(|fields| {
@@ -201,26 +230,36 @@ fn command_loop(
                 }),
                 &publish,
             )?;
+            // Fewer round trips, especially when the server reopens the audio file for each chunk.
+            if let Err(error) = conn.command("binarylimit 131072")
+                && !matches!(error, Error::Ack(_))
+            {
+                return Err(error);
+            }
             publish(Event::Connected { can_discover });
-            report_ack(Refresh::ALL.run(&mut conn, &publish), &publish)?;
+            let initial = Refresh {
+                database: true,
+                ..Refresh::STATUS
+            };
+            report_ack(initial.run(&mut conn, &mut albums, &publish), &publish)?;
             delay = FIRST_RETRY;
             while running.load(Ordering::Relaxed) {
                 match inbox.recv_timeout(IDLE_TIMEOUT) {
                     Ok(Request::Action(action)) => {
                         let refresh = action.refresh();
                         let discovering = matches!(action, Action::Discover);
-                        let result = action.run(&mut conn);
+                        let result = action.run(&mut conn, &albums, &publish);
                         let should_refresh = result.is_ok() || !discovering;
                         report_ack(result, &publish)?;
                         if should_refresh {
-                            report_ack(refresh.run(&mut conn, &publish), &publish)?;
+                            report_ack(refresh.run(&mut conn, &mut albums, &publish), &publish)?;
                         }
                         if discovering {
                             publish(Event::DiscoveryFinished);
                         }
                     }
                     Ok(Request::Refresh(refresh)) => {
-                        report_ack(refresh.run(&mut conn, &publish), &publish)?;
+                        report_ack(refresh.run(&mut conn, &mut albums, &publish), &publish)?;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -268,10 +307,12 @@ fn idle_loop(config: &Config, requests: &Sender<Request>, running: &AtomicBool) 
             let mut conn = config.connect()?;
             conn.set_read_timeout(IDLE_TIMEOUT)?;
             while running.load(Ordering::Relaxed) {
-                conn.write_command("idle player mixer options playlist stored_playlist output")?;
+                conn.write_command(
+                    "idle player mixer options playlist stored_playlist output database",
+                )?;
                 if !subscribed {
                     requests
-                        .send(Request::Refresh(Refresh::ALL))
+                        .send(Request::Refresh(Refresh::STATUS))
                         .map_err(io::Error::other)?;
                     subscribed = true;
                 }
@@ -287,7 +328,7 @@ fn idle_loop(config: &Config, requests: &Sender<Request>, running: &AtomicBool) 
         }
         if subscribed {
             // An idle socket closing can be the first indication that the server restarted.
-            let _ = requests.send(Request::Refresh(Refresh::ALL));
+            let _ = requests.send(Request::Refresh(Refresh::STATUS));
             delay = FIRST_RETRY;
         }
         thread::sleep(delay);
@@ -298,6 +339,7 @@ fn idle_loop(config: &Config, requests: &Sender<Request>, running: &AtomicBool) 
 impl Action {
     fn refresh(&self) -> Refresh {
         match self {
+            Self::FetchCover(_) => Refresh::default(),
             Self::SavePlaylist(_) => Refresh {
                 playlists: true,
                 ..Refresh::default()
@@ -318,7 +360,7 @@ impl Action {
         }
     }
 
-    fn run(self, conn: &mut Connection) -> Result<()> {
+    fn run(self, conn: &mut Connection, albums: &[Album], publish: &impl Fn(Event)) -> Result<()> {
         let command = match self {
             Self::PlayPause(state) => match state {
                 Playback::Playing => "pause 1",
@@ -352,8 +394,66 @@ impl Action {
                 }
                 return Ok(());
             }
+            Self::QueueAlbum { key, mode } => {
+                let album = albums
+                    .iter()
+                    .find(|album| album.key == key)
+                    .ok_or(Error::Argument("This album is no longer in the library"))?;
+                return queue_album(conn, album, mode);
+            }
+            Self::FetchCover(key) => {
+                let result = albums
+                    .iter()
+                    .find(|album| album.key == key)
+                    .map_or(Ok(None), |album| cover::fetch(conn, album));
+                return match result {
+                    Ok(cover) => {
+                        publish(Event::Cover(key, cover));
+                        Ok(())
+                    }
+                    Err(error) => {
+                        publish(Event::Cover(key, None));
+                        Err(error)
+                    }
+                };
+            }
         };
         conn.command(&command)?;
         Ok(())
     }
+}
+
+fn queue_album(conn: &mut Connection, album: &Album, mode: AlbumQueue) -> Result<()> {
+    let play = match mode {
+        AlbumQueue::Play => Some("play".to_owned()),
+        AlbumQueue::PlayFrom(file) => {
+            let index = album
+                .tracks
+                .iter()
+                .position(|track| track.file == file)
+                .ok_or(Error::Argument("This track is no longer on the album"))?;
+            Some(format!("play {index}"))
+        }
+        AlbumQueue::Append => None,
+    };
+    let mut list = String::from("command_list_begin\n");
+    if play.is_some() {
+        list.push_str("clear\n");
+    }
+    for track in &album.tracks {
+        let file = quote(&track.file).ok_or(Error::Argument("Invalid track URI"))?;
+        let _ = writeln!(list, "add {file}");
+    }
+    if let Some(play) = play {
+        let _ = writeln!(list, "{play}");
+    }
+    list.push_str("command_list_end");
+    conn.command(&list)?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn test_library(response: &str) -> Vec<Album> {
+    let fields = protocol::read_response(&mut response.as_bytes(), None).unwrap();
+    library::albums(&fields)
 }

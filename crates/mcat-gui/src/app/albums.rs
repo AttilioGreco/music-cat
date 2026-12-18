@@ -1,0 +1,518 @@
+use chrono::Timelike;
+use eframe::egui::{
+    self, Align, Align2, Button, Color32, Layout, Rect, RichText, Sense, Ui, UiBuilder, Vec2,
+    Widget, pos2, vec2,
+};
+use egui_phosphor::regular as icon;
+
+use super::{App, IconButton, PlayButton, View, covers::CoverImage, format_time};
+use crate::{
+    mpd::{Action, Album, AlbumKey, AlbumQueue, Track},
+    theme,
+};
+
+pub(super) fn greeting() -> &'static str {
+    match chrono::Local::now().hour() {
+        5..12 => "Good morning",
+        12..18 => "Good afternoon",
+        _ => "Good evening",
+    }
+}
+
+impl App {
+    pub(super) fn home(&mut self, ui: &mut Ui) {
+        page_title(ui, greeting());
+        ui.add_space(theme::SECTION_GAP);
+        let show_all = ui
+            .horizontal(|ui| {
+                ui.label(theme::bold("Albums").size(theme::QUEUE_TITLE_SIZE));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.link("Show all").clicked()
+                })
+                .inner
+            })
+            .inner;
+        if show_all {
+            self.navigate(View::Albums);
+        }
+
+        let Some(albums) = self.library(ui) else {
+            return;
+        };
+        let albums = &albums[..albums.len().min(12)];
+        let width = theme::ALBUM_CARD_MIN;
+        egui::ScrollArea::horizontal()
+            .id_salt("home-albums")
+            .show(ui, |ui| self.album_cards(ui, albums, width));
+    }
+
+    pub(super) fn albums(&mut self, ui: &mut Ui) {
+        page_title(ui, "Albums");
+        ui.add_space(theme::SECTION_GAP);
+        let Some(albums) = self.library(ui) else {
+            return;
+        };
+
+        let available = ui.available_width();
+        let gap = theme::ALBUM_GAP;
+        let columns = (((available + gap) / (theme::ALBUM_CARD_MIN + gap)) as usize).max(1);
+        let width = ((available + gap) / columns as f32 - gap).max(0.0);
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = gap;
+            egui::ScrollArea::vertical()
+                .id_salt("album-grid")
+                .show_rows(
+                    ui,
+                    width + theme::ALBUM_CARD_LABELS,
+                    albums.len().div_ceil(columns),
+                    |ui, rows| {
+                        for row in rows {
+                            let start = row * columns;
+                            let end = (start + columns).min(albums.len());
+                            self.album_cards(ui, &albums[start..end], width);
+                        }
+                    },
+                );
+        });
+    }
+
+    fn library(&self, ui: &mut Ui) -> Option<std::sync::Arc<Vec<Album>>> {
+        match &self.model.albums {
+            Some(albums) if !albums.is_empty() => return Some(albums.clone()),
+            Some(_) => ui.label(RichText::new("No albums in the library").color(theme::SECONDARY)),
+            None if self.model.connected => {
+                ui.label(RichText::new("Loading library…").color(theme::SECONDARY))
+            }
+            None => return None,
+        };
+        None
+    }
+
+    fn album_cards(&mut self, ui: &mut Ui, albums: &[Album], width: f32) {
+        let height = width + theme::ALBUM_CARD_LABELS;
+        let stride = width + theme::ALBUM_GAP;
+        let row_width = albums.len() as f32 * stride - theme::ALBUM_GAP;
+        let (_, row) = ui.allocate_space(vec2(row_width, height));
+        for (index, album) in albums.iter().enumerate() {
+            let rect = Rect::from_min_size(
+                row.min + vec2(stride * index as f32, 0.0),
+                vec2(width, height),
+            );
+            if ui.is_rect_visible(rect) {
+                self.album_card(ui, album, rect);
+            }
+        }
+    }
+
+    fn album_card(&mut self, ui: &mut Ui, album: &Album, rect: Rect) {
+        let id = ui.make_persistent_id(&album.key);
+        let response = ui.interact(rect, id, Sense::click());
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &album.key.title));
+        let active = response.container_contains_pointer() || response.has_focus();
+        let fade =
+            ui.ctx()
+                .animate_bool_with_time(id.with("hover"), active, ui.style().animation_time);
+        ui.painter()
+            .rect_filled(rect, theme::CARD, theme::ELEVATED.gamma_multiply(fade));
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                theme::CARD,
+                egui::Stroke::new(1.0, theme::SECONDARY),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        let inner = rect.shrink(theme::ALBUM_CARD_PADDING);
+        let cover_rect = Rect::from_min_size(inner.min, Vec2::splat(inner.width()));
+        self.request_cover(ui, cover_rect, &album.key);
+        let cover = self.covers.get(&album.key);
+        let mut contents = ui.new_child(UiBuilder::new().id_salt(&album.key).max_rect(inner));
+        contents.shrink_clip_rect(rect);
+        contents.spacing_mut().item_spacing.y = theme::TABLE_ROW_GAP;
+        contents.add(CoverImage {
+            size: inner.width(),
+            cover,
+        });
+        contents.add_space(theme::ALBUM_CARD_PADDING - theme::TABLE_ROW_GAP);
+        contents.add(
+            egui::Label::new(theme::semibold(&album.key.title))
+                .truncate()
+                .selectable(false),
+        );
+        contents.add(
+            egui::Label::new(
+                RichText::new(album_credit(album, " · "))
+                    .size(theme::SMALL_FONT_SIZE)
+                    .color(theme::SECONDARY),
+            )
+            .truncate()
+            .selectable(false),
+        );
+
+        let mut played = false;
+        if self.model.connected && (active || fade > 0.0) {
+            let button = Rect::from_min_size(
+                cover_rect.max - Vec2::splat(theme::ALBUM_CARD_PADDING + theme::PLAY_SIZE),
+                Vec2::splat(theme::PLAY_SIZE),
+            );
+            let mut overlay =
+                ui.new_child(UiBuilder::new().id_salt(id.with("play")).max_rect(button));
+            overlay.set_opacity(fade);
+            played = overlay
+                .add(PlayButton {
+                    playing: false,
+                    size: theme::PLAY_SIZE,
+                })
+                .clicked();
+        }
+        if played {
+            self.queue_album(album, AlbumQueue::Play);
+        } else if response.clicked() {
+            self.navigate(View::Album(album.key.clone()));
+        }
+    }
+
+    pub(super) fn album_page(&mut self, ui: &mut Ui, key: &AlbumKey) {
+        let Some(albums) = self.library(ui) else {
+            return;
+        };
+        let Some(album) = albums.iter().find(|album| &album.key == key) else {
+            ui.label("This album is no longer in the library");
+            return;
+        };
+
+        self.album_header(ui, album);
+        ui.add_space(theme::PLAYER_GAP);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    self.model.connected,
+                    PlayButton {
+                        playing: false,
+                        size: theme::ALBUM_PLAY_SIZE,
+                    },
+                )
+                .clicked()
+            {
+                self.queue_album(album, AlbumQueue::Play);
+            }
+            if ui
+                .add_enabled(
+                    self.model.connected,
+                    IconButton(icon::LIST_PLUS, "Add to queue", false),
+                )
+                .clicked()
+            {
+                self.queue_album(album, AlbumQueue::Append);
+            }
+            ui.add_enabled(false, Button::new("Add to playlist"));
+        });
+        ui.add_space(theme::PLAYER_GAP);
+        self.track_table(ui, album);
+    }
+
+    fn album_header(&mut self, ui: &mut Ui, album: &Album) {
+        let width = ui.available_width();
+        let gap = theme::ALBUM_GAP;
+        let size = theme::ALBUM_COVER_SIZE
+            .min((width - 3.0 * gap) / 2.0)
+            .max(0.0);
+        let (_, header) = ui.allocate_space(vec2(width, size + 2.0 * gap));
+        let inner = header.shrink(gap);
+        let cover_rect = Rect::from_min_size(inner.min, Vec2::splat(size));
+
+        self.request_cover(ui, cover_rect, &album.key);
+        let cover = self.covers.get(&album.key);
+        gradient(
+            ui,
+            header,
+            cover.map_or(theme::SURFACE, |cover| cover.gradient_top),
+        );
+        let mut art = ui.new_child(UiBuilder::new().id_salt("album-art").max_rect(cover_rect));
+        art.add(CoverImage { size, cover });
+
+        let details = Rect::from_min_max(pos2(cover_rect.right() + gap, inner.top()), inner.max);
+        let mut info = ui.new_child(
+            UiBuilder::new()
+                .max_rect(details)
+                .layout(Layout::bottom_up(Align::Min)),
+        );
+        info.shrink_clip_rect(details);
+        let songs = album.tracks.len();
+        let minutes = album.duration as u64 / 60;
+        let duration = if minutes >= 60 {
+            format!("{} h {} min", minutes / 60, minutes % 60)
+        } else {
+            format!("{minutes} min")
+        };
+        let noun = if songs == 1 { "song" } else { "songs" };
+        let count = format!("{songs} {noun}, {duration}");
+        let credit = album_credit(album, " • ");
+        let details = if credit.is_empty() {
+            count
+        } else {
+            format!("{credit} • {count}")
+        };
+        info.label(
+            RichText::new(details)
+                .size(theme::ALBUM_META_SIZE)
+                .color(theme::SECONDARY),
+        );
+        info.add(
+            egui::Label::new(theme::bold(&album.key.title).size(theme::ALBUM_TITLE_SIZE))
+                .truncate(),
+        );
+        info.label(theme::semibold("ALBUM").size(theme::ALBUM_EYEBROW_SIZE));
+    }
+
+    fn track_table(&mut self, ui: &mut Ui, album: &Album) {
+        let (_, header) = ui.allocate_space(vec2(ui.available_width(), theme::TABLE_HEADER_HEIGHT));
+        let columns = track_columns(header);
+        let painter = ui.painter();
+        let font = egui::FontId::proportional(theme::SMALL_FONT_SIZE);
+        for (position, align, label) in [
+            (columns[0].center(), Align2::CENTER_CENTER, "#"),
+            (columns[1].left_center(), Align2::LEFT_CENTER, "Title"),
+            (columns[2].right_center(), Align2::RIGHT_CENTER, "Duration"),
+        ] {
+            painter.text(position, align, label, font.clone(), theme::SECONDARY);
+        }
+        painter.hline(header.x_range(), header.bottom(), theme::DIVIDER);
+
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = theme::TABLE_ROW_GAP;
+            egui::ScrollArea::vertical().id_salt(&album.key).show_rows(
+                ui,
+                theme::TRACK_ROW_HEIGHT,
+                album.tracks.len(),
+                |ui, rows| {
+                    for index in rows {
+                        let track = &album.tracks[index];
+                        let current = self.model.connected && self.model.song.file == track.file;
+                        let row = ui.add(TrackRow {
+                            album,
+                            track,
+                            index,
+                            current,
+                        });
+                        if self.model.connected
+                            && (row.double_clicked()
+                                || row.clicked() && !row.clicked_by(egui::PointerButton::Primary))
+                        {
+                            self.queue_album(album, AlbumQueue::PlayFrom(track.file.clone()));
+                        }
+                    }
+                },
+            );
+        });
+    }
+
+    fn queue_album(&mut self, album: &Album, mode: AlbumQueue) {
+        self.dispatch(Action::QueueAlbum {
+            key: album.key.clone(),
+            mode,
+        });
+    }
+
+    fn request_cover(&mut self, ui: &Ui, rect: Rect, key: &AlbumKey) {
+        if self.model.connected && ui.is_rect_visible(rect) && self.covers.request(key) {
+            self.dispatch(Action::FetchCover(key.clone()));
+        }
+    }
+}
+
+pub(super) fn page_title(ui: &mut Ui, title: &str) {
+    ui.add(egui::Label::new(theme::bold(title).size(theme::PAGE_TITLE_SIZE)).truncate());
+}
+
+fn album_credit(album: &Album, separator: &str) -> String {
+    [
+        album.key.artist.as_str(),
+        album.year.as_str(),
+        album.hint.as_str(),
+    ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
+fn gradient(ui: &Ui, rect: Rect, top: Color32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.right_bottom(), theme::BACKGROUND);
+    mesh.colored_vertex(rect.left_bottom(), theme::BACKGROUND);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    ui.painter().add(egui::Shape::mesh(mesh));
+}
+
+fn track_columns(rect: Rect) -> [Rect; 3] {
+    let inner = rect.shrink2(vec2(theme::ALBUM_CARD_PADDING, 0.0));
+    let title_left = inner.left() + theme::TRACK_NUMBER_WIDTH;
+    let title_right = (inner.right() - theme::TRACK_DURATION_WIDTH).max(title_left);
+    [
+        Rect::from_x_y_ranges(inner.left()..=title_left, inner.y_range()),
+        Rect::from_x_y_ranges(title_left..=title_right, inner.y_range()),
+        Rect::from_x_y_ranges(title_right..=inner.right(), inner.y_range()),
+    ]
+}
+
+struct TrackRow<'a> {
+    album: &'a Album,
+    track: &'a Track,
+    index: usize,
+    current: bool,
+}
+
+impl Widget for TrackRow<'_> {
+    fn ui(self, ui: &mut Ui) -> egui::Response {
+        let (_, rect) = ui.allocate_space(vec2(ui.available_width(), theme::TRACK_ROW_HEIGHT));
+        let id = ui.make_persistent_id((self.index, &self.track.file));
+        let response = ui.interact(rect, id, Sense::click());
+        response.widget_info(|| {
+            let label = if self.current {
+                format!("Current track, {}", self.track.title)
+            } else {
+                self.track.title.clone()
+            };
+            egui::WidgetInfo::labeled(egui::Role::Button, true, label)
+        });
+        let painter = ui.painter();
+        if response.hovered() || response.has_focus() {
+            painter.rect_filled(rect, theme::CARD, theme::ELEVATED);
+        }
+        let [number, title, duration] = track_columns(rect);
+        let font = egui::FontId::proportional(theme::SMALL_FONT_SIZE);
+        if self.current {
+            painter.text(
+                number.center(),
+                Align2::CENTER_CENTER,
+                icon::WAVEFORM,
+                theme::icon_font(theme::CONTROL_ICON_SIZE),
+                theme::ACCENT,
+            );
+        } else {
+            painter.text(
+                number.center(),
+                Align2::CENTER_CENTER,
+                self.index + 1,
+                font.clone(),
+                theme::SECONDARY,
+            );
+        }
+        painter.text(
+            duration.right_center(),
+            Align2::RIGHT_CENTER,
+            format_time(self.track.duration),
+            font,
+            theme::SECONDARY,
+        );
+        let artist = &self.track.artist;
+        let show_artist = !artist.is_empty() && *artist != self.album.key.artist;
+        let mut text_height = ui.text_style_height(&egui::TextStyle::Body);
+        if show_artist {
+            text_height += theme::TABLE_ROW_GAP
+                + ui.fonts_mut(|fonts| {
+                    fonts.row_height(&egui::FontId::proportional(theme::SMALL_FONT_SIZE))
+                });
+        }
+        let text_rect = Rect::from_min_max(
+            pos2(title.left(), title.center().y - text_height / 2.0),
+            title.max,
+        );
+        let mut text = ui.new_child(
+            UiBuilder::new()
+                .max_rect(text_rect)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        text.shrink_clip_rect(title);
+        text.spacing_mut().item_spacing.y = theme::TABLE_ROW_GAP;
+        text.style_mut().interaction.selectable_labels = false;
+        let color = if self.current {
+            theme::ACCENT
+        } else {
+            theme::TEXT
+        };
+        text.add(egui::Label::new(RichText::new(&self.track.title).color(color)).truncate());
+        if show_artist {
+            text.add(
+                egui::Label::new(
+                    RichText::new(artist)
+                        .size(theme::SMALL_FONT_SIZE)
+                        .color(theme::SECONDARY),
+                )
+                .truncate(),
+            );
+        }
+        response
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn album_views_only_draw_visible_rows() -> std::io::Result<()> {
+    use std::{fmt::Write as _, sync::Arc};
+
+    let mut response = String::new();
+    for index in 0..80 {
+        let _ = write!(
+            response,
+            "file: {}{index}.m4a\nAlbum: Album {index:02}\nArtist: Artist\n",
+            if index == 0 { "first/" } else { "" }
+        );
+    }
+    for index in 1..100 {
+        let _ = write!(
+            response,
+            "file: first/{index}.m4a\nAlbum: Album 00\nArtist: Guest\nAlbumArtist: Artist\nTitle: Song {index:02}\nTrack: {}\n",
+            index + 1
+        );
+    }
+    response.push_str("OK\n");
+    let albums = crate::mpd::test_library(&response);
+    let first = albums[0].key.clone();
+    let ctx = egui::Context::default();
+    theme::apply(&ctx);
+    let mut app = App::new(&ctx)?;
+    app.model.connected = true;
+    app.model.albums = Some(Arc::new(albums));
+
+    let mut draw = |view| {
+        app.view = view;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0))),
+                ..Default::default()
+            },
+            |ui| app.draw(ui),
+        );
+        output.textures_delta.clear();
+        output
+            .shapes
+            .into_iter()
+            .filter_map(|clipped| {
+                if let egui::Shape::Text(text) = clipped.shape
+                    && clipped
+                        .clip_rect
+                        .intersects(Rect::from_min_size(text.pos, text.galley.size()))
+                {
+                    Some(text.galley.text().to_owned())
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let grid = draw(View::Albums);
+    assert!(grid.iter().any(|label| label == "Album 00"));
+    assert!(!grid.iter().any(|label| label == "Album 79"));
+    let page = draw(View::Album(first));
+    assert!(page.iter().any(|label| label == "Song 01"));
+    assert!(!page.iter().any(|label| label == "Song 99"));
+    Ok(())
+}

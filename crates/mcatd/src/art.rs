@@ -2,6 +2,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write as _},
     path::Path,
+    time::Duration,
 };
 
 use lofty::{
@@ -22,6 +23,7 @@ const FILENAMES: [&str; 6] = [
     "folder.png",
     "front.jpg",
 ];
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const NO_ART: Error = Error(50, "No file exists");
 
 pub(super) fn set_limit(limit: &mut usize, arg: &str) -> Result<()> {
@@ -51,15 +53,26 @@ impl Server {
             self.music_dir.join(track.path)
         };
         let embedded = command == "readpicture";
-        let chunk = tokio::task::spawn_blocking(move || {
+        let shown = path.clone();
+        let read = tokio::task::spawn_blocking(move || {
             if embedded {
                 read_picture(&path, offset, limit)
             } else {
                 read_cover(&path, offset, limit).map(Some)
             }
-        })
-        .await
-        .map_err(|_| Error(52, "cover art read failed"))??;
+        });
+        // A stuck read (e.g. a stalled network mount) must not freeze the whole connection;
+        // the blocking thread cannot be cancelled, only abandoned.
+        let chunk = tokio::time::timeout(READ_TIMEOUT, read)
+            .await
+            .map_err(|_| {
+                tracing::warn!(path = %shown.display(), "cover art read timed out");
+                Error(52, "cover art read timed out")
+            })?
+            .map_err(|error| {
+                tracing::warn!(%error, path = %shown.display(), "cover art read panicked");
+                Error(52, "cover art read failed")
+            })??;
         if let Some(chunk) = chunk {
             let _ = writeln!(out, "size: {}", chunk.size);
             if let Some(mime) = chunk.mime {

@@ -483,7 +483,9 @@ async fn mpd_cover_art_uses_binary_chunks() -> Result<()> {
         }
         assert_eq!(received, cover);
         assert!(client.command("albumart no-cover.wav 0\n").await?.starts_with("ACK [50@0] {albumart}"));
+        assert_eq!(client.command("ping\n").await?, "OK\n");
         assert_eq!(client.command("readpicture album/song.wav 0\n").await?, "OK\n");
+        assert_eq!(client.command("ping\n").await?, "OK\n");
 
         client.send("command_list_ok_begin\nbinarylimit 64\nalbumart album/song.wav 0\nping\ncommand_list_end\n").await?;
         assert_eq!(client.line().await?, "list_OK\n");

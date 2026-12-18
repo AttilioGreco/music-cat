@@ -1,4 +1,4 @@
-use eframe::egui::{self, Color32, CornerRadius, FontFamily, Margin, RichText, Stroke};
+use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Margin, RichText, Stroke};
 
 pub const BACKGROUND: Color32 = Color32::from_rgb(0x14, 0x16, 0x1B);
 pub const SURFACE: Color32 = Color32::from_rgb(0x1C, 0x1F, 0x26);
@@ -38,6 +38,8 @@ pub const BRAND_SIZE: f32 = 26.0;
 pub const BRAND_GAP: f32 = 28.0;
 pub const NAV_FONT_SIZE: f32 = 15.0;
 pub const NAV_HEIGHT: f32 = 38.0;
+pub const NAV_ICON_SIZE: f32 = 18.0;
+pub const NAV_ICON_GAP: f32 = 12.0;
 pub const SECTION_GAP: f32 = 24.0;
 pub const SECTION_FONT_SIZE: f32 = 14.0;
 pub const QUEUE_MARGIN: i8 = 20;
@@ -49,10 +51,42 @@ pub const TOAST_TEXT_WIDTH: f32 = 240.0;
 pub const DIALOG_WIDTH: f32 = 300.0;
 pub const DIALOG_TITLE_SIZE: f32 = 19.0;
 pub const SMALL_FONT_SIZE: f32 = 12.0;
+pub const ALBUM_CARD_MIN: f32 = 180.0;
+pub const ALBUM_GAP: f32 = 24.0;
+pub const ALBUM_CARD_PADDING: f32 = 8.0;
+pub const ALBUM_CARD_LABELS: f32 = 44.0;
+pub const ALBUM_CARD_SHADOW: egui::Shadow = egui::Shadow {
+    offset: [0, 3],
+    blur: 12,
+    spread: 0,
+    color: Color32::from_black_alpha(70),
+};
+pub const ALBUM_COVER_SIZE: f32 = 232.0;
+pub const ALBUM_COVER_ICON_SCALE: f32 = 0.22;
+pub const ALBUM_TITLE_SIZE: f32 = 50.0;
+pub const ALBUM_EYEBROW_SIZE: f32 = 12.0;
+pub const ALBUM_META_SIZE: f32 = 14.0;
+pub const ALBUM_PLAY_SIZE: f32 = 56.0;
+pub const TRACK_ROW_HEIGHT: f32 = 48.0;
+pub const TABLE_HEADER_HEIGHT: f32 = 26.0;
+pub const TRACK_NUMBER_WIDTH: f32 = 40.0;
+pub const TRACK_DURATION_WIDTH: f32 = 70.0;
+pub const TABLE_ROW_GAP: f32 = 2.0;
+pub const DIVIDER: Stroke = Stroke {
+    width: 1.0,
+    color: ELEVATED,
+};
+pub const MOTION_SECONDS: f32 = 0.15;
+const ICON_FAMILY: &str = "Phosphor Regular";
 
 pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
     ctx.style_mut_of(egui::Theme::Dark, |style| {
+        style.animation_time = if std::env::var_os("MCAT_GUI_REDUCE_MOTION").is_some() {
+            0.0
+        } else {
+            MOTION_SECONDS
+        };
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
         style.spacing.button_padding = egui::vec2(8.0, 4.0);
         let visuals = &mut style.visuals;
@@ -67,6 +101,8 @@ pub fn apply(ctx: &egui::Context) {
         visuals.faint_bg_color = ELEVATED;
         visuals.selection.bg_fill = ACCENT;
         visuals.selection.stroke = Stroke::new(1.0, BACKGROUND);
+        visuals.hyperlink_color = ACCENT;
+        visuals.text_cursor.stroke = Stroke::new(2.0, ACCENT);
         visuals.slider_trailing_fill = true;
         for widget in [
             &mut visuals.widgets.noninteractive,
@@ -86,9 +122,75 @@ pub fn apply(ctx: &egui::Context) {
 
     let mut fonts = egui::FontDefinitions::default();
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    // Inter also maps private-use code points, including Phosphor's house.
+    fonts.families.insert(
+        FontFamily::Name(ICON_FAMILY.into()),
+        vec!["phosphor".into()],
+    );
     #[cfg(inter_fonts)]
     install_inter(&mut fonts);
     ctx.set_fonts(fonts);
+}
+
+pub fn icon_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(ICON_FAMILY.into()))
+}
+
+pub fn icon(glyph: &str, size: f32) -> RichText {
+    RichText::new(glyph).font(icon_font(size))
+}
+
+pub fn album_gradient_top(average: [u8; 3]) -> Color32 {
+    let [r, g, b] = average;
+    let color = Color32::from_rgb(r, g, b);
+    let max_luminance = (luminance(SECONDARY) + 0.05) / 4.5 - 0.05;
+    if luminance(color) <= max_luminance {
+        return color;
+    }
+
+    let mut dark = 0.0;
+    let mut light = 1.0;
+    for _ in 0..10 {
+        let fraction = (dark + light) / 2.0;
+        if luminance(BACKGROUND.lerp_to_gamma(color, fraction)) <= max_luminance {
+            dark = fraction;
+        } else {
+            light = fraction;
+        }
+    }
+    BACKGROUND.lerp_to_gamma(color, dark)
+}
+
+fn luminance(color: Color32) -> f32 {
+    let linear = |channel: u8| {
+        let srgb = f32::from(channel) / 255.0;
+        if srgb <= 0.04045 {
+            srgb / 12.92
+        } else {
+            ((srgb + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+}
+
+#[cfg(test)]
+#[test]
+fn album_gradient_preserves_text_contrast() {
+    assert_eq!(
+        album_gradient_top([10, 12, 14]),
+        Color32::from_rgb(10, 12, 14)
+    );
+    for average in [
+        [255, 255, 255],
+        [250, 70, 24],
+        [0, 255, 200],
+        [40, 100, 255],
+    ] {
+        let top = album_gradient_top(average);
+        for color in [TEXT, SECONDARY] {
+            assert!((luminance(color) + 0.05) / (luminance(top) + 0.05) >= 4.5);
+        }
+    }
 }
 
 #[cfg(inter_fonts)]

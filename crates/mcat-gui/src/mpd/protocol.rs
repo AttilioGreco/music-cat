@@ -74,6 +74,7 @@ impl Status {
 
 #[derive(Default)]
 pub struct Song {
+    pub file: String,
     pub title: String,
     pub artist: String,
 }
@@ -87,6 +88,7 @@ impl Song {
                 .and_then(|file| file.rsplit('/').next())
         });
         Self {
+            file: fields.values("file").next().unwrap_or_default().into(),
             title: title.unwrap_or_default().into(),
             artist: fields.values("Artist").collect::<Vec<_>>().join(", "),
         }
@@ -124,7 +126,7 @@ pub(super) fn outputs(fields: &Fields) -> Vec<Output> {
 }
 
 #[derive(Default)]
-pub(super) struct Fields(Vec<(String, String)>);
+pub(super) struct Fields(pub(super) Vec<(String, String)>);
 
 impl Fields {
     pub(super) fn values<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a str> {
@@ -144,6 +146,10 @@ pub(super) struct Ack {
 }
 
 impl Ack {
+    pub(super) fn no_exist(&self) -> bool {
+        self.code == 50
+    }
+
     fn parse(line: &str) -> Option<Self> {
         let (position, rest) = line.strip_prefix("ACK [")?.split_once("] {")?;
         let (code, index) = position.split_once('@')?;
@@ -213,12 +219,22 @@ impl Connection {
         self.response(None)
     }
 
+    pub(super) fn picture(&mut self, command: &str, uri: &str) -> Result<Vec<u8>> {
+        read_picture(|bytes| {
+            self.write_command(&format!("{command} {uri} {}", bytes.len()))?;
+            read_picture_chunk(&mut self.reader, bytes)
+        })
+    }
+
     pub(super) fn response(&mut self, running: Option<&AtomicBool>) -> Result<Fields> {
         read_response(&mut self.reader, running)
     }
 }
 
-fn read_response(reader: &mut impl BufRead, running: Option<&AtomicBool>) -> Result<Fields> {
+pub(super) fn read_response(
+    reader: &mut impl BufRead,
+    running: Option<&AtomicBool>,
+) -> Result<Fields> {
     let mut fields = Fields::default();
     loop {
         let line = read_line(reader, running)?;
@@ -231,12 +247,79 @@ fn read_response(reader: &mut impl BufRead, running: Option<&AtomicBool>) -> Res
         let (key, value) = line.split_once(": ").ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "invalid MPD response line")
         })?;
-        // A later binary reader can consume exactly this many bytes and the following newline.
         if key == "binary" {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "binary MPD response").into());
         }
         fields.0.push((key.into(), value.into()));
     }
+}
+
+const MAX_PICTURE_BYTES: usize = 32 * 1024 * 1024;
+
+fn read_picture(mut chunk: impl FnMut(&mut Vec<u8>) -> Result<Option<usize>>) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut expected = None;
+    loop {
+        let offset = bytes.len();
+        let size = chunk(&mut bytes)?.unwrap_or(0);
+        if expected.is_some_and(|expected| expected != size)
+            || bytes.len() > size
+            || (bytes.len() == offset && offset < size)
+        {
+            return Err(invalid_picture());
+        }
+        if bytes.len() == size {
+            return Ok(bytes);
+        }
+        expected = Some(size);
+    }
+}
+
+fn read_picture_chunk(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> Result<Option<usize>> {
+    let mut size = None;
+    let mut has_binary = false;
+    loop {
+        let line = read_line(reader, None)?;
+        if line == "OK" {
+            return Ok(size);
+        }
+        if let Some(ack) = Ack::parse(&line) {
+            return Err(Error::Ack(ack));
+        }
+        match line.split_once(": ") {
+            Some(("size", value)) if size.is_none() => {
+                size = Some(
+                    value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&size| size <= MAX_PICTURE_BYTES)
+                        .ok_or_else(invalid_picture)?,
+                );
+            }
+            Some(("type", _)) => {}
+            Some(("binary", value)) if !has_binary => {
+                let offset = bytes.len();
+                let count = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&count| size.is_some_and(|size| count <= size.saturating_sub(offset)))
+                    .ok_or_else(invalid_picture)?;
+                bytes.resize(offset + count, 0);
+                reader.read_exact(&mut bytes[offset..])?;
+                let mut newline = [0];
+                reader.read_exact(&mut newline)?;
+                if newline != *b"\n" {
+                    return Err(invalid_picture());
+                }
+                has_binary = true;
+            }
+            _ => return Err(invalid_picture()),
+        }
+    }
+}
+
+fn invalid_picture() -> Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid MPD picture response").into()
 }
 
 fn read_line(reader: &mut impl BufRead, running: Option<&AtomicBool>) -> io::Result<String> {
@@ -268,6 +351,48 @@ fn read_line(reader: &mut impl BufRead, running: Option<&AtomicBool>) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_picture_across_binary_chunks() {
+        let mut reader = BufReader::with_capacity(
+            3,
+            &b"size: 8\ntype: image/jpeg\nbinary: 4\n\xff\nOK\nOK\nsize: 8\nbinary: 4\n\0ACK\nOK\nvolume: 60\nOK\n"[..],
+        );
+        let mut offsets = Vec::new();
+        let bytes = read_picture(|bytes| {
+            offsets.push(bytes.len());
+            read_picture_chunk(&mut reader, bytes)
+        })
+        .unwrap();
+        assert_eq!(offsets, [0, 4]);
+        assert_eq!(bytes, b"\xff\nOK\0ACK");
+        assert_eq!(
+            read_response(&mut reader, None)
+                .unwrap()
+                .values("volume")
+                .next(),
+            Some("60")
+        );
+    }
+
+    #[test]
+    fn rejects_incomplete_picture_and_supports_missing_art() {
+        let mut empty = &b"OK\n"[..];
+        assert!(
+            read_picture(|bytes| read_picture_chunk(&mut empty, bytes))
+                .unwrap()
+                .is_empty()
+        );
+        let mut missing = &b"ACK [50@0] {albumart} No file exists\n"[..];
+        assert!(matches!(
+            read_picture(|bytes| read_picture_chunk(&mut missing, bytes)),
+            Err(Error::Ack(ack)) if ack.no_exist()
+        ));
+        let mut stalled = &b"size: 5\nbinary: 0\n\nOK\n"[..];
+        assert!(read_picture(|bytes| read_picture_chunk(&mut stalled, bytes)).is_err());
+        let mut bad_newline = &b"size: 1\nbinary: 1\nxOK\n"[..];
+        assert!(read_picture(|bytes| read_picture_chunk(&mut bad_newline, bytes)).is_err());
+    }
 
     #[test]
     fn quotes_mpd_arguments() {

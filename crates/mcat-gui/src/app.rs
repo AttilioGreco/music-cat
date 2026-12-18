@@ -1,23 +1,31 @@
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use eframe::egui::{
-    self, Align, Button, Frame, Layout, Rect, RichText, Ui, UiBuilder, Vec2, Widget, vec2,
+    self, Align, Align2, Button, Frame, Layout, Rect, RichText, Sense, Ui, UiBuilder, Vec2, Widget,
+    pos2, vec2,
 };
 use egui_phosphor::regular as icon;
 
 use crate::{
-    mpd::{Action, Client, Event, Output, Playback, Song, Status},
+    mpd::{Action, Album, AlbumKey, Client, Event, Output, Playback, Song, Status},
     screenshot::Screenshot,
     theme,
 };
 
+mod albums;
+mod covers;
+
 const TOAST_DURATION: Duration = Duration::from_secs(5);
 const VOLUME_DEBOUNCE: Duration = Duration::from_millis(160);
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum View {
     Home,
     Albums,
+    Album(AlbumKey),
     Artists,
     Search,
     Playlist(String),
@@ -28,6 +36,7 @@ impl View {
         match self {
             Self::Home => "Home",
             Self::Albums => "Albums",
+            Self::Album(key) => &key.title,
             Self::Artists => "Artists",
             Self::Search => "Search",
             Self::Playlist(name) => name,
@@ -44,11 +53,15 @@ struct Model {
     playlists: Vec<String>,
     outputs: Option<Vec<Output>>,
     can_discover: bool,
+    albums: Option<Arc<Vec<Album>>>,
 }
 
 pub struct App {
     mpd: Client,
     view: View,
+    history: Vec<View>,
+    startup_album: Option<usize>,
+    covers: covers::Covers,
     model: Model,
     discovering: bool,
     seek: Option<f64>,
@@ -63,9 +76,25 @@ pub struct App {
 impl App {
     pub fn new(ctx: &egui::Context) -> std::io::Result<Self> {
         let ctx = ctx.clone();
+        let startup = std::env::var("MCAT_GUI_VIEW").unwrap_or_default();
+        let startup_album = startup
+            .strip_prefix("album:")
+            .and_then(|index| index.parse().ok());
+        let start_in_albums = startup == "albums" || startup_album.is_some();
         Ok(Self {
             mpd: Client::spawn(move || ctx.request_repaint())?,
-            view: View::Home,
+            view: if start_in_albums {
+                View::Albums
+            } else {
+                View::Home
+            },
+            history: if start_in_albums {
+                vec![View::Home]
+            } else {
+                Vec::new()
+            },
+            startup_album,
+            covers: covers::Covers::default(),
             model: Model::default(),
             discovering: false,
             seek: None,
@@ -76,6 +105,20 @@ impl App {
             error: None,
             screenshot: Screenshot::from_env(),
         })
+    }
+
+    fn navigate(&mut self, view: View) {
+        self.startup_album = None;
+        if self.view != view {
+            self.history.push(std::mem::replace(&mut self.view, view));
+        }
+    }
+
+    fn back(&mut self) {
+        self.startup_album = None;
+        if let Some(view) = self.history.pop() {
+            self.view = view;
+        }
     }
 
     fn dispatch(&mut self, action: Action) {
@@ -116,8 +159,10 @@ impl App {
             (View::Artists, icon::MICROPHONE_STAGE),
             (View::Search, icon::MAGNIFYING_GLASS),
         ] {
-            if nav_item(ui, glyph, view.title(), self.view == view) {
-                self.view = view;
+            let active =
+                self.view == view || matches!((&self.view, &view), (View::Album(_), View::Albums));
+            if nav_item(ui, glyph, view.title(), active) {
+                self.navigate(view);
             }
         }
 
@@ -136,19 +181,26 @@ impl App {
             });
         });
 
-        egui::ScrollArea::vertical().show_rows(
-            ui,
-            theme::NAV_HEIGHT,
-            self.model.playlists.len(),
-            |ui, rows| {
-                for name in self.model.playlists.iter().take(rows.end).skip(rows.start) {
-                    let active = matches!(&self.view, View::Playlist(current) if current == name);
-                    if nav_item(ui, icon::MUSIC_NOTES, name, active) {
-                        self.view = View::Playlist(name.clone());
+        let opened = egui::ScrollArea::vertical()
+            .show_rows(
+                ui,
+                theme::NAV_HEIGHT,
+                self.model.playlists.len(),
+                |ui, rows| {
+                    for name in self.model.playlists.iter().take(rows.end).skip(rows.start) {
+                        let active =
+                            matches!(&self.view, View::Playlist(current) if current == name);
+                        if nav_item(ui, icon::MUSIC_NOTES, name, active) {
+                            return Some(View::Playlist(name.clone()));
+                        }
                     }
-                }
-            },
-        );
+                    None
+                },
+            )
+            .inner;
+        if let Some(view) = opened {
+            self.navigate(view);
+        }
     }
 
     fn playlist_dialog(&mut self, ctx: &egui::Context) {
@@ -302,7 +354,13 @@ impl App {
                 {
                     self.dispatch(Action::Previous);
                 }
-                if ui.add(PlayButton(playing)).clicked() {
+                if ui
+                    .add(PlayButton {
+                        playing,
+                        size: theme::PLAY_SIZE,
+                    })
+                    .clicked()
+                {
                     self.dispatch(Action::PlayPause(self.model.status.state));
                 }
                 if ui
@@ -337,8 +395,14 @@ impl App {
                 } else {
                     self.elapsed()
                 }));
+                if duration <= 0.0 {
+                    self.seek = None;
+                    empty_track(ui, slider_width);
+                    ui.add(TimeLabel(duration));
+                    return;
+                }
                 let response = ui.add_enabled(
-                    self.model.connected && duration > 0.0,
+                    self.model.connected,
                     PlayerSlider {
                         slider: egui::Slider::new(&mut elapsed, 0.0..=duration),
                         width: slider_width,
@@ -383,11 +447,7 @@ impl App {
         } else {
             icon::SPEAKER_HIGH
         };
-        ui.label(
-            RichText::new(speaker)
-                .size(theme::OUTPUT_ICON_SIZE)
-                .color(theme::SECONDARY),
-        );
+        ui.label(theme::icon(speaker, theme::OUTPUT_ICON_SIZE).color(theme::SECONDARY));
         ui.add_space(theme::CONTROL_PADDING);
 
         let outputs = self.model.outputs.as_deref().unwrap_or_default();
@@ -402,9 +462,7 @@ impl App {
                 self.model.connected && (self.model.can_discover || !outputs.is_empty()),
                 |ui| {
                     egui::ComboBox::from_id_salt("outputs")
-                        .selected_text(
-                            RichText::new(icon::SPEAKER_HIFI).size(theme::OUTPUT_ICON_SIZE),
-                        )
+                        .selected_text(theme::icon(icon::SPEAKER_HIFI, theme::OUTPUT_ICON_SIZE))
                         .width(theme::OUTPUT_WIDTH)
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show_ui(ui, |ui| {
@@ -425,8 +483,7 @@ impl App {
                                         },
                                     )
                                 } else {
-                                    RichText::new(icon::MAGNIFYING_GLASS)
-                                        .size(theme::OUTPUT_ICON_SIZE)
+                                    theme::icon(icon::MAGNIFYING_GLASS, theme::OUTPUT_ICON_SIZE)
                                         .into()
                                 };
                                 if ui
@@ -493,6 +550,15 @@ impl App {
     }
 
     fn draw(&mut self, ui: &mut Ui) {
+        if self.playlist_name.is_none()
+            && !self.history.is_empty()
+            && ui.input_mut(|input| {
+                input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft)
+                    || input.pointer.button_clicked(egui::PointerButton::Extra1)
+            })
+        {
+            self.back();
+        }
         egui::Panel::bottom("player")
             .exact_size(theme::PLAYER_HEIGHT)
             .resizable(false)
@@ -531,21 +597,36 @@ impl App {
                     .inner_margin(theme::PAGE_MARGIN),
             )
             .show(ui, |ui| {
-                ui.add(
-                    egui::Label::new(theme::bold(self.view.title()).size(theme::PAGE_TITLE_SIZE))
-                        .truncate(),
-                );
+                if !self.history.is_empty()
+                    && ui
+                        .add(IconButton(icon::ARROW_LEFT, "Back", false))
+                        .clicked()
+                {
+                    self.back();
+                }
                 if !self.model.connected {
                     Frame::new()
                         .fill(theme::ELEVATED)
                         .corner_radius(theme::CARD)
                         .inner_margin(theme::NOTICE_MARGIN)
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!("{}  Disconnected — retrying", icon::PLUG))
-                                    .color(theme::SECONDARY),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    theme::icon(icon::PLUG, theme::CONTROL_ICON_SIZE)
+                                        .color(theme::SECONDARY),
+                                );
+                                ui.label(
+                                    RichText::new("Disconnected — retrying")
+                                        .color(theme::SECONDARY),
+                                );
+                            });
                         });
+                }
+                match self.view.clone() {
+                    View::Home => self.home(ui),
+                    View::Albums => self.albums(ui),
+                    View::Album(key) => self.album_page(ui, &key),
+                    view => albums::page_title(ui, view.title()),
                 }
             });
         self.playlist_dialog(ui.ctx());
@@ -571,6 +652,7 @@ impl eframe::App for App {
                     self.discovering = false;
                     self.seek = None;
                     self.volume_due = None;
+                    self.covers.pending.clear();
                 }
                 Event::Playback(status, song, received) => {
                     if self.volume_due.is_none() {
@@ -582,6 +664,16 @@ impl eframe::App for App {
                 }
                 Event::Playlists(playlists) => self.model.playlists = playlists,
                 Event::Outputs(outputs) => self.model.outputs = Some(outputs),
+                Event::Albums(albums) => {
+                    if let Some(index) = self.startup_album.take()
+                        && let Some(album) = albums.get(index)
+                    {
+                        self.navigate(View::Album(album.key.clone()));
+                    }
+                    self.covers.missing.clear();
+                    self.model.albums = Some(albums);
+                }
+                Event::Cover(key, cover) => self.covers.receive(ctx, key, cover),
                 Event::DiscoveryFinished => self.discovering = false,
                 Event::Error(error) => self.error = Some((error, Instant::now() + TOAST_DURATION)),
             }
@@ -603,8 +695,11 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
 
-        let loaded =
-            self.model.connected && self.model.received.is_some() && self.model.outputs.is_some();
+        let loaded = self.model.connected
+            && self.model.received.is_some()
+            && self.model.outputs.is_some()
+            && self.model.albums.is_some()
+            && self.covers.pending.is_empty();
         if self
             .screenshot
             .as_mut()
@@ -617,23 +712,58 @@ impl eframe::App for App {
 }
 
 fn nav_item(ui: &mut Ui, glyph: &str, title: &str, active: bool) -> bool {
-    ui.scope(|ui| {
-        let color = if active { theme::ACCENT } else { theme::TEXT };
-        let label = RichText::new(format!("{glyph}   {title}"))
-            .size(theme::NAV_FONT_SIZE)
-            .color(color);
-        let mut button = Button::new(label)
-            .frame_when_inactive(active)
-            .truncate()
-            .min_size(vec2(ui.available_width(), theme::NAV_HEIGHT));
-        if active {
-            button = button.fill(theme::ELEVATED);
-        }
-        ui.with_layout(Layout::top_down_justified(Align::Min), |ui| ui.add(button))
-            .inner
-            .clicked()
-    })
-    .inner
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), theme::NAV_HEIGHT), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
+    if !ui.is_rect_visible(rect) {
+        return false;
+    }
+    let painter = ui.painter();
+    if active || response.hovered() || response.has_focus() {
+        let fill = if active {
+            theme::ELEVATED
+        } else {
+            theme::ELEVATED.gamma_multiply(0.6)
+        };
+        painter.rect_filled(rect, theme::CARD, fill);
+    }
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect,
+            theme::CARD,
+            egui::Stroke::new(1.0, theme::SECONDARY),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let color = if active { theme::ACCENT } else { theme::TEXT };
+    let padding = theme::NAV_ICON_GAP;
+    let icon_rect = Rect::from_center_size(
+        pos2(rect.left() + padding + theme::NAV_ICON_SIZE / 2.0, rect.center().y),
+        Vec2::splat(theme::NAV_ICON_SIZE),
+    );
+    painter.text(
+        icon_rect.center(),
+        Align2::CENTER_CENTER,
+        glyph,
+        theme::icon_font(theme::NAV_ICON_SIZE),
+        color,
+    );
+    let text_left = icon_rect.right() + theme::NAV_ICON_GAP;
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        title.to_owned(),
+        egui::FontId::proportional(theme::NAV_FONT_SIZE),
+        color,
+    );
+    job.wrap.max_width = (rect.right() - padding - text_left).max(0.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    ui.painter().galley(
+        pos2(text_left, rect.center().y - galley.size().y / 2.0),
+        galley,
+        color,
+    );
+    response.clicked()
 }
 
 struct IconButton<'a>(&'a str, &'a str, bool);
@@ -650,13 +780,9 @@ impl Widget for IconButton<'_> {
             ui.spacing_mut().button_padding.x = theme::CONTROL_PADDING;
             ui.add_sized(
                 Vec2::splat(theme::CONTROL_SIZE),
-                Button::new(
-                    RichText::new(glyph)
-                        .size(theme::CONTROL_ICON_SIZE)
-                        .color(color),
-                )
-                .frame_when_inactive(false)
-                .corner_radius(theme::PILL),
+                Button::new(theme::icon(glyph, theme::CONTROL_ICON_SIZE).color(color))
+                    .frame_when_inactive(false)
+                    .corner_radius(theme::PILL),
             )
             .on_hover_text(label)
         })
@@ -664,11 +790,14 @@ impl Widget for IconButton<'_> {
     }
 }
 
-struct PlayButton(bool);
+struct PlayButton {
+    playing: bool,
+    size: f32,
+}
 
 impl Widget for PlayButton {
     fn ui(self, ui: &mut Ui) -> egui::Response {
-        let (glyph, label) = if self.0 {
+        let (glyph, label) = if self.playing {
             (icon::PAUSE, "Pause")
         } else {
             (icon::PLAY, "Play")
@@ -679,13 +808,9 @@ impl Widget for PlayButton {
             widgets.hovered.weak_bg_fill = theme::accent_hover();
             widgets.active.weak_bg_fill = theme::accent_hover();
             ui.add_sized(
-                Vec2::splat(theme::PLAY_SIZE),
-                Button::new(
-                    RichText::new(glyph)
-                        .size(theme::PLAY_ICON_SIZE)
-                        .color(theme::BACKGROUND),
-                )
-                .corner_radius(theme::PILL),
+                Vec2::splat(self.size),
+                Button::new(theme::icon(glyph, theme::PLAY_ICON_SIZE).color(theme::BACKGROUND))
+                    .corner_radius(theme::PILL),
             )
             .on_hover_text(label)
         })
@@ -704,11 +829,23 @@ impl Widget for CoverPlaceholder {
             rect.center(),
             egui::Align2::CENTER_CENTER,
             icon::MUSIC_NOTE,
-            egui::FontId::proportional(theme::COVER_ICON_SIZE),
+            theme::icon_font(theme::COVER_ICON_SIZE),
             theme::SECONDARY,
         );
         response
     }
+}
+
+fn empty_track(ui: &mut Ui, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(width, ui.spacing().interact_size.y),
+        Sense::hover(),
+    );
+    let rail = Rect::from_center_size(
+        rect.center(),
+        vec2(width, ui.spacing().slider_rail_height),
+    );
+    ui.painter().rect_filled(rail, theme::PILL, theme::ELEVATED);
 }
 
 struct PlayerSlider<'a> {
@@ -730,25 +867,28 @@ struct TimeLabel(f64);
 
 impl Widget for TimeLabel {
     fn ui(self, ui: &mut Ui) -> egui::Response {
-        let seconds = self.0 as u64;
-        let text = if seconds < 3600 {
-            format!("{}:{:02}", seconds / 60, seconds % 60)
-        } else {
-            format!(
-                "{}:{:02}:{:02}",
-                seconds / 3600,
-                seconds / 60 % 60,
-                seconds % 60
-            )
-        };
         ui.add_sized(
             theme::TIME_SIZE,
             egui::Label::new(
-                RichText::new(text)
+                RichText::new(format_time(self.0))
                     .size(theme::TIME_FONT_SIZE)
                     .color(theme::SECONDARY),
             )
             .truncate(),
+        )
+    }
+}
+
+fn format_time(duration: f64) -> String {
+    let seconds = duration as u64;
+    if seconds < 3600 {
+        format!("{}:{:02}", seconds / 60, seconds % 60)
+    } else {
+        format!(
+            "{}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
         )
     }
 }
@@ -759,6 +899,8 @@ fn player_layout_stays_visible_and_centered() -> std::io::Result<()> {
     let ctx = egui::Context::default();
     theme::apply(&ctx);
     let mut app = App::new(&ctx)?;
+    app.view = View::Home;
+    app.history.clear();
     app.model.connected = true;
     app.model.status.duration = 226.0;
     app.model.status.volume = Some(42);
@@ -800,7 +942,7 @@ fn player_layout_stays_visible_and_centered() -> std::io::Result<()> {
                 .unwrap_or_else(|| panic!("missing {label}"))
         };
         assert!(visible_text("music-").x < screen.left() + theme::SIDEBAR_WIDTH);
-        assert!(visible_text("Home").x > screen.left() + theme::SIDEBAR_WIDTH);
+        assert!(visible_text(albums::greeting()).x > screen.left() + theme::SIDEBAR_WIDTH);
         assert!(visible_text("Test track").x < screen.center().x);
         assert!(visible_text("Test artist").x < screen.center().x);
         assert!((visible_text(icon::PLAY).x - screen.center().x).abs() < 2.0);

@@ -8,29 +8,35 @@ use eframe::egui;
 pub struct Screenshot {
     path: PathBuf,
     deadline: Instant,
-    frames: u8,
+    loaded_since: Option<Instant>,
 }
 
 impl Screenshot {
     pub fn from_env() -> Option<Self> {
         Some(Self {
             path: std::env::var_os("MCAT_GUI_SCREENSHOT")?.into(),
-            deadline: Instant::now() + Duration::from_secs(3),
-            frames: 0,
+            deadline: Instant::now() + Duration::from_secs(8),
+            loaded_since: None,
         })
     }
 
     pub fn ready(&mut self, ctx: &egui::Context, connected_and_loaded: bool) -> bool {
-        self.frames = self.frames.saturating_add(1);
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() || (connected_and_loaded && self.frames >= 3) {
+        let now = Instant::now();
+        let remaining = self.deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
             return true;
         }
-        ctx.request_repaint_after(if connected_and_loaded {
-            Duration::ZERO
+        let wait = if connected_and_loaded {
+            let loaded_since = self.loaded_since.get_or_insert(now);
+            Duration::from_millis(220).saturating_sub(now.duration_since(*loaded_since))
         } else {
+            self.loaded_since = None;
             remaining
-        });
+        };
+        if wait.is_zero() {
+            return true;
+        }
+        ctx.request_repaint_after(wait.min(remaining));
         false
     }
 
