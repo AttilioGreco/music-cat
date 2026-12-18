@@ -117,6 +117,30 @@ impl Player {
         self.output.as_ref().and_then(|output| output.volume())
     }
 
+    pub(crate) fn queue_paths(&self) -> impl Iterator<Item = &str> {
+        self.queue.iter().map(|song| song.track.path.as_str())
+    }
+
+    pub(crate) fn insertion_position(&self, arg: &str) -> Result<usize> {
+        let bad_position = || Error::arg("Bad position");
+        let current = || self.current_pos().ok_or(Error::NOT_PLAYING);
+        let pos = if let Some(offset) = arg.strip_prefix('+') {
+            (current()? + 1)
+                .checked_add(number(offset)?)
+                .ok_or_else(bad_position)?
+        } else if let Some(offset) = arg.strip_prefix('-') {
+            current()?
+                .checked_sub(number(offset)?)
+                .ok_or_else(bad_position)?
+        } else {
+            number(arg)?
+        };
+        if pos > self.queue.len() {
+            return Err(bad_position());
+        }
+        Ok(pos)
+    }
+
     pub(crate) fn add(
         &mut self,
         tracks: Vec<Track>,
@@ -717,7 +741,7 @@ fn flag(arg: &str) -> Result<bool> {
     }
 }
 
-fn parse_range(arg: &str, len: usize) -> Result<Range<usize>> {
+pub(crate) fn parse_range(arg: &str, len: usize) -> Result<Range<usize>> {
     if let Some((start, end)) = arg.split_once(':') {
         let start = number(start)?;
         let end = if end.is_empty() { len } else { number(end)? };

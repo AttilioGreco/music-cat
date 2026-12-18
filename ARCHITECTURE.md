@@ -26,6 +26,13 @@ justfile      # dev, test, lint, fmt, install
 - **Protocollo MPD** su TCP (`6600`) e socket unix: è l'unica API pubblica.
   ncmpcpp, mpc, client Android e la nostra GUI parlano questo.
   Funzioni extra (import, retag) come comandi aggiuntivi, come fa MPD con `sticker`.
+  Le playlist salvate sono file M3U in `playlist_dir` (predefinita
+  `<data_dir>/playlists`). Si può riusare la directory di MPD. I comandi per
+  consultarle, modificarle e caricarle usano la sintassi MPD, con notifiche
+  `idle stored_playlist` per le modifiche e `idle playlist` per il caricamento.
+  `albumart` cerca la copertina nella directory del brano e `readpicture` legge
+  quella incorporata nei tag. Entrambi trasferiscono i dati a blocchi binari
+  con offset e limite per connessione (`binarylimit`, predefinito 8192 byte).
 - **HTTP** (`6680`, `http_bind`, tutte le interfacce): serve i file della libreria
   agli output che "tirano" l'audio, cioè Sonos. Vedi sotto.
 
@@ -156,5 +163,5 @@ Il codice specifico di piattaforma è poco e non merita un trait:
 4. `mcat-gui` egui.
 5. Import alla beets: tag MusicBrainz, rinomina con path template, copertine.
 
-Fuori scope per ora: partitions, crossfade, replaygain, stickers, playlist salvate,
+Fuori scope per ora: partitions, crossfade, replaygain, stickers,
 inotify (si usa `update` manuale come MPD).

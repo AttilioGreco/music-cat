@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use directories::ProjectDirs;
 use mcat_core::Library;
-use mcatd::{Media, OutputConfig, OutputsConfig};
+use mcatd::{Media, OutputConfig, OutputsConfig, ServerPaths};
 use serde::Deserialize;
 use tokio::net::TcpListener;
 
@@ -27,6 +27,7 @@ struct Config {
     #[serde(default = "default_http_bind")]
     http_bind: SocketAddr,
     db_path: Option<PathBuf>,
+    playlist_dir: Option<PathBuf>,
     #[serde(default)]
     output: OutputConfig,
     sonos: Option<Vec<IpAddr>>,
@@ -79,6 +80,12 @@ async fn main() -> Result<()> {
     let db_path = config
         .db_path
         .unwrap_or_else(|| dirs.data_dir().join("library.db"));
+    let playlist_dir = config
+        .playlist_dir
+        .as_deref()
+        .map(expand_home)
+        .transpose()?
+        .unwrap_or_else(|| dirs.data_dir().join("playlists"));
     let listener = TcpListener::bind(config.bind)
         .await
         .with_context(|| format!("binding {}", config.bind))?;
@@ -91,11 +98,14 @@ async fn main() -> Result<()> {
         .inspect(|(listener, _)| tracing::info!(address = ?listener.local_addr(), "HTTP server listening"))
         .inspect_err(|error| tracing::error!(%error, address = %config.http_bind, "cannot start HTTP server"))
         .ok();
-    mcatd::serve(
+    mcatd::serve_with_paths(
         listener,
         library,
-        db_path,
-        music_dir,
+        ServerPaths {
+            db_path,
+            music_dir,
+            playlist_dir,
+        },
         None,
         OutputsConfig::with_sonos(config.output, config.sonos),
         media,

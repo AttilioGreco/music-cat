@@ -14,12 +14,14 @@ fastrand.workspace = true
 getrandom.workspace = true
 http-body-util = "0.1"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+lofty.workspace = true
 mcat-core.workspace = true
 quick-xml = "0.42"
 rtrb.workspace = true
 serde.workspace = true
 subtle.workspace = true
 symphonia.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tower.workspace = true
@@ -27,5 +29,5 @@ tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
-[dev-dependencies]
-tempfile.workspace = true
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }

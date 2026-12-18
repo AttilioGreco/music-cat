@@ -34,10 +34,16 @@ use crate::{
     sonos,
 };
 
+#[path = "art.rs"]
+mod art;
+#[path = "playlists.rs"]
+mod playlists;
+
 const MANY: usize = usize::MAX;
 const COMMANDS: &[(&str, usize, usize)] = &[
     ("add", 1, 1),
     ("addid", 1, 2),
+    ("albumart", 2, 2),
     ("binarylimit", 1, 1),
     ("channels", 0, 0),
     ("clear", 0, 0),
@@ -59,7 +65,10 @@ const COMMANDS: &[(&str, usize, usize)] = &[
     ("list", 1, MANY),
     ("listall", 0, 1),
     ("listallinfo", 0, 1),
+    ("listplaylist", 1, 2),
+    ("listplaylistinfo", 1, 2),
     ("listplaylists", 0, 0),
+    ("load", 1, 3),
     ("lsinfo", 0, 1),
     ("move", 2, 2),
     ("moveid", 2, 2),
@@ -74,16 +83,24 @@ const COMMANDS: &[(&str, usize, usize)] = &[
     ("playid", 0, 1),
     ("plchanges", 1, 1),
     ("plchangesposid", 1, 1),
+    ("playlistadd", 2, 3),
+    ("playlistclear", 1, 1),
+    ("playlistdelete", 2, 2),
     ("playlistfind", 1, MANY),
     ("playlistid", 0, 1),
     ("playlistinfo", 0, 1),
+    ("playlistmove", 3, 3),
     ("playlistsearch", 1, MANY),
     ("previous", 0, 0),
     ("random", 1, 1),
     ("readmessages", 0, 0),
+    ("readpicture", 2, 2),
+    ("rename", 2, 2),
     ("repeat", 1, 1),
     ("replay_gain_status", 0, 0),
     ("rescan", 0, 1),
+    ("rm", 1, 1),
+    ("save", 1, 2),
     ("search", 1, MANY),
     ("seek", 2, 2),
     ("seekcur", 1, 1),
@@ -110,8 +127,15 @@ const TAGS: &[(Tag, &str)] = &[
     (Tag::Date, "Date"),
     (Tag::Genre, "Genre"),
 ];
-const SUBSYSTEMS: [&str; 7] = [
-    "database", "update", "playlist", "player", "mixer", "options", "output",
+const SUBSYSTEMS: [&str; 8] = [
+    "database",
+    "update",
+    "playlist",
+    "stored_playlist",
+    "player",
+    "mixer",
+    "options",
+    "output",
 ];
 
 struct State {
@@ -137,6 +161,7 @@ pub(crate) struct Server {
     scanning: AtomicBool,
     db_path: PathBuf,
     music_dir: PathBuf,
+    playlists: playlists::Store,
     started: Instant,
 }
 
@@ -155,7 +180,8 @@ impl Error {
         Self(2, message)
     }
 
-    fn ack(self, out: &mut String, index: usize, command: &str) {
+    fn ack(self, out: &mut Vec<u8>, index: usize, command: &str) {
+        use io::Write as _;
         let _ = writeln!(out, "ACK [{}@{index}] {{{command}}} {}", self.0, self.1);
     }
 }
@@ -214,6 +240,12 @@ impl Server {
     }
 }
 
+pub struct ServerPaths {
+    pub db_path: PathBuf,
+    pub music_dir: PathBuf,
+    pub playlist_dir: PathBuf,
+}
+
 pub async fn serve(
     listener: TcpListener,
     library: Library,
@@ -223,6 +255,37 @@ pub async fn serve(
     output_config: impl Into<OutputsConfig>,
     media: Option<(TcpListener, Arc<Media>)>,
 ) -> io::Result<()> {
+    let playlist_dir = db_path.with_file_name("playlists");
+    serve_with_paths(
+        listener,
+        library,
+        ServerPaths {
+            db_path,
+            music_dir,
+            playlist_dir,
+        },
+        last_scan,
+        output_config,
+        media,
+    )
+    .await
+}
+
+pub async fn serve_with_paths(
+    listener: TcpListener,
+    library: Library,
+    paths: ServerPaths,
+    last_scan: Option<SystemTime>,
+    output_config: impl Into<OutputsConfig>,
+    media: Option<(TcpListener, Arc<Media>)>,
+) -> io::Result<()> {
+    let ServerPaths {
+        db_path,
+        music_dir,
+        playlist_dir,
+    } = paths;
+    let music_dir = std::path::absolute(music_dir)?;
+    let playlists = playlists::Store::new(playlist_dir)?;
     let output_config = output_config.into();
     let (events, _) = broadcast::channel(64);
     let (output_tx, output_events) = mpsc::unbounded_channel();
@@ -289,6 +352,7 @@ pub async fn serve(
         scanning: AtomicBool::new(false),
         db_path,
         music_dir,
+        playlists,
         started: Instant::now(),
     });
     let _http = media.map(|(listener, media)| {
@@ -343,11 +407,12 @@ async fn connection(
     let mut lines = BufReader::new(read).lines();
     let mut pending = BTreeSet::new();
     let mut list: Option<(bool, Vec<String>)> = None;
+    let mut binary_limit = art::DEFAULT_LIMIT;
     write.write_all(b"OK MPD 0.24.0\n").await?;
 
     'connection: while let Some(line) = lines.next_line().await? {
         let (command, args) = split_command(&line);
-        let mut out = String::new();
+        let mut out = Vec::new();
         let mut ok = true;
         if let Some((_, commands)) = &mut list
             && !(command == "command_list_end" && args.is_empty())
@@ -358,13 +423,19 @@ async fn connection(
         if let Some((list_ok, commands)) = list.take() {
             for (index, line) in commands.iter().enumerate() {
                 let (command, args) = split_command(line);
-                match parse_args(command, args)
-                    .and_then(|args| server.command(command, &args, &mut out))
-                {
-                    Ok(false) if list_ok => out.push_str("list_OK\n"),
+                let result = match parse_args(command, args) {
+                    Ok(args) => {
+                        server
+                            .dispatch(command, args, &mut binary_limit, &mut out)
+                            .await
+                    }
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok(false) if list_ok => out.extend_from_slice(b"list_OK\n"),
                     Ok(false) => {}
                     Ok(true) => {
-                        write.write_all(out.as_bytes()).await?;
+                        write.write_all(&out).await?;
                         break 'connection;
                     }
                     Err(error) => {
@@ -387,11 +458,14 @@ async fn connection(
                     if !idle(&args, &mut lines, &mut events, &mut pending, &mut out).await? {
                         break;
                     }
-                    write.write_all(out.as_bytes()).await?;
+                    write.write_all(&out).await?;
                     continue;
                 }
                 Ok(_) if command == "noidle" => continue,
-                Ok(args) => match server.command(command, &args, &mut out) {
+                Ok(args) => match server
+                    .dispatch(command, args, &mut binary_limit, &mut out)
+                    .await
+                {
                     Ok(true) => break,
                     Ok(false) => {}
                     Err(error) => {
@@ -406,9 +480,9 @@ async fn connection(
             }
         }
         if ok {
-            out.push_str("OK\n");
+            out.extend_from_slice(b"OK\n");
         }
-        write.write_all(out.as_bytes()).await?;
+        write.write_all(&out).await?;
     }
     Ok(())
 }
@@ -418,8 +492,9 @@ async fn idle(
     lines: &mut Lines<BufReader<OwnedReadHalf>>,
     events: &mut broadcast::Receiver<&'static str>,
     pending: &mut BTreeSet<&'static str>,
-    out: &mut String,
+    out: &mut Vec<u8>,
 ) -> io::Result<bool> {
+    use io::Write as _;
     let requested = |name: &str| args.is_empty() || args.iter().any(|arg| arg == name);
     loop {
         loop {
@@ -440,7 +515,7 @@ async fn idle(
                 }
                 true
             });
-            out.push_str("OK\n");
+            out.extend_from_slice(b"OK\n");
             return Ok(true);
         }
         tokio::select! {
@@ -450,7 +525,7 @@ async fn idle(
                 let (command, args) = split_command(&line);
                 match (command, args) {
                     ("close", "") => return Ok(false),
-                    ("noidle", "") => out.push_str("OK\n"),
+                    ("noidle", "") => out.extend_from_slice(b"OK\n"),
                     _ => Error::arg("expected noidle while idling").ack(out, 0, command),
                 }
                 return Ok(true);
@@ -541,6 +616,50 @@ impl Server {
         callback
     }
 
+    async fn dispatch(
+        self: &Arc<Self>,
+        command: &str,
+        args: Vec<String>,
+        binary_limit: &mut usize,
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
+        match command {
+            "binarylimit" => art::set_limit(binary_limit, &args[0])?,
+            "albumart" | "readpicture" => {
+                self.artwork(command, &args, *binary_limit, out).await?;
+            }
+            "listplaylists" | "listplaylist" | "listplaylistinfo" | "load" | "save" | "rm"
+            | "rename" | "playlistadd" | "playlistclear" | "playlistdelete" | "playlistmove" => {
+                let server = Arc::clone(self);
+                let command = command.to_owned();
+                let text = tokio::task::spawn_blocking(move || server.playlist(&command, &args))
+                    .await
+                    .map_err(|_| Error(52, "playlist operation failed"))??;
+                out.extend(text.into_bytes());
+            }
+            _ => {
+                // MPD lists stored playlists in the root `lsinfo`; mpc's
+                // `lsplaylists` relies on it.
+                let root = command == "lsinfo"
+                    && args.first().is_none_or(|uri| uri.is_empty() || uri == "/");
+                let mut text = String::new();
+                let result = self.command(command, &args, &mut text);
+                if root && result.is_ok() {
+                    let server = Arc::clone(self);
+                    text +=
+                        &tokio::task::spawn_blocking(move || server.playlist("listplaylists", &[]))
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .unwrap_or_default();
+                }
+                out.extend(text.into_bytes());
+                return result;
+            }
+        }
+        Ok(false)
+    }
+
     fn command(self: &Arc<Self>, command: &str, args: &[String], out: &mut String) -> Result<bool> {
         let _transition = self.transitions.lock().unwrap();
         let mut state = self.state.lock().unwrap();
@@ -550,8 +669,8 @@ impl Server {
             "idle" | "noidle" => {
                 return Err(Error::arg("command is not allowed in a command list"));
             }
-            "ping" | "password" | "binarylimit" | "notcommands" | "urlhandlers" | "decoders"
-            | "listplaylists" | "channels" | "readmessages" => {}
+            "ping" | "password" | "notcommands" | "urlhandlers" | "decoders" | "channels"
+            | "readmessages" => {}
             "config" => return Err(Error(4, "permission denied")),
             "commands" => {
                 for &(name, _, _) in COMMANDS {

@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result};
 use mcat_core::Library;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufStream},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufStream},
     net::{TcpListener, TcpStream},
     time::{sleep, timeout},
 };
@@ -268,4 +268,233 @@ async fn null_output_seeks_with_fractional_and_relative_seconds() -> Result<()> 
         Ok(())
     })
     .await?
+}
+
+async fn start_mpd_with_playlists(
+    temp: &Path,
+    root: &Path,
+    playlist_dir: &Path,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<io::Result<()>>)> {
+    let db_path = temp.join("library.db");
+    let mut library = Library::open(&db_path, root)?;
+    library.update()?;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("binding the MPD test listener")?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(mcatd::serve_with_paths(
+        listener,
+        library,
+        mcatd::ServerPaths {
+            db_path,
+            music_dir: root.to_owned(),
+            playlist_dir: playlist_dir.to_owned(),
+        },
+        Some(SystemTime::now()),
+        mcatd::OutputConfig::Null,
+        None,
+    ));
+    Ok((addr, server))
+}
+
+#[tokio::test]
+async fn mpd_stored_playlists_round_trip() -> Result<()> {
+    timeout(Duration::from_secs(5), async {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("music");
+        let playlist_dir = temp.path().join("playlists");
+        fs::create_dir_all(root.join("album/subdir"))?;
+        write_wav(&root.join("first.wav"), 16_000)?;
+        write_wav(&root.join("album/second.wav"), 16_000)?;
+        write_wav(&root.join("album/subdir/third.wav"), 16_000)?;
+        let (addr, server) = start_mpd_with_playlists(temp.path(), &root, &playlist_dir).await?;
+        let mut client = Client::connect(addr).await?;
+        let mut observer = Client::connect(addr).await?;
+
+        assert_eq!(
+            client.command("add first.wav\nsave \"Dani J\"\n").await?,
+            "OK\n"
+        );
+        assert_eq!(client.response().await?, "OK\n");
+        assert!(
+            client
+                .command("save \"Dani J\"\n")
+                .await?
+                .starts_with("ACK [56@0] {save}")
+        );
+        assert_eq!(
+            observer.command("idle stored_playlist\n").await?,
+            "changed: stored_playlist\nOK\n"
+        );
+        assert_eq!(
+            client.command("idle playlist\n").await?,
+            "changed: playlist\nOK\n"
+        );
+        let listing = client.command("listplaylists\n").await?;
+        assert!(listing.starts_with("playlist: Dani J\nLast-Modified: "));
+        assert!(listing.ends_with("Z\nOK\n"));
+
+        assert_eq!(
+            client.command("playlistadd \"Dani J\" album 0\n").await?,
+            "OK\n"
+        );
+        let info = client.command("listplaylistinfo \"Dani J\"\n").await?;
+        assert_eq!(
+            info.lines()
+                .filter(|line| line.starts_with("file: "))
+                .collect::<Vec<_>>(),
+            [
+                "file: album/second.wav",
+                "file: album/subdir/third.wav",
+                "file: first.wav"
+            ],
+        );
+        assert_eq!(
+            info.lines()
+                .filter(|line| *line == "duration: 1.000")
+                .count(),
+            3
+        );
+        assert_eq!(
+            client.command("playlistmove \"Dani J\" 2 0\n").await?,
+            "OK\n"
+        );
+        assert_eq!(
+            client.command("playlistdelete \"Dani J\" 2:\n").await?,
+            "OK\n"
+        );
+        assert_eq!(client.command("rename \"Dani J\" renamed\n").await?, "OK\n");
+        fs::write(
+            playlist_dir.join("handmade.m3u"),
+            format!(
+                "#EXTM3U\n\nmissing.wav\n{}/album/subdir/third.wav\n",
+                root.display()
+            ),
+        )?;
+        assert!(
+            client
+                .command("rename renamed handmade\n")
+                .await?
+                .starts_with("ACK [56@0] {rename}")
+        );
+        assert!(
+            client
+                .command("listplaylist \"Dani J\"\n")
+                .await?
+                .starts_with("ACK [50@0] {listplaylist}")
+        );
+        assert_eq!(
+            client.command("listplaylist renamed\n").await?,
+            "file: first.wav\nfile: album/second.wav\nOK\n"
+        );
+        assert_eq!(
+            client.command("listplaylist handmade\n").await?,
+            "file: missing.wav\nfile: album/subdir/third.wav\nOK\n"
+        );
+        let info = client.command("listplaylistinfo handmade\n").await?;
+        assert!(info.starts_with("file: album/subdir/third.wav\n"));
+        assert_eq!(
+            info.lines()
+                .filter(|line| line.starts_with("file: "))
+                .count(),
+            1
+        );
+
+        assert_eq!(client.command("load renamed 1:2 0\n").await?, "OK\n");
+        assert_eq!(client.command("load handmade\n").await?, "OK\n");
+        assert_eq!(
+            fs::read_to_string(playlist_dir.join("handmade.m3u"))?
+                .lines()
+                .nth(2),
+            Some("missing.wav")
+        );
+        let queue = client.command("playlistinfo\n").await?;
+        assert_eq!(
+            queue
+                .lines()
+                .filter(|line| line.starts_with("file: "))
+                .collect::<Vec<_>>(),
+            [
+                "file: album/second.wav",
+                "file: first.wav",
+                "file: album/subdir/third.wav"
+            ],
+        );
+        assert_eq!(
+            client.command("idle playlist\n").await?,
+            "changed: playlist\nOK\n"
+        );
+        assert_eq!(client.command("save renamed append\n").await?, "OK\n");
+        assert_eq!(
+            fs::read_to_string(playlist_dir.join("renamed.m3u"))?
+                .lines()
+                .count(),
+            5
+        );
+        assert_eq!(client.command("save renamed replace\n").await?, "OK\n");
+        assert_eq!(
+            fs::read_to_string(playlist_dir.join("renamed.m3u"))?
+                .lines()
+                .count(),
+            3
+        );
+        assert_eq!(client.command("playlistclear handmade\n").await?, "OK\n");
+        assert_eq!(client.command("listplaylist handmade\n").await?, "OK\n");
+        assert_eq!(client.command("rm renamed\n").await?, "OK\n");
+        assert!(
+            client
+                .command("rm renamed\n")
+                .await?
+                .starts_with("ACK [50@0] {rm}")
+        );
+
+        server.abort();
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn mpd_cover_art_uses_binary_chunks() -> Result<()> {
+    timeout(Duration::from_secs(5), async {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("music");
+        fs::create_dir_all(root.join("album"))?;
+        write_wav(&root.join("album/song.wav"), 16_000)?;
+        write_wav(&root.join("no-cover.wav"), 16_000)?;
+        let cover: Vec<_> = (0..20_000).map(|pos| (pos % 256) as u8).collect();
+        fs::write(root.join("album/COVER.JPG"), &cover)?;
+        fs::write(root.join("album/cover.png"), b"lower priority")?;
+        let (addr, server) = start_mpd_with_playlists(temp.path(), &root, &temp.path().join("playlists")).await?;
+        let mut client = Client::connect(addr).await?;
+
+        assert!(client.command("binarylimit 63\n").await?.starts_with("ACK [2@0] {binarylimit}"));
+        assert_eq!(client.command("binarylimit 8192\n").await?, "OK\n");
+        let mut received = Vec::new();
+        for len in [8192, 8192, 3616] {
+            client.send(&format!("albumart album/song.wav {}\n", received.len())).await?;
+            assert_eq!(client.line().await?, "size: 20000\n");
+            assert_eq!(client.line().await?, format!("binary: {len}\n"));
+            let start = received.len();
+            received.resize(start + len, 0);
+            client.0.read_exact(&mut received[start..]).await?;
+            assert_eq!(client.line().await?, "\n");
+            assert_eq!(client.line().await?, "OK\n");
+        }
+        assert_eq!(received, cover);
+        assert!(client.command("albumart no-cover.wav 0\n").await?.starts_with("ACK [50@0] {albumart}"));
+        assert_eq!(client.command("readpicture album/song.wav 0\n").await?, "OK\n");
+
+        client.send("command_list_ok_begin\nbinarylimit 64\nalbumart album/song.wav 0\nping\ncommand_list_end\n").await?;
+        assert_eq!(client.line().await?, "list_OK\n");
+        assert_eq!(client.line().await?, "size: 20000\n");
+        assert_eq!(client.line().await?, "binary: 64\n");
+        let mut bytes = [0; 64];
+        client.0.read_exact(&mut bytes).await?;
+        assert_eq!(bytes, cover[..64]);
+        assert_eq!(client.response().await?, "\nlist_OK\nlist_OK\nOK\n");
+
+        server.abort();
+        Ok(())
+    }).await?
 }
