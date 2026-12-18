@@ -46,11 +46,17 @@ L'output invia gli eventi al player tramite un canale Tokio mpsc unbounded.
 `Finished` che ha raggiunto la fine senza un successore e `Error` che il brano
 corrente non è riproducibile.
 
-`NullOutput` simula la riproduzione con un timer, usando la durata del brano e
-tenendo conto di pause e seek. È il valore predefinito di `output` nel file di
-configurazione. Il valore `local` sarà disponibile con `LocalOutput`.
+`LocalOutput` è il valore predefinito. Un thread decodifica l'audio con
+Symphonia, un altro possiede lo stream cpal e il callback legge da un buffer
+SPSC senza blocchi. Brani con lo stesso formato condividono il buffer per la
+riproduzione gapless. Il callback rileva il passaggio al primo frame del brano
+successivo e conta i frame riprodotti per calcolare `elapsed`. Se cambia la
+frequenza o il numero di canali, lo stream viene riaperto dopo lo svuotamento.
+Per AAC in MP4, vengono usati i metadati iTunSMPB o una singola edit list
+a velocità normale per rimuovere il ritardo e il padding del codec.
 
-Implementazioni previste:
+`NullOutput` simula la riproduzione con un timer, usando la durata del brano e
+tenendo conto di pause e seek. Si può selezionare con `output = "null"`.
 
 | Output | Come | Piattaforme |
 |---|---|---|

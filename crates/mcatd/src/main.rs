@@ -2,13 +2,13 @@ use std::{
     env, fs,
     net::SocketAddr,
     path::{Path, PathBuf},
-    time::SystemTime,
 };
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use directories::ProjectDirs;
 use mcat_core::Library;
+use mcatd::OutputConfig;
 use serde::Deserialize;
 use tokio::net::TcpListener;
 
@@ -26,14 +26,6 @@ struct Config {
     db_path: Option<PathBuf>,
     #[serde(default)]
     output: OutputConfig,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum OutputConfig {
-    Local,
-    #[default]
-    Null,
 }
 
 fn default_bind() -> SocketAddr {
@@ -61,29 +53,16 @@ async fn main() -> Result<()> {
         .with_context(|| format!("reading {}", config_path.display()))?;
     let config: Config =
         toml::from_str(&contents).with_context(|| format!("parsing {}", config_path.display()))?;
-    if matches!(config.output, OutputConfig::Local) {
-        anyhow::bail!("local output is not available yet");
-    }
     let music_dir = expand_home(&config.music_dir)?;
     let db_path = config
         .db_path
         .unwrap_or_else(|| dirs.data_dir().join("library.db"));
-    let mut library = Library::open(&db_path, &music_dir)
-        .with_context(|| format!("opening {}", db_path.display()))?;
-    let stats = library
-        .update()
-        .with_context(|| format!("scanning {}", music_dir.display()))?;
-    let last_scan = SystemTime::now();
-    tracing::info!(
-        added = stats.added,
-        updated = stats.updated,
-        removed = stats.removed,
-        "Music library scan complete"
-    );
     let listener = TcpListener::bind(config.bind)
         .await
         .with_context(|| format!("binding {}", config.bind))?;
     tracing::info!(address = %listener.local_addr()?, "MPD server listening");
-    mcatd::serve(listener, library, db_path, music_dir, Some(last_scan)).await?;
+    let library = Library::open(&db_path, &music_dir)
+        .with_context(|| format!("opening {}", db_path.display()))?;
+    mcatd::serve(listener, library, db_path, music_dir, None, config.output).await?;
     Ok(())
 }

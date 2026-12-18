@@ -1,5 +1,6 @@
+mod local;
 mod mpd;
 pub mod output;
 mod player;
 
-pub use mpd::serve;
+pub use mpd::{OutputConfig, serve};

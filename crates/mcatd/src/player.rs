@@ -305,13 +305,10 @@ impl Player {
             }
             OutputEvent::Finished => {
                 self.errors = 0;
-                let next = if self.repeat {
-                    self.queued_next
-                        .and_then(|id| self.pos_of(id).ok())
-                        .or_else(|| self.next_pos(pos, true))
-                } else {
-                    None
-                };
+                let next = self
+                    .queued_next
+                    .and_then(|id| self.pos_of(id).ok())
+                    .or_else(|| self.repeat.then(|| self.next_pos(pos, true)).flatten());
                 self.complete(pos, next, false, events)
             }
             OutputEvent::Error(error) => {

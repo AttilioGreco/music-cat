@@ -15,6 +15,7 @@ use std::{
 };
 
 use mcat_core::{Library, Tag, Track};
+use serde::Deserialize;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     net::{TcpListener, TcpStream, tcp::OwnedReadHalf},
@@ -25,7 +26,8 @@ use tokio::{
 };
 
 use crate::{
-    output::{NullOutput, OutputEvent},
+    local::{CallbackGuard, LocalOutput, PlaybackSync},
+    output::{NullOutput, Output, OutputEvent},
     player::Player,
 };
 
@@ -119,6 +121,7 @@ struct State {
 struct Server {
     state: Mutex<State>,
     transitions: Arc<Mutex<()>>,
+    local: Option<Arc<PlaybackSync>>,
     events: broadcast::Sender<&'static str>,
     scanning: AtomicBool,
     db_path: PathBuf,
@@ -162,31 +165,60 @@ impl From<anyhow::Error> for Error {
     }
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputConfig {
+    #[default]
+    Local,
+    Null,
+}
+
 pub async fn serve(
     listener: TcpListener,
     library: Library,
     db_path: PathBuf,
     music_dir: PathBuf,
     last_scan: Option<SystemTime>,
+    output_config: OutputConfig,
 ) -> io::Result<()> {
     let (events, _) = broadcast::channel(64);
-    let transitions = Arc::new(Mutex::new(()));
     let (output_tx, output_events) = mpsc::unbounded_channel();
-    let output = NullOutput::new(output_tx, Arc::clone(&transitions));
+    let local_output = match output_config {
+        OutputConfig::Local => match LocalOutput::new(music_dir.clone(), output_tx.clone()) {
+            Ok(output) => Some(output),
+            Err(error) => {
+                tracing::error!(error = %format_args!("{error:#}"), "Cannot open local audio output, using null output");
+                None
+            }
+        },
+        OutputConfig::Null => None,
+    };
+    let local = local_output.as_ref().map(LocalOutput::playback_sync);
+    let transitions = local
+        .as_ref()
+        .map_or_else(|| Arc::new(Mutex::new(())), |local| local.transitions());
+    let output: Box<dyn Output> = match local_output {
+        Some(output) => Box::new(output),
+        None => Box::new(NullOutput::new(output_tx, Arc::clone(&transitions))),
+    };
     let server = Arc::new(Server {
         state: Mutex::new(State {
             library,
-            player: Player::new(Box::new(output)),
+            player: Player::new(output),
             output_events,
             last_scan,
         }),
         transitions,
+        local,
         events,
         scanning: AtomicBool::new(false),
         db_path,
         music_dir,
         started: Instant::now(),
     });
+    if last_scan.is_none() {
+        server.start_scan(false);
+    }
     let weak = Arc::downgrade(&server);
     tokio::spawn(poll_fn(move |cx| {
         let Some(server) = weak.upgrade() else {
@@ -405,12 +437,17 @@ pub(crate) fn number<T: FromStr>(arg: &str) -> Result<T> {
 }
 
 impl Server {
-    fn command(self: &Arc<Self>, command: &str, args: &[String], out: &mut String) -> Result<bool> {
-        let _transition = self.transitions.lock().unwrap();
-        let mut state = self.state.lock().unwrap();
+    fn sync_output(&self, state: &mut State) -> Option<CallbackGuard<'_>> {
+        let callback = self.local.as_ref().map(|local| local.lock_and_flush());
         while let Ok(event) = state.output_events.try_recv() {
             state.player.output_event(event, &self.events);
         }
+        callback
+    }
+
+    fn command(self: &Arc<Self>, command: &str, args: &[String], out: &mut String) -> Result<bool> {
+        let _transition = self.transitions.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let uri = args.first().map_or("", String::as_str);
         match command {
             "close" => return Ok(true),
@@ -458,6 +495,7 @@ impl Server {
             }
             "replay_gain_status" => out.push_str("replay_gain_mode: off\n"),
             "status" => {
+                let _callback = self.sync_output(&mut state);
                 state.player.status(out);
                 if self.scanning.load(Ordering::Relaxed) {
                     out.push_str("updating_db: 1\n");
@@ -481,12 +519,7 @@ impl Server {
             }
             "update" | "rescan" => {
                 out.push_str("updating_db: 1\n");
-                if !self.scanning.swap(true, Ordering::Relaxed) {
-                    let _ = self.events.send("update");
-                    let server = Arc::clone(self);
-                    let force = command == "rescan";
-                    tokio::task::spawn_blocking(move || server.scan(force));
-                }
+                self.start_scan(command == "rescan");
             }
             "add" | "addid" => {
                 let track = state.library.track_by_path(uri)?;
@@ -496,6 +529,7 @@ impl Server {
                     None => tracks_under(&state.library, uri)?,
                 };
                 let pos = args.get(1).map(|arg| number(arg)).transpose()?;
+                let _callback = self.sync_output(&mut state);
                 let id = state.player.add(tracks, pos, &self.events)?;
                 if command == "addid" {
                     let _ = writeln!(out, "Id: {id}");
@@ -521,9 +555,21 @@ impl Server {
                 }
             }
             "list" => list_values(&state.library, args, out)?,
-            _ => state.player.command(command, args, out, &self.events)?,
+            _ => {
+                let _callback = self.sync_output(&mut state);
+                state.player.command(command, args, out, &self.events)?;
+            }
         }
         Ok(false)
+    }
+
+    fn start_scan(self: &Arc<Self>, force: bool) {
+        if self.scanning.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let _ = self.events.send("update");
+        let server = Arc::clone(self);
+        tokio::task::spawn_blocking(move || server.scan(force));
     }
 
     fn scan(&self, force: bool) {
@@ -536,7 +582,13 @@ impl Server {
         });
         let mut state = self.state.lock().unwrap();
         match result {
-            Ok(_) => {
+            Ok(stats) => {
+                tracing::info!(
+                    added = stats.added,
+                    updated = stats.updated,
+                    removed = stats.removed,
+                    "Music library scan complete"
+                );
                 state.last_scan = Some(SystemTime::now());
                 let _ = self.events.send("database");
             }
