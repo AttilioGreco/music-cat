@@ -21,7 +21,7 @@ use tokio::{
     net::UdpSocket,
     sync::mpsc::{self, UnboundedSender},
     task::JoinHandle,
-    time::{MissedTickBehavior, interval_at, timeout, timeout_at},
+    time::{Instant as TokioInstant, MissedTickBehavior, interval_at, timeout, timeout_at},
 };
 
 use crate::{
@@ -34,17 +34,19 @@ const AV_TRANSPORT: &str = "AVTransport";
 const RENDERING_CONTROL: &str = "RenderingControl";
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-async fn discover() -> Result<BTreeSet<IpAddr>> {
-    let socket = UdpSocket::bind("0.0.0.0:0").await?;
+async fn discover(deadline: TokioInstant) -> Result<BTreeSet<IpAddr>> {
+    let socket = timeout_at(deadline, UdpSocket::bind("0.0.0.0:0")).await??;
     let request = format!(
         "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: {ZONE_PLAYER}\r\n\r\n"
     );
-    socket
-        .send_to(request.as_bytes(), "239.255.255.250:1900")
-        .await?;
+    timeout_at(
+        deadline,
+        socket.send_to(request.as_bytes(), "239.255.255.250:1900"),
+    )
+    .await??;
     let mut found = BTreeSet::new();
     let mut buf = [0; 4096];
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let deadline = deadline.min(TokioInstant::now() + Duration::from_secs(2));
     while let Ok(result) = timeout_at(deadline, socket.recv_from(&mut buf)).await {
         let (len, peer) = result?;
         let Ok(response) = std::str::from_utf8(&buf[..len]) else {
@@ -68,10 +70,29 @@ pub(crate) struct Speaker {
     name: String,
 }
 
+impl Speaker {
+    pub(crate) fn ip(&self) -> IpAddr {
+        self.soap.peer.ip()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fake(ip: IpAddr, name: &str) -> Self {
+        Self {
+            soap: Soap {
+                peer: SocketAddr::new(ip, 1400),
+                client: Client::builder(TokioExecutor::new()).build_http(),
+            },
+            host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            name: name.to_owned(),
+        }
+    }
+}
+
 pub(crate) async fn speakers(addresses: Option<Vec<IpAddr>>) -> Vec<Speaker> {
+    let deadline = TokioInstant::now() + Duration::from_secs(3);
     let addresses = match addresses {
         Some(addresses) => addresses.into_iter().collect(),
-        None => match discover().await {
+        None => match discover(deadline).await {
             Ok(found) => found,
             Err(error) => {
                 tracing::warn!(%error, "Sonos discovery failed");
@@ -87,7 +108,7 @@ pub(crate) async fn speakers(addresses: Option<Vec<IpAddr>>) -> Vec<Speaker> {
             client: client.clone(),
         };
         probes.spawn(async move {
-            match soap.speaker().await {
+            match soap.speaker(deadline).await {
                 Ok(speaker) => Some(speaker),
                 Err(error) => {
                     tracing::warn!(%ip, %error, "Cannot add Sonos output");
@@ -107,11 +128,13 @@ struct Soap {
 }
 
 impl Soap {
-    async fn speaker(self) -> Result<Speaker> {
+    async fn speaker(self, deadline: TokioInstant) -> Result<Speaker> {
         let host = local_ip_towards(self.peer)?;
         let request = Request::get(format!("http://{}/xml/device_description.xml", self.peer))
             .body(Full::default())?;
-        let (status, body) = self.request(request).await?;
+        let (status, body) = timeout_at(deadline, self.request(request))
+            .await
+            .context("Sonos device description timed out")??;
         ensure!(
             status.is_success(),
             "device description returned HTTP {status}"

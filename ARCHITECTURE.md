@@ -16,7 +16,7 @@ crates/
   mcat        # CLI: import/organizzazione alla beets + comandi alla mpc
   mcat-gui    # egui/eframe, client MPD puro (funziona anche con il vero mpd)
 deploy/       # config.toml.example, mcatd.service, mcat-gui.desktop
-justfile      # dev, test, lint, fmt, install
+justfile      # dev, gui, test, lint, fmt, install
 ```
 
 4 crate solo per i tempi di compilazione: niente layer domain/application/infra.
@@ -118,6 +118,13 @@ riproduzione. Se un'altra sorgente prende il controllo, il task segnala
 l'arresto e interrompe il polling. Lo spegnimento del daemon termina il task
 senza inviare `Stop`.
 
+Con la discovery automatica, `mcatd` ripete la ricerca SSDP dopo circa cinque
+secondi dall'avvio e poi ogni minuto. Il comando MPD `mcat_discover` attende la
+ricerca in corso oppure ne avvia una subito. Con `sonos` esplicito, solo il
+comando riprova gli indirizzi configurati dopo l'avvio. Ogni nuovo IP ottiene
+un nuovo ID e genera una notifica `output`. Le casse assenti conservano il loro
+ID e un cambio di IP produce una nuova voce.
+
 ## Player
 
 `mcatd` è la sorgente di verità: coda, brano corrente, stato. Gli output eseguono.
@@ -125,6 +132,25 @@ senza inviare `Stop`.
 - Il player aggiorna il brano corrente e applica le opzioni della coda quando
   riceve gli eventi dell'output, poi prepara il brano successivo con `set_next`.
 - Sonos rileverà i cambiamenti di riproduzione al polling successivo (~1s).
+
+## GUI
+
+`mcat-gui` usa solo il protocollo MPD su TCP. Legge `MPD_HOST` e `MPD_PORT`
+(valori predefiniti `127.0.0.1` e `6600`). Due thread standard possiedono due
+connessioni indipendenti. Il primo esegue i comandi e invia i risultati alla UI
+tramite canali, chiedendo a egui un repaint. Il secondo resta in `idle` e
+segnala al primo i sottosistemi cambiati. `player`, `mixer` e `options`
+aggiornano `status` e `currentsong`, `stored_playlist` aggiorna `listplaylists`
+e `output` aggiorna anche `outputs`. La notifica `playlist` servirà al pannello
+della coda. Entrambe le connessioni si riconnettono con backoff. Durante la
+riproduzione egui interpola il tempo dall'ultimo `status` e ridisegna la barra
+ogni 250 ms senza interrogare il server.
+
+`theme.rs` centralizza palette, stili e font. La UI usa le icone Phosphor
+Regular e incorpora Inter quando `Inter-Regular.ttf`, `Inter-SemiBold.ttf` e
+`Inter-Bold.ttf` sono presenti in `crates/mcat-gui/assets/fonts/`, accanto alla
+licenza OFL. In assenza dei file usa il font predefinito di egui. L'enum `View`
+gestisce la navigazione fra le pagine.
 
 ## Libreria
 
@@ -149,7 +175,7 @@ Il codice specifico di piattaforma è poco e non merita un trait:
 | DB | rusqlite |
 | HTTP | axum |
 | UPnP/SOAP Sonos | Hyper + quick-xml (SSDP via UDP multicast) |
-| GUI | eframe/egui |
+| GUI | eframe/egui, egui-phosphor |
 | Errori | thiserror (lib), anyhow (bin) |
 | Log | tracing |
 

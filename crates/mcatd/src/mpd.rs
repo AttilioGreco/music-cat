@@ -11,19 +11,20 @@ use std::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    task::Poll,
+    task::{Poll, Waker},
     time::{Duration, Instant, SystemTime},
 };
 
 use mcat_core::{Library, Tag, Track};
 use serde::Deserialize;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
-    net::{TcpListener, TcpStream, tcp::OwnedReadHalf},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines},
+    net::TcpListener,
     sync::{
         broadcast::{self, error::TryRecvError},
-        mpsc,
+        mpsc, watch,
     },
+    time::{Instant as TokioInstant, MissedTickBehavior, interval_at, sleep_until},
 };
 
 use crate::{
@@ -70,6 +71,7 @@ const COMMANDS: &[(&str, usize, usize)] = &[
     ("listplaylists", 0, 0),
     ("load", 1, 3),
     ("lsinfo", 0, 1),
+    ("mcat_discover", 0, 0),
     ("move", 2, 2),
     ("moveid", 2, 2),
     ("next", 0, 0),
@@ -142,6 +144,7 @@ struct State {
     library: Library,
     player: Player,
     outputs: Vec<OutputSlot>,
+    output_waker: Option<Waker>,
     active_output: Option<usize>,
     last_scan: Option<SystemTime>,
 }
@@ -149,14 +152,27 @@ struct State {
 struct OutputSlot {
     name: String,
     plugin: String,
+    sonos_ip: Option<IpAddr>,
     inactive: Option<Box<dyn Output>>,
     events: mpsc::UnboundedReceiver<OutputEvent>,
 }
+
+struct SonosDiscovery {
+    addresses: Option<Vec<IpAddr>>,
+    media: Arc<Media>,
+    pending: Mutex<Option<watch::Receiver<()>>>,
+    #[cfg(test)]
+    probe: Option<TestProbe>,
+}
+
+#[cfg(test)]
+type TestProbe = Box<dyn Fn() -> Vec<sonos::Speaker> + Send + Sync>;
 
 pub(crate) struct Server {
     state: Mutex<State>,
     transitions: Arc<Mutex<()>>,
     local: Option<Arc<PlaybackSync>>,
+    sonos: Option<SonosDiscovery>,
     events: broadcast::Sender<&'static str>,
     scanning: AtomicBool,
     db_path: PathBuf,
@@ -214,6 +230,8 @@ pub enum OutputConfig {
 pub struct OutputsConfig {
     local: OutputConfig,
     sonos: Option<Vec<IpAddr>>,
+    #[cfg(test)]
+    probe: Option<TestProbe>,
 }
 
 impl OutputsConfig {
@@ -221,16 +239,15 @@ impl OutputsConfig {
         Self {
             local,
             sonos: addresses,
+            #[cfg(test)]
+            probe: None,
         }
     }
 }
 
 impl From<OutputConfig> for OutputsConfig {
     fn from(local: OutputConfig) -> Self {
-        Self {
-            local,
-            sonos: Some(Vec::new()),
-        }
+        Self::with_sonos(local, Some(Vec::new()))
     }
 }
 
@@ -279,6 +296,73 @@ pub async fn serve_with_paths(
     output_config: impl Into<OutputsConfig>,
     media: Option<(TcpListener, Arc<Media>)>,
 ) -> io::Result<()> {
+    let server = create_server(
+        library,
+        paths,
+        last_scan,
+        output_config.into(),
+        media.as_ref().map(|(_, media)| media),
+    )?;
+    server.discover_sonos().await;
+    if server
+        .sonos
+        .as_ref()
+        .is_some_and(|sonos| sonos.addresses.is_none())
+    {
+        server.start_periodic_discovery();
+    }
+    let _http = media.map(|(listener, media)| {
+        http::spawn(
+            listener,
+            media,
+            Arc::clone(&server),
+            server.music_dir.clone(),
+        )
+    });
+    if last_scan.is_none() {
+        server.start_scan(false);
+    }
+    let weak = Arc::downgrade(&server);
+    tokio::spawn(poll_fn(move |cx| {
+        let Some(server) = weak.upgrade() else {
+            return Poll::Ready(());
+        };
+        let _transition = server.transitions.lock().unwrap();
+        let mut state = server.state.lock().unwrap();
+        state.output_waker = Some(cx.waker().clone());
+        let active = state.active_output;
+        for (id, slot) in state.outputs.iter_mut().enumerate() {
+            if let Poll::Ready(Some(event)) = slot.events.poll_recv(cx) {
+                if active == Some(id) {
+                    state.player.output_event(event, &server.events);
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                cx.waker().wake_by_ref();
+            }
+        }
+        Poll::Pending
+    }));
+    loop {
+        let (socket, peer) = listener.accept().await?;
+        let server = Arc::clone(&server);
+        let events = server.events.subscribe();
+        tokio::spawn(async move {
+            let (read, write) = socket.into_split();
+            if let Err(error) = connection(read, write, &server, events).await {
+                tracing::debug!(%peer, %error, "MPD connection closed");
+            }
+        });
+    }
+}
+
+fn create_server(
+    library: Library,
+    paths: ServerPaths,
+    last_scan: Option<SystemTime>,
+    output_config: OutputsConfig,
+    media: Option<&Arc<Media>>,
+) -> io::Result<Arc<Server>> {
     let ServerPaths {
         db_path,
         music_dir,
@@ -286,7 +370,6 @@ pub async fn serve_with_paths(
     } = paths;
     let music_dir = std::path::absolute(music_dir)?;
     let playlists = playlists::Store::new(playlist_dir)?;
-    let output_config = output_config.into();
     let (events, _) = broadcast::channel(64);
     let (output_tx, output_events) = mpsc::unbounded_channel();
     let local_output = match output_config.local {
@@ -307,103 +390,54 @@ pub async fn serve_with_paths(
         Some(output) => Box::new(output),
         None => Box::new(NullOutput::new(output_tx, Arc::clone(&transitions))),
     };
-    let mut outputs = vec![OutputSlot {
+    let outputs = vec![OutputSlot {
         name: output.name().to_owned(),
         plugin: output.name().to_owned(),
+        sonos_ip: None,
         inactive: None,
         events: output_events,
     }];
-    if output_config
-        .sonos
-        .as_ref()
-        .is_none_or(|addresses| !addresses.is_empty())
-    {
-        if let Some((_, media)) = &media {
-            for speaker in sonos::speakers(output_config.sonos).await {
-                let (tx, rx) = mpsc::unbounded_channel();
-                let output = sonos::SonosOutput::new(
-                    speaker,
-                    Arc::clone(media),
-                    tx,
-                    Arc::clone(&transitions),
-                );
-                outputs.push(OutputSlot {
-                    name: output.name().to_owned(),
-                    plugin: "sonos".to_owned(),
-                    inactive: Some(Box::new(output)),
-                    events: rx,
-                });
-            }
-        } else {
+    let sonos = match (media, output_config.sonos) {
+        (_, Some(addresses)) if addresses.is_empty() => None,
+        (Some(media), addresses) => Some(SonosDiscovery {
+            addresses,
+            media: Arc::clone(media),
+            pending: Mutex::default(),
+            #[cfg(test)]
+            probe: output_config.probe,
+        }),
+        (None, _) => {
             tracing::warn!("Sonos outputs require the HTTP media server");
+            None
         }
-    }
-    let server = Arc::new(Server {
+    };
+    Ok(Arc::new(Server {
         state: Mutex::new(State {
             library,
             player: Player::new(output),
             outputs,
+            output_waker: None,
             active_output: Some(0),
             last_scan,
         }),
         transitions,
         local,
+        sonos,
         events,
         scanning: AtomicBool::new(false),
         db_path,
         music_dir,
         playlists,
         started: Instant::now(),
-    });
-    let _http = media.map(|(listener, media)| {
-        http::spawn(
-            listener,
-            media,
-            Arc::clone(&server),
-            server.music_dir.clone(),
-        )
-    });
-    if last_scan.is_none() {
-        server.start_scan(false);
-    }
-    let weak = Arc::downgrade(&server);
-    tokio::spawn(poll_fn(move |cx| {
-        let Some(server) = weak.upgrade() else {
-            return Poll::Ready(());
-        };
-        let _transition = server.transitions.lock().unwrap();
-        let mut state = server.state.lock().unwrap();
-        let active = state.active_output;
-        for (id, slot) in state.outputs.iter_mut().enumerate() {
-            if let Poll::Ready(Some(event)) = slot.events.poll_recv(cx) {
-                if active == Some(id) {
-                    state.player.output_event(event, &server.events);
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
-                cx.waker().wake_by_ref();
-            }
-        }
-        Poll::Pending
-    }));
-    loop {
-        let (socket, peer) = listener.accept().await?;
-        let server = Arc::clone(&server);
-        let events = server.events.subscribe();
-        tokio::spawn(async move {
-            if let Err(error) = connection(socket, &server, events).await {
-                tracing::debug!(%peer, %error, "MPD connection closed");
-            }
-        });
-    }
+    }))
 }
 
 async fn connection(
-    socket: TcpStream,
+    read: impl AsyncRead + Unpin,
+    mut write: impl AsyncWrite + Unpin,
     server: &Arc<Server>,
     mut events: broadcast::Receiver<&'static str>,
 ) -> io::Result<()> {
-    let (read, mut write) = socket.into_split();
     let mut lines = BufReader::new(read).lines();
     let mut pending = BTreeSet::new();
     let mut list: Option<(bool, Vec<String>)> = None;
@@ -489,7 +523,7 @@ async fn connection(
 
 async fn idle(
     args: &[String],
-    lines: &mut Lines<BufReader<OwnedReadHalf>>,
+    lines: &mut Lines<BufReader<impl AsyncRead + Unpin>>,
     events: &mut broadcast::Receiver<&'static str>,
     pending: &mut BTreeSet<&'static str>,
     out: &mut Vec<u8>,
@@ -603,6 +637,96 @@ pub(crate) fn number<T: FromStr>(arg: &str) -> Result<T> {
 }
 
 impl Server {
+    async fn discover_sonos(self: &Arc<Self>) {
+        let Some(sonos) = &self.sonos else {
+            return;
+        };
+        let mut done = {
+            let mut pending = sonos.pending.lock().unwrap();
+            if let Some(done) = pending.as_ref().filter(|done| done.has_changed().is_ok()) {
+                done.clone()
+            } else {
+                let (finished, done) = watch::channel(());
+                *pending = Some(done.clone());
+                let server = Arc::clone(self);
+                tokio::spawn(async move {
+                    server.probe_sonos().await;
+                    // Closing the channel releases every caller after the outputs are updated.
+                    drop(finished);
+                });
+                done
+            }
+        };
+        let _ = done.changed().await;
+    }
+
+    async fn probe_sonos(&self) {
+        let sonos = self.sonos.as_ref().unwrap();
+        #[cfg(test)]
+        let fake = sonos.probe.as_ref().map(|probe| probe());
+        #[cfg(not(test))]
+        let fake = None;
+        let speakers = match fake {
+            Some(speakers) => speakers,
+            None => sonos::speakers(sonos.addresses.clone()).await,
+        };
+
+        let mut state = self.state.lock().unwrap();
+        let previous_count = state.outputs.len();
+        for speaker in speakers {
+            let ip = speaker.ip();
+            // Identity is IP-based. A DHCP address change leaves the old slot listed
+            // and adds a new one. Matching UDNs would require retargeting the worker.
+            if state.outputs.iter().any(|slot| slot.sonos_ip == Some(ip)) {
+                continue;
+            }
+            let (tx, rx) = mpsc::unbounded_channel();
+            let output = sonos::SonosOutput::new(
+                speaker,
+                Arc::clone(&sonos.media),
+                tx,
+                Arc::clone(&self.transitions),
+            );
+            state.outputs.push(OutputSlot {
+                name: output.name().to_owned(),
+                plugin: "sonos".to_owned(),
+                sonos_ip: Some(ip),
+                inactive: Some(Box::new(output)),
+                events: rx,
+            });
+        }
+        if state.outputs.len() != previous_count {
+            if let Some(waker) = state.output_waker.take() {
+                waker.wake();
+            }
+            let _ = self.events.send("output");
+        }
+    }
+
+    fn start_periodic_discovery(self: &Arc<Self>) {
+        let server = Arc::downgrade(self);
+        let started = TokioInstant::now();
+        tokio::spawn(async move {
+            sleep_until(started + Duration::from_secs(5)).await;
+            if let Some(server) = server.upgrade() {
+                server.discover_sonos().await;
+            } else {
+                return;
+            }
+
+            let period = Duration::from_secs(60);
+            let mut ticks = interval_at(started + period, period);
+            ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            loop {
+                ticks.tick().await;
+                let Some(server) = server.upgrade() else {
+                    break;
+                };
+                server.discover_sonos().await;
+            }
+        });
+    }
+
     fn sync_output(&self, state: &mut State) -> Option<CallbackGuard<'_>> {
         let id = state.active_output?;
         let callback = self
@@ -625,6 +749,7 @@ impl Server {
     ) -> Result<bool> {
         match command {
             "binarylimit" => art::set_limit(binary_limit, &args[0])?,
+            "mcat_discover" => self.discover_sonos().await,
             "albumart" | "readpicture" => {
                 self.artwork(command, &args, *binary_limit, out).await?;
             }
@@ -1069,6 +1194,107 @@ fn utc_timestamp(timestamp: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::DuplexStream;
+
+    fn connect(server: &Arc<Server>) -> BufReader<DuplexStream> {
+        let (client, stream) = tokio::io::duplex(4096);
+        let (read, write) = tokio::io::split(stream);
+        let events = server.events.subscribe();
+        let server = Arc::clone(server);
+        tokio::spawn(async move { connection(read, write, &server, events).await });
+        BufReader::new(client)
+    }
+
+    async fn read_response(client: &mut BufReader<DuplexStream>) -> io::Result<String> {
+        let mut response = String::new();
+        loop {
+            let start = response.len();
+            if client.read_line(&mut response).await? == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            let line = &response[start..];
+            if line == "OK\n" || line.starts_with("ACK ") {
+                return Ok(response);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mcat_discover_appends_outputs_and_wakes_idle() -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let temp = tempfile::tempdir()?;
+            let db_path = temp.path().join("library.db");
+            let library = Library::open(&db_path, temp.path())?;
+            let mut config = OutputsConfig::with_sonos(
+                OutputConfig::Null,
+                Some(vec![[127, 0, 0, 2].into(), [127, 0, 0, 3].into()]),
+            );
+            let scans = Arc::new(AtomicUsize::new(0));
+            let probe_count = Arc::clone(&scans);
+            config.probe = Some(Box::new(move || {
+                let living_room = || sonos::Speaker::fake([127, 0, 0, 3].into(), "Living room");
+                let kitchen = || sonos::Speaker::fake([127, 0, 0, 2].into(), "Kitchen");
+                match probe_count.fetch_add(1, Ordering::Relaxed) {
+                    0 => vec![living_room()],
+                    1 => vec![kitchen(), living_room()],
+                    _ => vec![kitchen()],
+                }
+            }));
+            let server = create_server(
+                library,
+                ServerPaths {
+                    db_path,
+                    music_dir: temp.path().to_owned(),
+                    playlist_dir: temp.path().join("playlists"),
+                },
+                Some(SystemTime::now()),
+                config,
+                Some(&Arc::new(Media::new(6601)?)),
+            )?;
+            server.discover_sonos().await;
+            let mut client = connect(&server);
+            let mut observer = connect(&server);
+            for connection in [&mut client, &mut observer] {
+                let mut greeting = String::new();
+                connection.read_line(&mut greeting).await?;
+                assert_eq!(greeting, "OK MPD 0.24.0\n");
+            }
+
+            client.write_all(b"commands\noutputs\n").await?;
+            assert!(
+                read_response(&mut client)
+                    .await?
+                    .contains("command: mcat_discover\n")
+            );
+            let initial = read_response(&mut client).await?;
+            assert!(initial.starts_with("outputid: 0\n"));
+            assert!(initial.contains("outputid: 1\noutputname: Living room\n"));
+            assert!(!initial.contains("outputid: 2\n"));
+
+            observer.write_all(b"idle output\n").await?;
+            client.write_all(b"mcat_discover\noutputs\n").await?;
+            assert_eq!(read_response(&mut client).await?, "OK\n");
+            let updated = read_response(&mut client).await?;
+            assert_eq!(
+                updated,
+                format!(
+                    "{}outputid: 2\noutputname: Kitchen\nplugin: sonos\noutputenabled: 0\nOK\n",
+                    initial.strip_suffix("OK\n").unwrap()
+                )
+            );
+            assert_eq!(read_response(&mut observer).await?, "changed: output\nOK\n");
+
+            tokio::join!(server.discover_sonos(), server.discover_sonos());
+            assert_eq!(scans.load(Ordering::Relaxed), 3);
+            client.write_all(b"outputs\n").await?;
+            assert_eq!(read_response(&mut client).await?, updated);
+            observer.write_all(b"idle output\nnoidle\n").await?;
+            assert_eq!(read_response(&mut observer).await?, "OK\n");
+            Ok(())
+        })
+        .await?
+    }
 
     #[test]
     fn tokenizes_mpd_arguments() {
