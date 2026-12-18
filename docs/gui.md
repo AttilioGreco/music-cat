@@ -41,6 +41,11 @@ Regole per tutto il codice di `crates/mcat-gui`. Spunti presi da FigCraft
 - Lo stile di un widget va in un `ui.scope` suo: mai modificare
   `ui.visuals_mut()` in modo che tocchi i widget accanto.
 - Overlay (menu output, dialog playlist, toast) vivono a livello di `Context`.
+- Menu a comparsa: `egui::Popup::menu` agganciato a un `IconButton`, voci con
+  `menu_item` (icona Lucide o spazio vuoto, così le etichette restano allineate).
+- Drag & drop su liste virtualizzate: lo stato del trascinamento sta in `App`,
+  non nella risposta della riga (una riga può uscire dall'area visibile durante
+  lo scroll automatico); il rilascio si legge dall'input del puntatore.
 
 ## Liste e immagini
 

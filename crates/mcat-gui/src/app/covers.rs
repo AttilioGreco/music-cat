@@ -42,6 +42,27 @@ impl Covers {
         self.textures.get(key)
     }
 
+    /// Draws the cover if its texture is loaded; `radius` lets a mosaic round only its outer corners.
+    pub fn paint(
+        &mut self,
+        ui: &Ui,
+        key: &AlbumKey,
+        rect: egui::Rect,
+        radius: egui::CornerRadius,
+    ) -> bool {
+        let Some(cover) = self.textures.get(key) else {
+            return false;
+        };
+        egui::Image::new(&cover.texture)
+            .corner_radius(radius)
+            .paint_at(ui, rect);
+        true
+    }
+
+    pub fn has_art(&self, key: &AlbumKey) -> bool {
+        !self.missing.contains(key)
+    }
+
     pub fn receive(&mut self, ctx: &egui::Context, key: AlbumKey, cover: Option<Cover>) {
         self.pending.remove(&key);
         if let Some(cover) = cover {

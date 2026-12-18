@@ -17,7 +17,7 @@ mod library;
 mod protocol;
 
 pub use cover::{Cover, SIZE as COVER_PIXELS};
-pub use library::{Album, AlbumKey, Track};
+pub use library::{Album, AlbumKey, PlaylistTrack, Track};
 use protocol::{Connection, Error, Fields, Result, outputs, quote};
 pub use protocol::{Output, Playback, Song, Status};
 
@@ -122,9 +122,44 @@ pub enum Action {
     Volume(u8),
     Output(u32),
     Discover,
-    SavePlaylist(String),
+    WatchPlaylist(String),
+    PlayPlaylist {
+        name: String,
+        mode: PlaylistPlay,
+    },
+    CreatePlaylist {
+        name: String,
+        seed: Option<String>,
+    },
+    RenamePlaylist {
+        from: String,
+        to: String,
+    },
+    DeletePlaylist(String),
+    AddToPlaylist {
+        name: String,
+        files: Vec<String>,
+    },
+    RemoveFromPlaylist {
+        name: String,
+        index: usize,
+    },
+    MoveInPlaylist {
+        name: String,
+        from: usize,
+        to: usize,
+    },
     FetchCover(AlbumKey),
-    QueueAlbum { key: AlbumKey, mode: AlbumQueue },
+    QueueAlbum {
+        key: AlbumKey,
+        mode: AlbumQueue,
+    },
+}
+
+pub enum PlaylistPlay {
+    All,
+    From(usize),
+    Shuffled,
 }
 
 pub enum AlbumQueue {
@@ -134,10 +169,14 @@ pub enum AlbumQueue {
 }
 
 pub enum Event {
-    Connected { can_discover: bool },
+    Connected {
+        can_discover: bool,
+    },
     Disconnected,
     Playback(Status, Song, Instant),
     Playlists(Vec<String>),
+    /// Contents of the watched playlist; `None` once it no longer exists.
+    Playlist(String, Option<Vec<PlaylistTrack>>),
     Outputs(Vec<Output>),
     Albums(Arc<Vec<Album>>),
     Cover(AlbumKey, Option<Cover>),
@@ -154,6 +193,7 @@ enum Request {
 struct Refresh {
     playback: bool,
     playlists: bool,
+    playlist: bool,
     outputs: bool,
     database: bool,
 }
@@ -162,7 +202,15 @@ impl Refresh {
     const STATUS: Self = Self {
         playback: true,
         playlists: true,
+        playlist: true,
         outputs: true,
+        database: false,
+    };
+    const PLAYLISTS: Self = Self {
+        playback: false,
+        playlists: true,
+        playlist: true,
+        outputs: false,
         database: false,
     };
 
@@ -171,7 +219,10 @@ impl Refresh {
         for change in fields.values("changed") {
             match change {
                 "player" | "mixer" | "options" => refresh.playback = true,
-                "stored_playlist" => refresh.playlists = true,
+                "stored_playlist" => {
+                    refresh.playlists = true;
+                    refresh.playlist = true;
+                }
                 "database" => refresh.database = true,
                 "output" => {
                     refresh.outputs = true;
@@ -187,6 +238,7 @@ impl Refresh {
         self,
         conn: &mut Connection,
         albums: &mut Arc<Vec<Album>>,
+        watched: Option<&str>,
         publish: &impl Fn(Event),
     ) -> Result<()> {
         if self.playback {
@@ -200,6 +252,20 @@ impl Refresh {
             publish(Event::Playlists(
                 fields.values("playlist").map(str::to_owned).collect(),
             ));
+        }
+        if self.playlist
+            && let Some(name) = watched
+        {
+            let quoted =
+                quote(name).ok_or(Error::Argument("Playlist names must fit on one line"))?;
+            match conn.command(&format!("listplaylistinfo {quoted}")) {
+                Ok(fields) => publish(Event::Playlist(
+                    name.to_owned(),
+                    Some(library::playlist_tracks(&fields, albums)),
+                )),
+                Err(Error::Ack(_)) => publish(Event::Playlist(name.to_owned(), None)),
+                Err(error) => return Err(error),
+            }
         }
         if self.outputs {
             publish(Event::Outputs(outputs(&conn.command("outputs")?)));
@@ -219,6 +285,7 @@ fn command_loop(
     publish: impl Fn(Event),
 ) {
     let mut delay = FIRST_RETRY;
+    let mut watched = None::<String>;
     while running.load(Ordering::Relaxed) {
         let mut session = || -> Result<()> {
             let mut conn = config.connect()?;
@@ -243,10 +310,24 @@ fn command_loop(
                 database: true,
                 ..Refresh::STATUS
             };
-            report_ack(initial.run(&mut conn, &mut albums, &publish), &publish)?;
+            report_ack(
+                initial.run(&mut conn, &mut albums, watched.as_deref(), &publish),
+                &publish,
+            )?;
             delay = FIRST_RETRY;
             while running.load(Ordering::Relaxed) {
                 match inbox.recv_timeout(IDLE_TIMEOUT) {
+                    Ok(Request::Action(Action::WatchPlaylist(name))) => {
+                        watched = Some(name);
+                        let refresh = Refresh {
+                            playlist: true,
+                            ..Refresh::default()
+                        };
+                        report_ack(
+                            refresh.run(&mut conn, &mut albums, watched.as_deref(), &publish),
+                            &publish,
+                        )?;
+                    }
                     Ok(Request::Action(action)) => {
                         let refresh = action.refresh();
                         let discovering = matches!(action, Action::Discover);
@@ -254,14 +335,20 @@ fn command_loop(
                         let should_refresh = result.is_ok() || !discovering;
                         report_ack(result, &publish)?;
                         if should_refresh {
-                            report_ack(refresh.run(&mut conn, &mut albums, &publish), &publish)?;
+                            report_ack(
+                                refresh.run(&mut conn, &mut albums, watched.as_deref(), &publish),
+                                &publish,
+                            )?;
                         }
                         if discovering {
                             publish(Event::DiscoveryFinished);
                         }
                     }
                     Ok(Request::Refresh(refresh)) => {
-                        report_ack(refresh.run(&mut conn, &mut albums, &publish), &publish)?;
+                        report_ack(
+                            refresh.run(&mut conn, &mut albums, watched.as_deref(), &publish),
+                            &publish,
+                        )?;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -341,11 +428,13 @@ fn idle_loop(config: &Config, requests: &Sender<Request>, running: &AtomicBool) 
 impl Action {
     fn refresh(&self) -> Refresh {
         match self {
-            Self::FetchCover(_) => Refresh::default(),
-            Self::SavePlaylist(_) => Refresh {
-                playlists: true,
-                ..Refresh::default()
-            },
+            Self::FetchCover(_) | Self::WatchPlaylist(_) => Refresh::default(),
+            Self::CreatePlaylist { .. }
+            | Self::RenamePlaylist { .. }
+            | Self::DeletePlaylist(_)
+            | Self::AddToPlaylist { .. }
+            | Self::RemoveFromPlaylist { .. }
+            | Self::MoveInPlaylist { .. } => Refresh::PLAYLISTS,
             Self::Output(_) => Refresh {
                 outputs: true,
                 playback: true,
@@ -383,10 +472,61 @@ impl Action {
                 conn.set_read_timeout(TIMEOUT)?;
                 return result.map(|_| ());
             }
-            Self::SavePlaylist(name) => {
-                let name =
-                    quote(&name).ok_or(Error::Argument("Playlist names must fit on one line"))?;
-                format!("save {name}")
+            Self::WatchPlaylist(_) => return Ok(()),
+            Self::PlayPlaylist { name, mode } => {
+                let name = playlist_name(&name)?;
+                let mut list = format!("command_list_begin\nclear\nload {name}\n");
+                match mode {
+                    PlaylistPlay::All => list.push_str("play\n"),
+                    PlaylistPlay::From(index) => {
+                        let _ = writeln!(list, "play {index}");
+                    }
+                    PlaylistPlay::Shuffled => list.push_str("shuffle\nplay\n"),
+                }
+                list.push_str("command_list_end");
+                list
+            }
+            Self::CreatePlaylist { name, seed } => {
+                let quoted = playlist_name(&name)?;
+                // `playlistadd`/`playlistclear` on a missing name would silently reuse an
+                // existing playlist, so check first.
+                let existing = conn.command("listplaylists")?;
+                if existing.values("playlist").any(|existing| existing == name) {
+                    return Err(Error::Argument("A playlist with this name already exists"));
+                }
+                // MPD has no "create empty playlist": `playlistclear` needs an existing one and
+                // `save` stores the queue. Both MPD and mcatd create a playlist on `playlistadd`,
+                // so add any song and clear it again. Without a library song the queue is empty
+                // anyway, so `save` yields the empty playlist.
+                match seed {
+                    Some(file) => {
+                        let file = quote(&file).ok_or(Error::Argument("Invalid track URI"))?;
+                        format!(
+                            "command_list_begin\nplaylistadd {quoted} {file}\nplaylistclear {quoted}\ncommand_list_end"
+                        )
+                    }
+                    None => format!("save {quoted}"),
+                }
+            }
+            Self::RenamePlaylist { from, to } => {
+                format!("rename {} {}", playlist_name(&from)?, playlist_name(&to)?)
+            }
+            Self::DeletePlaylist(name) => format!("rm {}", playlist_name(&name)?),
+            Self::AddToPlaylist { name, files } => {
+                let name = playlist_name(&name)?;
+                let mut list = String::from("command_list_begin\n");
+                for file in files {
+                    let file = quote(&file).ok_or(Error::Argument("Invalid track URI"))?;
+                    let _ = writeln!(list, "playlistadd {name} {file}");
+                }
+                list.push_str("command_list_end");
+                list
+            }
+            Self::RemoveFromPlaylist { name, index } => {
+                format!("playlistdelete {} {index}", playlist_name(&name)?)
+            }
+            Self::MoveInPlaylist { name, from, to } => {
+                format!("playlistmove {} {from} {to}", playlist_name(&name)?)
             }
             Self::Output(id) => {
                 let available = outputs(&conn.command("outputs")?);
@@ -431,6 +571,10 @@ impl Action {
         conn.command(&command)?;
         Ok(())
     }
+}
+
+fn playlist_name(name: &str) -> Result<String> {
+    quote(name).ok_or(Error::Argument("Playlist names must fit on one line"))
 }
 
 fn queue_album(conn: &mut Connection, album: &Album, mode: AlbumQueue) -> Result<()> {

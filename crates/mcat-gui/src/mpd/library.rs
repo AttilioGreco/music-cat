@@ -34,45 +34,90 @@ pub struct Track {
     number: u32,
 }
 
+/// `file` records of an MPD song listing with their tag lines.
+fn files(fields: &Fields) -> impl Iterator<Item = (&String, &[(String, String)])> {
+    let mut records = fields.0.as_slice();
+    std::iter::from_fn(move || {
+        loop {
+            let ((kind, path), tail) = records.split_first()?;
+            let next = tail
+                .iter()
+                .position(|(key, _)| matches!(key.as_str(), "file" | "directory" | "playlist"))
+                .unwrap_or(tail.len());
+            let (tags, rest) = tail.split_at(next);
+            records = rest;
+            if kind == "file" {
+                return Some((path, tags));
+            }
+        }
+    })
+}
+
+fn tag<'a>(tags: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    tags.iter()
+        .find(|(key, value)| key.eq_ignore_ascii_case(name) && !value.trim().is_empty())
+        .map(|(_, value)| value.trim())
+}
+
+fn artists(tags: &[(String, String)]) -> String {
+    tags.iter()
+        .filter(|(key, value)| key.eq_ignore_ascii_case("Artist") && !value.trim().is_empty())
+        .map(|(_, value)| value.trim())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn duration(tags: &[(String, String)]) -> f64 {
+    tag(tags, "duration")
+        .or_else(|| tag(tags, "Time"))
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .unwrap_or_default()
+}
+
+pub struct PlaylistTrack {
+    pub file: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration: f64,
+    pub key: Option<AlbumKey>,
+}
+
+pub(super) fn playlist_tracks(fields: &Fields, albums: &[Album]) -> Vec<PlaylistTrack> {
+    let keys = albums
+        .iter()
+        .flat_map(|album| album.tracks.iter().map(|track| (&track.file, &album.key)))
+        .collect::<HashMap<_, _>>();
+    files(fields)
+        .map(|(path, tags)| PlaylistTrack {
+            file: path.clone(),
+            title: tag(tags, "Title")
+                .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path))
+                .into(),
+            artist: artists(tags),
+            album: tag(tags, "Album").unwrap_or_default().into(),
+            duration: duration(tags),
+            key: keys.get(path).map(|key| (*key).clone()),
+        })
+        .collect()
+}
+
 pub(super) fn albums(fields: &Fields) -> Vec<Album> {
     let mut groups = HashMap::<_, Vec<_>>::new();
-    let mut records = fields.0.as_slice();
-    while let Some(((kind, path), tail)) = records.split_first() {
-        let next = tail
-            .iter()
-            .position(|(key, _)| matches!(key.as_str(), "file" | "directory" | "playlist"))
-            .unwrap_or(tail.len());
-        let (tags, rest) = tail.split_at(next);
-        records = rest;
-        if kind != "file" {
-            continue;
-        }
-        let tag = |name| {
-            tags.iter()
-                .find(|(key, value)| key.eq_ignore_ascii_case(name) && !value.trim().is_empty())
-                .map(|(_, value)| value.trim())
-        };
-        let Some(title) = tag("Album") else {
+    for (path, tags) in files(fields) {
+        let Some(title) = tag(tags, "Album") else {
             continue;
         };
-        let artist = tags
-            .iter()
-            .filter(|(key, value)| key.eq_ignore_ascii_case("Artist") && !value.trim().is_empty())
-            .map(|(_, value)| value.trim())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let album_artist = tag("AlbumArtist").unwrap_or(&artist);
+        let artist = artists(tags);
+        let album_artist = tag(tags, "AlbumArtist").unwrap_or(&artist);
         let number = |name| {
-            tag(name)
+            tag(tags, name)
                 .and_then(|value| value.split('/').next()?.trim().parse().ok())
                 .unwrap_or(1)
         };
-        let duration = tag("duration")
-            .or_else(|| tag("Time"))
-            .and_then(|value| value.parse::<f64>().ok())
-            .filter(|value| value.is_finite() && *value >= 0.0)
-            .unwrap_or_default();
-        let year = tag("Date")
+        let duration = duration(tags);
+        let year = tag(tags, "Date")
             .and_then(|value| value.get(..4))
             .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
             .unwrap_or_default();
@@ -86,7 +131,7 @@ pub(super) fn albums(fields: &Fields) -> Vec<Album> {
             .push((
                 Track {
                     file: path.clone(),
-                    title: tag("Title")
+                    title: tag(tags, "Title")
                         .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path))
                         .into(),
                     artist,
@@ -125,16 +170,26 @@ pub(super) fn albums(fields: &Fields) -> Vec<Album> {
             album.key.directory.clone(),
         )
     });
-    let mut copies = HashMap::<_, usize>::new();
-    for album in &albums {
-        *copies
-            .entry((album.key.artist.clone(), album.key.title.clone()))
-            .or_default() += 1;
+    let mut copies = HashMap::<_, Vec<usize>>::new();
+    for (index, album) in albums.iter().enumerate() {
+        copies
+            .entry((&album.key.artist, &album.key.title))
+            .or_default()
+            .push(index);
     }
-    for album in &mut albums {
-        if copies[&(album.key.artist.clone(), album.key.title.clone())] > 1 {
-            album.hint = folder_hint(&album.key.directory);
-        }
+    let hints = copies
+        .into_values()
+        .filter(|group| group.len() > 1)
+        .flat_map(|group| {
+            let directories = group
+                .iter()
+                .map(|&index| albums[index].key.directory.as_str())
+                .collect::<Vec<_>>();
+            group.into_iter().zip(distinguishing_suffixes(&directories))
+        })
+        .collect::<Vec<_>>();
+    for (index, hint) in hints {
+        albums[index].hint = hint;
     }
     albums
 }
@@ -155,10 +210,41 @@ fn album_directory(path: &str) -> &str {
     if is_disc { parent } else { directory }
 }
 
-fn folder_hint(directory: &str) -> String {
-    let mut parts = directory.rsplit('/').take(2).collect::<Vec<_>>();
-    parts.reverse();
-    parts.join("/")
+/// The fewest trailing path components that tell every copy apart, kept short for a chip.
+fn distinguishing_suffixes(directories: &[&str]) -> Vec<String> {
+    let deepest = directories
+        .iter()
+        .map(|directory| directory.split('/').count())
+        .max()
+        .unwrap_or(1);
+    let suffix = |directory: &str, depth: usize| {
+        let mut parts = directory.rsplit('/').take(depth).collect::<Vec<_>>();
+        parts.reverse();
+        parts.join("/")
+    };
+    let depth = (1..=deepest)
+        .find(|&depth| {
+            let unique = directories
+                .iter()
+                .map(|directory| suffix(directory, depth))
+                .collect::<std::collections::HashSet<_>>();
+            unique.len() == directories.len()
+        })
+        .unwrap_or(deepest);
+    directories
+        .iter()
+        .map(|directory| ellipsize(&suffix(directory, depth), HINT_CHARS))
+        .collect()
+}
+
+const HINT_CHARS: usize = 28;
+
+fn ellipsize(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.into();
+    }
+    let kept = text.chars().take(max - 1).collect::<String>();
+    format!("{}…", kept.trim_end())
 }
 
 #[cfg(test)]
@@ -178,6 +264,24 @@ mod tests {
         assert_eq!(albums[1].tracks.len(), 2);
         assert_eq!(albums[1].hint, "FLAC/Big Ones");
         assert_eq!(albums[2].hint, "");
+    }
+
+    #[test]
+    fn hints_use_the_shortest_distinguishing_suffix() {
+        assert_eq!(
+            distinguishing_suffixes(&["a/Disc/Album", "b/Disc/Album"]),
+            ["a/Disc/Album", "b/Disc/Album"].map(String::from)
+        );
+        assert_eq!(
+            distinguishing_suffixes(&["Aero/2006 - Album", "Aero/2011 - Album"]),
+            ["2006 - Album", "2011 - Album"].map(String::from)
+        );
+        assert_eq!(
+            distinguishing_suffixes(&["X/2006 - Devil's Got A New Disguise"]),
+            ["2006 - Devil's Got A New Di…"]
+        );
+        assert_eq!(ellipsize("short", 28), "short");
+        assert_eq!(ellipsize(&"x".repeat(40), 28).chars().count(), 28);
     }
 
     #[test]

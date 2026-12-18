@@ -5,6 +5,7 @@ pub const SURFACE: Color32 = Color32::from_rgb(0x1C, 0x1F, 0x26);
 pub const ELEVATED: Color32 = Color32::from_rgb(0x25, 0x29, 0x33);
 pub const TEXT: Color32 = Color32::from_rgb(0xF2, 0xF3, 0xF5);
 pub const SECONDARY: Color32 = Color32::from_rgb(0x9A, 0xA0, 0xAA);
+pub const ERROR: Color32 = Color32::from_rgb(0xFF, 0x6B, 0x6B);
 pub const ACCENT: Color32 = Color32::from_rgb(0xFF, 0x8A, 0x3D);
 pub const CARD: CornerRadius = CornerRadius::same(8);
 // egui stores radii as u8 and clamps them to fit the shape.
@@ -29,7 +30,6 @@ pub const TIME_SIZE: [f32; 2] = [46.0, 16.0];
 pub const TIME_FONT_SIZE: f32 = 11.0;
 pub const OPTIONS_GAP: f32 = 5.0;
 pub const VOLUME_WIDTH: f32 = 88.0;
-pub const OUTPUT_WIDTH: f32 = 48.0;
 pub const OUTPUT_MENU_WIDTH: f32 = 180.0;
 pub const OUTPUT_ICON_SIZE: f32 = 18.0;
 pub const SIDEBAR_WIDTH: f32 = 240.0;
@@ -76,6 +76,17 @@ pub const DIVIDER: Stroke = Stroke {
     width: 1.0,
     color: ELEVATED,
 };
+pub const CHIP_FONT_SIZE: f32 = 11.0;
+pub const CHIP_PADDING: [f32; 2] = [8.0, 3.0];
+pub const CHIP_INSET: f32 = 6.0;
+pub const ROW_ACTION_WIDTH: f32 = 44.0;
+pub const ALBUM_COLUMN_SHARE: f32 = 0.35;
+pub const ALBUM_COLUMN_MIN_TABLE: f32 = 640.0;
+pub const DRAG_EDGE: f32 = 48.0;
+pub const DRAG_SCROLL_SPEED: f32 = 14.0;
+pub const DROP_LINE_WIDTH: f32 = 2.0;
+pub const MENU_MAX_HEIGHT: f32 = 260.0;
+pub const MENU_WIDTH: f32 = 200.0;
 pub const BARS_SIZE: f32 = 16.0;
 pub const BARS_CYCLE_SECONDS: f64 = 1.2;
 pub const MOTION_SECONDS: f32 = 0.15;
@@ -83,6 +94,10 @@ const ICON_FAMILY: &str = "Lucide";
 
 /// Codepoints from lucide-static's `font/info.json`.
 pub mod icons {
+    pub const CHECK: &str = "\u{e06c}";
+    pub const ELLIPSIS: &str = "\u{e0b6}";
+    pub const PENCIL: &str = "\u{e1f9}";
+    pub const TRASH: &str = "\u{e18e}";
     pub const ARROW_LEFT: &str = "\u{e048}";
     pub const HOUSE: &str = "\u{e0f5}";
     pub const LIST_PLUS: &str = "\u{e23f}";
@@ -131,6 +146,7 @@ pub fn apply(ctx: &egui::Context) {
         visuals.hyperlink_color = ACCENT;
         visuals.text_cursor.stroke = Stroke::new(2.0, ACCENT);
         visuals.slider_trailing_fill = true;
+        visuals.handle_shape = egui::style::HandleShape::Circle;
         for widget in [
             &mut visuals.widgets.noninteractive,
             &mut visuals.widgets.inactive,

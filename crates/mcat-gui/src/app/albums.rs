@@ -1,8 +1,8 @@
 use crate::theme::icons as icon;
 use chrono::Timelike;
 use eframe::egui::{
-    self, Align, Align2, Button, Color32, Layout, Rect, RichText, Sense, Ui, UiBuilder, Vec2,
-    Widget, pos2, vec2,
+    self, Align, Align2, Color32, Layout, Rect, RichText, Sense, Ui, UiBuilder, Vec2, Widget, pos2,
+    vec2,
 };
 
 use super::{App, IconButton, NowPlayingBars, PlayButton, View, covers::CoverImage, format_time};
@@ -151,6 +151,16 @@ impl App {
             .selectable(false),
         );
 
+        if !album.hint.is_empty() {
+            let mut chip = ui.new_child(
+                UiBuilder::new()
+                    .id_salt(id.with("hint"))
+                    .max_rect(cover_rect.shrink(theme::CHIP_INSET)),
+            );
+            chip.shrink_clip_rect(cover_rect);
+            chip.add(Chip(&album.hint));
+        }
+
         let mut played = false;
         if self.model.connected && (active || fade > 0.0) {
             let button = Rect::from_min_size(
@@ -207,64 +217,37 @@ impl App {
             {
                 self.queue_album(album, AlbumQueue::Append);
             }
-            ui.add_enabled(false, Button::new("Add to playlist"));
+            let files = album.tracks.iter().map(|track| track.file.clone());
+            self.add_to_playlist_button(ui, files.collect());
         });
         ui.add_space(theme::PLAYER_GAP);
         self.track_table(ui, album);
     }
 
     fn album_header(&mut self, ui: &mut Ui, album: &Album) {
-        let width = ui.available_width();
-        let gap = theme::ALBUM_GAP;
-        let size = theme::ALBUM_COVER_SIZE
-            .min((width - 3.0 * gap) / 2.0)
-            .max(0.0);
-        let (_, header) = ui.allocate_space(vec2(width, size + 2.0 * gap));
-        let inner = header.shrink(gap);
-        let cover_rect = Rect::from_min_size(inner.min, Vec2::splat(size));
-
-        self.request_cover(ui, cover_rect, &album.key);
-        let cover = self.covers.get(&album.key);
-        gradient(
-            ui,
-            header,
-            cover.map_or(theme::SURFACE, |cover| cover.gradient_top),
-        );
-        let mut art = ui.new_child(UiBuilder::new().id_salt("album-art").max_rect(cover_rect));
-        art.add(CoverImage { size, cover });
-
-        let details = Rect::from_min_max(pos2(cover_rect.right() + gap, inner.top()), inner.max);
-        let mut info = ui.new_child(
-            UiBuilder::new()
-                .max_rect(details)
-                .layout(Layout::bottom_up(Align::Min)),
-        );
-        info.shrink_clip_rect(details);
-        let songs = album.tracks.len();
-        let minutes = album.duration as u64 / 60;
-        let duration = if minutes >= 60 {
-            format!("{} h {} min", minutes / 60, minutes % 60)
-        } else {
-            format!("{minutes} min")
-        };
-        let noun = if songs == 1 { "song" } else { "songs" };
-        let count = format!("{songs} {noun}, {duration}");
+        let top = self
+            .covers
+            .get(&album.key)
+            .map_or(theme::SURFACE, |cover| cover.gradient_top);
+        let count = count_text(album.tracks.len(), album.duration);
         let credit = album_credit(album, " • ");
         let details = if credit.is_empty() {
             count
         } else {
             format!("{credit} • {count}")
         };
-        info.label(
-            RichText::new(details)
-                .size(theme::ALBUM_META_SIZE)
-                .color(theme::SECONDARY),
-        );
-        info.add(
-            egui::Label::new(theme::bold(&album.key.title).size(theme::ALBUM_TITLE_SIZE))
-                .truncate(),
-        );
-        info.label(theme::semibold("ALBUM").size(theme::ALBUM_EYEBROW_SIZE));
+        let header = Header {
+            top,
+            eyebrow: "ALBUM",
+            title: &album.key.title,
+            details,
+            chip: Some(album.hint.as_str()).filter(|hint| !hint.is_empty()),
+        };
+        page_header(ui, header, |art, size, rect| {
+            self.request_cover(art, rect, &album.key);
+            let cover = self.covers.get(&album.key);
+            art.add(CoverImage { size, cover });
+        });
     }
 
     fn track_table(&mut self, ui: &mut Ui, album: &Album) {
@@ -299,11 +282,11 @@ impl App {
                             playing: self.model.status.state == Playback::Playing,
                         });
                         if self.model.connected
-                            && (row.double_clicked()
-                                || row.clicked() && !row.clicked_by(egui::PointerButton::Primary))
+                            && (row.double_clicked() || row.clicked_by(egui::PointerButton::Middle))
                         {
                             self.queue_album(album, AlbumQueue::PlayFrom(track.file.clone()));
                         }
+                        self.track_context_menu(&row, &track.file);
                     }
                 },
             );
@@ -317,10 +300,96 @@ impl App {
         });
     }
 
-    fn request_cover(&mut self, ui: &Ui, rect: Rect, key: &AlbumKey) {
+    pub(super) fn request_cover(&mut self, ui: &Ui, rect: Rect, key: &AlbumKey) {
         if self.model.connected && ui.is_rect_visible(rect) && self.covers.request(key) {
             self.dispatch(Action::FetchCover(key.clone()));
         }
+    }
+}
+
+pub(super) struct Header<'a> {
+    pub top: Color32,
+    pub eyebrow: &'a str,
+    pub title: &'a str,
+    pub details: String,
+    pub chip: Option<&'a str>,
+}
+
+/// Cover on the left, details bottom-aligned on the right, over a gradient.
+pub(super) fn page_header(
+    ui: &mut Ui,
+    header: Header,
+    draw_cover: impl FnOnce(&mut Ui, f32, Rect),
+) {
+    let width = ui.available_width();
+    let gap = theme::ALBUM_GAP;
+    let size = theme::ALBUM_COVER_SIZE
+        .min((width - 3.0 * gap) / 2.0)
+        .max(0.0);
+    let (_, area) = ui.allocate_space(vec2(width, size + 2.0 * gap));
+    let inner = area.shrink(gap);
+    let cover_rect = Rect::from_min_size(inner.min, Vec2::splat(size));
+
+    gradient(ui, area, header.top);
+    let mut art = ui.new_child(UiBuilder::new().id_salt("page-art").max_rect(cover_rect));
+    draw_cover(&mut art, size, cover_rect);
+
+    let details = Rect::from_min_max(pos2(cover_rect.right() + gap, inner.top()), inner.max);
+    let mut info = ui.new_child(
+        UiBuilder::new()
+            .max_rect(details)
+            .layout(Layout::bottom_up(Align::Min)),
+    );
+    info.shrink_clip_rect(details);
+    info.label(
+        RichText::new(header.details)
+            .size(theme::ALBUM_META_SIZE)
+            .color(theme::SECONDARY),
+    );
+    info.add(egui::Label::new(theme::bold(header.title).size(theme::ALBUM_TITLE_SIZE)).truncate());
+    info.horizontal(|ui| {
+        ui.label(theme::semibold(header.eyebrow).size(theme::ALBUM_EYEBROW_SIZE));
+        if let Some(chip) = header.chip {
+            ui.add(Chip(chip));
+        }
+    });
+}
+
+pub(super) fn count_text(songs: usize, seconds: f64) -> String {
+    let minutes = seconds as u64 / 60;
+    let duration = if minutes >= 60 {
+        format!("{} h {} min", minutes / 60, minutes % 60)
+    } else {
+        format!("{minutes} min")
+    };
+    let noun = if songs == 1 { "song" } else { "songs" };
+    format!("{songs} {noun}, {duration}")
+}
+
+/// Small secondary label, e.g. the folder that tells two copies of an album apart.
+struct Chip<'a>(&'a str);
+
+impl Widget for Chip<'_> {
+    fn ui(self, ui: &mut Ui) -> egui::Response {
+        let [x, y] = theme::CHIP_PADDING;
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            self.0.to_owned(),
+            egui::FontId::proportional(theme::CHIP_FONT_SIZE),
+            theme::SECONDARY,
+        );
+        job.wrap.max_width = (ui.available_width() - 2.0 * x).max(0.0);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        let (rect, response) =
+            ui.allocate_exact_size(galley.size() + vec2(2.0 * x, 2.0 * y), Sense::hover());
+        ui.painter().rect_filled(rect, theme::PILL, theme::ELEVATED);
+        ui.painter().galley(
+            rect.center() - galley.size() / 2.0,
+            galley,
+            theme::SECONDARY,
+        );
+        response
     }
 }
 
@@ -329,15 +398,11 @@ pub(super) fn page_title(ui: &mut Ui, title: &str) {
 }
 
 fn album_credit(album: &Album, separator: &str) -> String {
-    [
-        album.key.artist.as_str(),
-        album.year.as_str(),
-        album.hint.as_str(),
-    ]
-    .into_iter()
-    .filter(|part| !part.is_empty())
-    .collect::<Vec<_>>()
-    .join(separator)
+    [album.key.artist.as_str(), album.year.as_str()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(separator)
 }
 
 fn gradient(ui: &Ui, rect: Rect, top: Color32) {

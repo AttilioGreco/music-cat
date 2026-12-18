@@ -10,13 +10,14 @@ use eframe::egui::{
 };
 
 use crate::{
-    mpd::{Action, Album, AlbumKey, Client, Event, Output, Playback, Song, Status},
+    mpd::{Action, Album, AlbumKey, Client, Event, Output, Playback, PlaylistTrack, Song, Status},
     screenshot::Screenshot,
     theme,
 };
 
 mod albums;
 mod covers;
+mod playlists;
 
 const TOAST_DURATION: Duration = Duration::from_secs(5);
 const VOLUME_DEBOUNCE: Duration = Duration::from_millis(160);
@@ -54,6 +55,13 @@ struct Model {
     outputs: Option<Vec<Output>>,
     can_discover: bool,
     albums: Option<Arc<Vec<Album>>>,
+    playlist: Option<PlaylistData>,
+}
+
+/// Contents of the playlist page; `tracks` is `None` once the playlist is gone.
+struct PlaylistData {
+    name: String,
+    tracks: Option<Vec<PlaylistTrack>>,
 }
 
 pub struct App {
@@ -68,7 +76,11 @@ pub struct App {
     volume: u8,
     volume_due: Option<Instant>,
     queue_open: bool,
-    playlist_name: Option<String>,
+    dialog: Option<playlists::Dialog>,
+    new_playlist: Option<String>,
+    watching: Option<String>,
+    renamed: Option<(String, String)>,
+    drag: Option<playlists::Drag>,
     error: Option<(String, Instant)>,
     screenshot: Option<Screenshot>,
 }
@@ -80,15 +92,16 @@ impl App {
         let startup_album = startup
             .strip_prefix("album:")
             .and_then(|index| index.parse().ok());
+        let startup_playlist = startup.strip_prefix("playlist:").map(str::to_owned);
         let start_in_albums = startup == "albums" || startup_album.is_some();
         Ok(Self {
             mpd: Client::spawn(move || ctx.request_repaint())?,
-            view: if start_in_albums {
-                View::Albums
-            } else {
-                View::Home
+            view: match startup_playlist {
+                Some(name) => View::Playlist(name),
+                None if start_in_albums => View::Albums,
+                None => View::Home,
             },
-            history: if start_in_albums {
+            history: if start_in_albums || startup.starts_with("playlist:") {
                 vec![View::Home]
             } else {
                 Vec::new()
@@ -101,7 +114,11 @@ impl App {
             volume: 0,
             volume_due: None,
             queue_open: false,
-            playlist_name: None,
+            dialog: None,
+            new_playlist: None,
+            watching: None,
+            renamed: None,
+            drag: None,
             error: None,
             screenshot: Screenshot::from_env(),
         })
@@ -172,14 +189,15 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(self.model.connected, |ui| {
                     if ui
-                        .add(IconButton(icon::PLUS, "Save queue as playlist", false))
+                        .add(IconButton(icon::PLUS, "New playlist", false))
                         .clicked()
                     {
-                        self.playlist_name = Some(String::new());
+                        self.open_new_playlist(ui);
                     }
                 });
             });
         });
+        self.new_playlist_field(ui);
 
         let opened = egui::ScrollArea::vertical()
             .show_rows(
@@ -200,40 +218,6 @@ impl App {
             .inner;
         if let Some(view) = opened {
             self.navigate(view);
-        }
-    }
-
-    fn playlist_dialog(&mut self, ctx: &egui::Context) {
-        let Some(name) = &mut self.playlist_name else {
-            return;
-        };
-        let response = egui::Modal::new(egui::Id::unique("save-playlist")).show(ctx, |ui| {
-            ui.set_width(theme::DIALOG_WIDTH);
-            ui.label(theme::bold("Save queue as playlist").size(theme::DIALOG_TITLE_SIZE));
-            ui.add(
-                egui::TextEdit::singleline(name)
-                    .hint_text("Playlist name")
-                    .desired_width(f32::INFINITY),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let save = ui
-                    .add_enabled(
-                        self.model.connected && !name.trim().is_empty(),
-                        Button::new("Save"),
-                    )
-                    .clicked();
-                let cancel = ui.button("Cancel").clicked();
-                (save.then(|| name.trim().to_owned()), cancel)
-            })
-            .inner
-        });
-        let close = response.should_close();
-        let (save, cancel) = response.inner;
-        if let Some(name) = save {
-            self.dispatch(Action::SavePlaylist(name));
-            self.playlist_name = None;
-        } else if cancel || close {
-            self.playlist_name = None;
         }
     }
 
@@ -464,56 +448,43 @@ impl App {
             .map(|output| output.name.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        let menu = ui
-            .add_enabled_ui(
-                self.model.connected && (self.model.can_discover || !outputs.is_empty()),
-                |ui| {
-                    egui::ComboBox::from_id_salt("outputs")
-                        .selected_text(theme::icon(icon::SPEAKER, theme::OUTPUT_ICON_SIZE))
-                        .width(theme::OUTPUT_WIDTH)
-                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                        .show_ui(ui, |ui| {
-                            ui.set_min_width(theme::OUTPUT_MENU_WIDTH);
-                            for output in outputs {
-                                if ui.selectable_label(output.enabled, &output.name).clicked() {
-                                    ui.close();
-                                    return Some(Action::Output(output.id));
-                                }
-                            }
-                            if self.model.can_discover {
-                                ui.separator();
-                                let glyph = if self.discovering {
-                                    egui::Atom::paint(
-                                        Vec2::splat(theme::OUTPUT_ICON_SIZE),
-                                        |ui, args| {
-                                            egui::Spinner::new().paint_at(ui, args.rect);
-                                        },
-                                    )
-                                } else {
-                                    theme::icon(icon::SEARCH, theme::OUTPUT_ICON_SIZE).into()
-                                };
-                                if ui
-                                    .add_enabled(
-                                        !self.discovering,
-                                        Button::new((glyph, "Search devices"))
-                                            .frame_when_inactive(false),
-                                    )
-                                    .clicked()
-                                {
-                                    return Some(Action::Discover);
-                                }
-                            }
-                            None
-                        })
-                },
-            )
-            .inner;
-        menu.response.on_hover_text(if active.is_empty() {
+        let tooltip = if active.is_empty() {
             "Audio outputs".into()
         } else {
             active
-        });
-        if let Some(action) = menu.inner.flatten() {
+        };
+        let button = ui.add_enabled(
+            self.model.connected && (self.model.can_discover || !outputs.is_empty()),
+            IconButton(icon::SPEAKER, &tooltip, false),
+        );
+        let action = egui::Popup::menu(&button)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .width(theme::OUTPUT_MENU_WIDTH)
+            .show(|ui| {
+                for output in outputs {
+                    let glyph = output.enabled.then_some(icon::CHECK);
+                    if menu_item(ui, glyph, &output.name, true).clicked() {
+                        ui.close();
+                        return Some(Action::Output(output.id));
+                    }
+                }
+                if !self.model.can_discover {
+                    return None;
+                }
+                ui.separator();
+                let icon = if self.discovering {
+                    egui::Atom::paint(Vec2::splat(theme::OUTPUT_ICON_SIZE), |ui, args| {
+                        egui::Spinner::new().paint_at(ui, args.rect);
+                    })
+                } else {
+                    theme::icon(icon::SEARCH, theme::OUTPUT_ICON_SIZE).into()
+                };
+                menu_atom_item(ui, icon, "Search devices", !self.discovering)
+                    .clicked()
+                    .then_some(Action::Discover)
+            })
+            .and_then(|popup| popup.inner);
+        if let Some(action) = action {
             self.dispatch(action);
         }
     }
@@ -556,7 +527,7 @@ impl App {
     }
 
     fn draw(&mut self, ui: &mut Ui) {
-        if self.playlist_name.is_none()
+        if self.dialog.is_none()
             && !self.history.is_empty()
             && ui.input_mut(|input| {
                 input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft)
@@ -632,10 +603,11 @@ impl App {
                     View::Home => self.home(ui),
                     View::Albums => self.albums(ui),
                     View::Album(key) => self.album_page(ui, &key),
+                    View::Playlist(name) => self.playlist_page(ui, &name),
                     view => albums::page_title(ui, view.title()),
                 }
             });
-        self.playlist_dialog(ui.ctx());
+        self.dialog(ui.ctx());
         self.error_toast(ui.ctx());
     }
 }
@@ -659,6 +631,8 @@ impl eframe::App for App {
                     self.seek = None;
                     self.volume_due = None;
                     self.covers.pending.clear();
+                    self.watching = None;
+                    self.drag = None;
                 }
                 Event::Playback(status, song, received) => {
                     if self.volume_due.is_none() {
@@ -668,7 +642,10 @@ impl eframe::App for App {
                     self.model.song = song;
                     self.model.received = Some(received);
                 }
-                Event::Playlists(playlists) => self.model.playlists = playlists,
+                Event::Playlists(playlists) => self.playlists_changed(playlists),
+                Event::Playlist(name, tracks) => {
+                    self.model.playlist = Some(PlaylistData { name, tracks });
+                }
                 Event::Outputs(outputs) => self.model.outputs = Some(outputs),
                 Event::Albums(albums) => {
                     if let Some(index) = self.startup_album.take()
@@ -715,6 +692,27 @@ impl eframe::App for App {
             shot.capture(ui.ctx());
         }
     }
+}
+
+/// A popup row: optional Lucide glyph (blank space keeps labels aligned), then the label.
+pub(super) fn menu_item(
+    ui: &mut Ui,
+    glyph: Option<&str>,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
+    let icon = match glyph {
+        Some(glyph) => theme::icon(glyph, theme::OUTPUT_ICON_SIZE).into(),
+        None => egui::Atom::paint(Vec2::splat(theme::OUTPUT_ICON_SIZE), |_, _| {}),
+    };
+    menu_atom_item(ui, icon, label, enabled)
+}
+
+fn menu_atom_item(ui: &mut Ui, icon: egui::Atom<'_>, label: &str, enabled: bool) -> egui::Response {
+    ui.add_enabled(
+        enabled,
+        Button::new((icon, label)).frame_when_inactive(false),
+    )
 }
 
 fn nav_item(ui: &mut Ui, glyph: &str, title: &str, active: bool) -> bool {
@@ -936,6 +934,10 @@ impl Widget for PlayerSlider<'_> {
     fn ui(self, ui: &mut Ui) -> egui::Response {
         ui.scope(|ui| {
             ui.spacing_mut().slider_width = self.width;
+            // A disabled knob is translucent, so a trailing fill would show through it as an oval.
+            if !ui.is_enabled() {
+                ui.visuals_mut().slider_trailing_fill = false;
+            }
             ui.add(self.slider.show_value(false))
         })
         .inner
