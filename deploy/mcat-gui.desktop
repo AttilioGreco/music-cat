@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=music-cat
+Exec=mcat-gui
+Categories=AudioVideo;Audio;Player;
+Icon=multimedia-audio-player

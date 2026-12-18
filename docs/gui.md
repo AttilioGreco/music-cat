@@ -1,0 +1,68 @@
+# mcat-gui — convenzioni UI
+
+Regole per tutto il codice di `crates/mcat-gui`. Spunti presi da FigCraft
+(egui + eframe/wgpu, `crates/ui-egui`) e dai crate di theming egui
+(egui-elegance, egui_styled), adattati a un player musicale.
+
+## Stato e azioni
+
+- La UI non parla mai direttamente con MPD. I pannelli leggono uno snapshot
+  (`Model`: status, canzone corrente, coda, playlist, output, album) e fanno
+  cambiamenti solo con `app.dispatch(Action::…)`. Il thread MPD esegue l'azione,
+  aggiorna il modello e chiama `request_repaint()`.
+- Le azioni non aprono dialoghi: se serve conferma (es. eliminare una playlist)
+  è la UI a chiederla prima del dispatch.
+- Il codice della UI non deve mai andare in panic; errori di rete/MPD diventano
+  un toast o il banner "Disconnesso — riprovo".
+
+## Tema
+
+- Colori, dimensioni, raggi, spaziature e font vengono **solo** da `theme.rs`
+  (token). Nessun `Color32::from_rgb` nei widget.
+- L'accento è uno solo; hover/pressed/disabled sono derivati da lui, così si
+  cambia in un punto.
+- Contrasto (WCAG AA): testo ≥ 4.5:1 sullo sfondo, controlli e icone ≥ 3:1.
+  Il colore non è mai l'unico segnale (brano in riproduzione = accento **e**
+  icona).
+
+## Widget
+
+- Widget foglia (`PlayButton`, `CoverImage`, `TrackRow`, `Slider` del player)
+  implementano `egui::Widget` e si usano con `ui.add(…)`.
+- Contenitori (`Card`, `Section`, `Sidebar`) prendono una closure:
+  `.show(ui, |ui| …) -> InnerResponse<R>`.
+- Lo stile di un widget va in un `ui.scope` suo: mai modificare
+  `ui.visuals_mut()` in modo che tocchi i widget accanto.
+- Overlay (menu output, dialog playlist, toast) vivono a livello di `Context`.
+
+## Liste e immagini
+
+- Liste lunghe (brani, coda, playlist da 500+ voci): `ScrollArea::show_rows`,
+  si disegnano solo le righe visibili.
+- Griglia album: numero di colonne calcolato dalla larghezza, righe
+  virtualizzate allo stesso modo.
+- Copertine: decodifica e ridimensionamento fuori dal thread UI, cache su disco
+  (`~/.cache/music-cat/covers`) e cache LRU di `TextureHandle` in memoria.
+  Prima che arrivi l'immagine si mostra un placeholder del colore della card,
+  poi una breve dissolvenza.
+
+## Movimento
+
+- Animazioni brevi (120–180 ms) con `ctx.animate_bool_with_time` /
+  `animate_value_with_time`: hover delle card, comparsa del pulsante play,
+  apertura della coda. Niente animazioni continue a vuoto: si ridisegna solo
+  mentre qualcosa si muove o mentre la musica suona (avanzamento).
+- Preferenza "riduci animazioni" che porta tutte le durate a zero.
+
+## Tastiera e accessibilità
+
+- Spazio = play/pausa, frecce = seek/volume, Ctrl+F = cerca, F6 = passa tra
+  barra laterale, contenuto e player.
+- La navigazione da tastiera sposta il focus di egui (`request_focus`), non solo
+  un'evidenziazione disegnata.
+- eframe con la feature `accesskit` attiva (screen reader).
+
+## Ordine di lavoro
+
+Ogni passo si chiude con lo screenshot della finestra reale sul desktop
+dell'utente, non solo con i test.

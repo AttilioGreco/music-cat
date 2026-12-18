@@ -1,0 +1,330 @@
+use std::{
+    fmt,
+    io::{self, BufRead, BufReader, Write},
+    net::TcpStream,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+use super::TIMEOUT;
+
+pub(super) fn quote(value: &str) -> Option<String> {
+    let mut result = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '\r' | '\n' | '\0' => return None,
+            '"' | '\\' => result.push('\\'),
+            _ => {}
+        }
+        result.push(ch);
+    }
+    result.push('"');
+    Some(result)
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Playback {
+    Playing,
+    Paused,
+    #[default]
+    Stopped,
+}
+
+#[derive(Default)]
+pub struct Status {
+    pub state: Playback,
+    pub volume: Option<u8>,
+    pub shuffle: bool,
+    pub repeat: bool,
+    pub elapsed: f64,
+    pub duration: f64,
+}
+
+impl Status {
+    pub(super) fn from_fields(fields: &Fields) -> Self {
+        let field = |key| fields.values(key).next();
+        let time = field("time").and_then(|time| time.split_once(':'));
+        let seconds = |value: &str| {
+            value
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite() && *n >= 0.0)
+        };
+        Self {
+            state: match field("state") {
+                Some("play") => Playback::Playing,
+                Some("pause") => Playback::Paused,
+                _ => Playback::Stopped,
+            },
+            volume: field("volume")
+                .and_then(|n| n.parse().ok())
+                .filter(|n| *n <= 100),
+            shuffle: field("random") == Some("1"),
+            repeat: field("repeat") == Some("1"),
+            elapsed: field("elapsed")
+                .and_then(seconds)
+                .or_else(|| seconds(time?.0))
+                .unwrap_or_default(),
+            duration: field("duration")
+                .and_then(seconds)
+                .or_else(|| seconds(time?.1))
+                .unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Song {
+    pub title: String,
+    pub artist: String,
+}
+
+impl Song {
+    pub(super) fn from_fields(fields: &Fields) -> Self {
+        let title = fields.values("Title").next().or_else(|| {
+            fields
+                .values("file")
+                .next()
+                .and_then(|file| file.rsplit('/').next())
+        });
+        Self {
+            title: title.unwrap_or_default().into(),
+            artist: fields.values("Artist").collect::<Vec<_>>().join(", "),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Output {
+    pub id: u32,
+    pub name: String,
+    pub enabled: bool,
+}
+
+pub(super) fn outputs(fields: &Fields) -> Vec<Output> {
+    let mut outputs = Vec::new();
+    let mut current = None;
+    for (key, value) in &fields.0 {
+        if key == "outputid" {
+            outputs.extend(current.take());
+            current = value.parse().ok().map(|id| Output {
+                id,
+                name: String::new(),
+                enabled: false,
+            });
+        } else if let Some(output) = &mut current {
+            match key.as_str() {
+                "outputname" => output.name.clone_from(value),
+                "outputenabled" => output.enabled = value == "1",
+                _ => {}
+            }
+        }
+    }
+    outputs.extend(current);
+    outputs
+}
+
+#[derive(Default)]
+pub(super) struct Fields(Vec<(String, String)>);
+
+impl Fields {
+    pub(super) fn values<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a str> {
+        self.0
+            .iter()
+            .filter(move |(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Ack {
+    code: u16,
+    index: usize,
+    command: String,
+    pub(super) message: String,
+}
+
+impl Ack {
+    fn parse(line: &str) -> Option<Self> {
+        let (position, rest) = line.strip_prefix("ACK [")?.split_once("] {")?;
+        let (code, index) = position.split_once('@')?;
+        let (command, message) = rest.split_once('}')?;
+        Some(Self {
+            code: code.parse().ok()?,
+            index: index.parse().ok()?,
+            command: command.into(),
+            message: message.strip_prefix(' ').unwrap_or(message).into(),
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum Error {
+    Io(io::Error),
+    Ack(Ack),
+    Argument(&'static str),
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => error.fmt(f),
+            Self::Argument(message) => f.write_str(message),
+            Self::Ack(ack) => write!(f, "{}: {}", ack.command, ack.message),
+        }
+    }
+}
+
+pub(super) type Result<T> = std::result::Result<T, Error>;
+
+pub(super) struct Connection {
+    reader: BufReader<TcpStream>,
+}
+
+impl Connection {
+    pub(super) fn new(stream: TcpStream) -> io::Result<Self> {
+        stream.set_read_timeout(Some(TIMEOUT))?;
+        stream.set_write_timeout(Some(TIMEOUT))?;
+        let mut reader = BufReader::new(stream);
+        if !read_line(&mut reader, None)?.starts_with("OK MPD ") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid MPD greeting",
+            ));
+        }
+        Ok(Self { reader })
+    }
+
+    pub(super) fn set_read_timeout(&self, timeout: std::time::Duration) -> io::Result<()> {
+        self.reader.get_ref().set_read_timeout(Some(timeout))
+    }
+
+    pub(super) fn write_command(&mut self, command: &str) -> io::Result<()> {
+        writeln!(self.reader.get_mut(), "{command}")
+    }
+
+    pub(super) fn command(&mut self, command: &str) -> Result<Fields> {
+        self.write_command(command)?;
+        self.response(None)
+    }
+
+    pub(super) fn response(&mut self, running: Option<&AtomicBool>) -> Result<Fields> {
+        read_response(&mut self.reader, running)
+    }
+}
+
+fn read_response(reader: &mut impl BufRead, running: Option<&AtomicBool>) -> Result<Fields> {
+    let mut fields = Fields::default();
+    loop {
+        let line = read_line(reader, running)?;
+        if line == "OK" {
+            return Ok(fields);
+        }
+        if let Some(ack) = Ack::parse(&line) {
+            return Err(Error::Ack(ack));
+        }
+        let (key, value) = line.split_once(": ").ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid MPD response line")
+        })?;
+        // A later binary reader can consume exactly this many bytes and the following newline.
+        if key == "binary" {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "binary MPD response").into());
+        }
+        fields.0.push((key.into(), value.into()));
+    }
+}
+
+fn read_line(reader: &mut impl BufRead, running: Option<&AtomicBool>) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    loop {
+        match reader.read_until(b'\n', &mut bytes) {
+            Ok(_) if bytes.last() == Some(&b'\n') => break,
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "MPD closed the connection",
+                ));
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) && running.is_some_and(|active| active.load(Ordering::Relaxed)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    bytes.pop();
+    if bytes.last() == Some(&b'\r') {
+        bytes.pop();
+    }
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_mpd_arguments() {
+        assert_eq!(
+            quote(r#"Road "mix" \ live"#).as_deref(),
+            Some(r#""Road \"mix\" \\ live""#)
+        );
+        assert_eq!(quote(""), Some("\"\"".into()));
+        assert_eq!(quote("name\nclear"), None);
+    }
+
+    #[test]
+    fn parses_status_response() {
+        let fields = read_response(&mut &b"volume: 42\nstate: play\nelapsed: 12.75\nduration: 245.5\ntime: 12:245\nrandom: 1\nrepeat: 0\nOK\n"[..], None).unwrap();
+        let status = Status::from_fields(&fields);
+        assert!(status.state == Playback::Playing);
+        assert_eq!(status.volume, Some(42));
+        assert!(status.shuffle);
+        assert!(!status.repeat);
+        assert_eq!(status.elapsed, 12.75);
+        assert_eq!(status.duration, 245.5);
+    }
+
+    #[test]
+    fn parses_outputs() {
+        let fields = read_response(&mut &b"outputid: 4\noutputname: USB: DAC\nplugin: alsa\noutputenabled: 1\noutputid: 8\noutputname: Sonos\noutputenabled: 0\nOK\n"[..], None).unwrap();
+        assert_eq!(
+            outputs(&fields),
+            [
+                Output {
+                    id: 4,
+                    name: "USB: DAC".into(),
+                    enabled: true
+                },
+                Output {
+                    id: 8,
+                    name: "Sonos".into(),
+                    enabled: false
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_ack() {
+        let result = read_response(&mut &b"ACK [50@2] {load} No such playlist\n"[..], None);
+        let Err(Error::Ack(ack)) = result else {
+            panic!("expected an ACK")
+        };
+        assert_eq!(
+            ack,
+            Ack {
+                code: 50,
+                index: 2,
+                command: "load".into(),
+                message: "No such playlist".into()
+            }
+        );
+    }
+}

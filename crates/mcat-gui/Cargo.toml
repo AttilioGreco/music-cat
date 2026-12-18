@@ -1,0 +1,10 @@
+[package]
+name = "mcat-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui-phosphor = { version = "0.15", default-features = false, features = ["regular"] }
+image = { version = "0.25", default-features = false, features = ["png"] }

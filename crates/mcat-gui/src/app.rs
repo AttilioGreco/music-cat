@@ -1,0 +1,812 @@
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Align, Button, Frame, Layout, Rect, RichText, Ui, UiBuilder, Vec2, Widget, vec2,
+};
+use egui_phosphor::regular as icon;
+
+use crate::{
+    mpd::{Action, Client, Event, Output, Playback, Song, Status},
+    screenshot::Screenshot,
+    theme,
+};
+
+const TOAST_DURATION: Duration = Duration::from_secs(5);
+const VOLUME_DEBOUNCE: Duration = Duration::from_millis(160);
+
+#[derive(PartialEq, Eq)]
+enum View {
+    Home,
+    Albums,
+    Artists,
+    Search,
+    Playlist(String),
+}
+
+impl View {
+    fn title(&self) -> &str {
+        match self {
+            Self::Home => "Home",
+            Self::Albums => "Albums",
+            Self::Artists => "Artists",
+            Self::Search => "Search",
+            Self::Playlist(name) => name,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Model {
+    connected: bool,
+    status: Status,
+    song: Song,
+    received: Option<Instant>,
+    playlists: Vec<String>,
+    outputs: Option<Vec<Output>>,
+    can_discover: bool,
+}
+
+pub struct App {
+    mpd: Client,
+    view: View,
+    model: Model,
+    discovering: bool,
+    seek: Option<f64>,
+    volume: u8,
+    volume_due: Option<Instant>,
+    queue_open: bool,
+    playlist_name: Option<String>,
+    error: Option<(String, Instant)>,
+    screenshot: Option<Screenshot>,
+}
+
+impl App {
+    pub fn new(ctx: &egui::Context) -> std::io::Result<Self> {
+        let ctx = ctx.clone();
+        Ok(Self {
+            mpd: Client::spawn(move || ctx.request_repaint())?,
+            view: View::Home,
+            model: Model::default(),
+            discovering: false,
+            seek: None,
+            volume: 0,
+            volume_due: None,
+            queue_open: false,
+            playlist_name: None,
+            error: None,
+            screenshot: Screenshot::from_env(),
+        })
+    }
+
+    fn dispatch(&mut self, action: Action) {
+        if matches!(&action, Action::Discover) {
+            self.discovering = true;
+        }
+        self.mpd.send(action);
+    }
+
+    fn elapsed(&self) -> f64 {
+        let mut elapsed = self.model.status.elapsed;
+        if self.model.status.state == Playback::Playing
+            && let Some(received) = self.model.received
+        {
+            elapsed += received.elapsed().as_secs_f64();
+        }
+        if self.model.status.duration > 0.0 {
+            elapsed = elapsed.min(self.model.status.duration);
+        }
+        elapsed
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.label(theme::bold("music-").size(theme::BRAND_SIZE));
+            ui.label(
+                theme::bold("cat")
+                    .size(theme::BRAND_SIZE)
+                    .color(theme::ACCENT),
+            );
+        });
+        ui.add_space(theme::BRAND_GAP);
+
+        for (view, glyph) in [
+            (View::Home, icon::HOUSE),
+            (View::Albums, icon::VINYL_RECORD),
+            (View::Artists, icon::MICROPHONE_STAGE),
+            (View::Search, icon::MAGNIFYING_GLASS),
+        ] {
+            if nav_item(ui, glyph, view.title(), self.view == view) {
+                self.view = view;
+            }
+        }
+
+        ui.add_space(theme::SECTION_GAP);
+        ui.horizontal(|ui| {
+            ui.label(theme::semibold("Playlists").size(theme::SECTION_FONT_SIZE));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_enabled_ui(self.model.connected, |ui| {
+                    if ui
+                        .add(IconButton(icon::PLUS, "Save queue as playlist", false))
+                        .clicked()
+                    {
+                        self.playlist_name = Some(String::new());
+                    }
+                });
+            });
+        });
+
+        egui::ScrollArea::vertical().show_rows(
+            ui,
+            theme::NAV_HEIGHT,
+            self.model.playlists.len(),
+            |ui, rows| {
+                for name in self.model.playlists.iter().take(rows.end).skip(rows.start) {
+                    let active = matches!(&self.view, View::Playlist(current) if current == name);
+                    if nav_item(ui, icon::MUSIC_NOTES, name, active) {
+                        self.view = View::Playlist(name.clone());
+                    }
+                }
+            },
+        );
+    }
+
+    fn playlist_dialog(&mut self, ctx: &egui::Context) {
+        let Some(name) = &mut self.playlist_name else {
+            return;
+        };
+        let response = egui::Modal::new(egui::Id::unique("save-playlist")).show(ctx, |ui| {
+            ui.set_width(theme::DIALOG_WIDTH);
+            ui.label(theme::bold("Save queue as playlist").size(theme::DIALOG_TITLE_SIZE));
+            ui.add(
+                egui::TextEdit::singleline(name)
+                    .hint_text("Playlist name")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let save = ui
+                    .add_enabled(
+                        self.model.connected && !name.trim().is_empty(),
+                        Button::new("Save"),
+                    )
+                    .clicked();
+                let cancel = ui.button("Cancel").clicked();
+                (save.then(|| name.trim().to_owned()), cancel)
+            })
+            .inner
+        });
+        let close = response.should_close();
+        let (save, cancel) = response.inner;
+        if let Some(name) = save {
+            self.dispatch(Action::SavePlaylist(name));
+            self.playlist_name = None;
+        } else if cancel || close {
+            self.playlist_name = None;
+        }
+    }
+
+    fn player_bar(&mut self, ui: &mut Ui) {
+        let bar = ui.max_rect();
+        let gap = theme::PLAYER_GAP;
+        let half_width = bar.width() / 2.0;
+        let side_min = theme::TRACK_MIN_WIDTH.min(half_width);
+        let center_width =
+            (bar.width() - 2.0 * (side_min + gap)).clamp(0.0, theme::TRANSPORT_MAX_WIDTH);
+        let center = Rect::from_center_size(bar.center(), vec2(center_width, bar.height()));
+        let mut left = bar;
+        left.max.x = (center.left() - gap).max(bar.left());
+        let mut right = bar;
+        right.min.x = (center.right() + gap).min(bar.right());
+
+        // Give each group its own bounds so a child's used width cannot move its neighbor.
+        let mut track_ui = ui.new_child(
+            UiBuilder::new()
+                .id_salt("track")
+                .max_rect(left)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        track_ui.shrink_clip_rect(left);
+        self.track(&mut track_ui);
+
+        let row_height = ui.spacing().interact_size.y.max(theme::TIME_SIZE[1]);
+        let controls = Rect::from_center_size(
+            center.center(),
+            vec2(
+                center.width(),
+                theme::PLAY_SIZE + theme::PLAYER_ROW_GAP + row_height,
+            ),
+        );
+        let mut controls_ui = ui.new_child(
+            UiBuilder::new()
+                .id_salt("controls")
+                .max_rect(controls)
+                .layout(Layout::top_down(Align::Center)),
+        );
+        controls_ui.shrink_clip_rect(center);
+        controls_ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = theme::PLAYER_ROW_GAP;
+            self.transport(ui);
+            self.progress(ui);
+        });
+
+        let mut options_ui = ui.new_child(
+            UiBuilder::new()
+                .id_salt("options")
+                .max_rect(right)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        options_ui.shrink_clip_rect(right);
+        options_ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.x = theme::OPTIONS_GAP;
+            self.player_options(ui);
+        });
+    }
+
+    fn track(&self, ui: &mut Ui) {
+        ui.add(CoverPlaceholder);
+        ui.add_space(theme::PLAYER_GAP);
+        let title = if self.model.song.title.is_empty() {
+            "Nothing playing"
+        } else {
+            &self.model.song.title
+        };
+        let mut height = ui.text_style_height(&egui::TextStyle::Body);
+        if !self.model.song.artist.is_empty() {
+            height += ui.spacing().item_spacing.y
+                + ui.fonts_mut(|fonts| {
+                    fonts.row_height(&egui::FontId::proportional(theme::SMALL_FONT_SIZE))
+                });
+        }
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), height),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.add(egui::Label::new(theme::semibold(title)).truncate());
+                if !self.model.song.artist.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&self.model.song.artist)
+                                .color(theme::SECONDARY)
+                                .size(theme::SMALL_FONT_SIZE),
+                        )
+                        .truncate(),
+                    );
+                }
+            },
+        );
+    }
+
+    fn transport(&mut self, ui: &mut Ui) {
+        let playing = self.model.status.state == Playback::Playing;
+        let width = 4.0 * (theme::CONTROL_SIZE + ui.spacing().item_spacing.x) + theme::PLAY_SIZE;
+        ui.allocate_ui_with_layout(
+            vec2(width, theme::PLAY_SIZE),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                if !self.model.connected {
+                    ui.disable();
+                }
+                if ui
+                    .add(IconButton(
+                        icon::SHUFFLE,
+                        "Shuffle",
+                        self.model.status.shuffle,
+                    ))
+                    .clicked()
+                {
+                    self.dispatch(Action::Shuffle(!self.model.status.shuffle));
+                }
+                if ui
+                    .add(IconButton(icon::SKIP_BACK, "Previous", false))
+                    .clicked()
+                {
+                    self.dispatch(Action::Previous);
+                }
+                if ui.add(PlayButton(playing)).clicked() {
+                    self.dispatch(Action::PlayPause(self.model.status.state));
+                }
+                if ui
+                    .add(IconButton(icon::SKIP_FORWARD, "Next", false))
+                    .clicked()
+                {
+                    self.dispatch(Action::Next);
+                }
+                if ui
+                    .add(IconButton(icon::REPEAT, "Repeat", self.model.status.repeat))
+                    .clicked()
+                {
+                    self.dispatch(Action::Repeat(!self.model.status.repeat));
+                }
+            },
+        );
+    }
+
+    fn progress(&mut self, ui: &mut Ui) {
+        let duration = self.model.status.duration;
+        let mut elapsed = self.seek.unwrap_or_else(|| self.elapsed()).min(duration);
+        let row_width = ui.max_rect().width();
+        let labels_and_spacing = 2.0 * (theme::TIME_SIZE[0] + ui.spacing().item_spacing.x);
+        let slider_width = (row_width - labels_and_spacing).max(0.0);
+        let row_height = ui.spacing().interact_size.y.max(theme::TIME_SIZE[1]);
+        ui.allocate_ui_with_layout(
+            vec2(row_width, row_height),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.add(TimeLabel(if duration > 0.0 {
+                    elapsed
+                } else {
+                    self.elapsed()
+                }));
+                let response = ui.add_enabled(
+                    self.model.connected && duration > 0.0,
+                    PlayerSlider {
+                        slider: egui::Slider::new(&mut elapsed, 0.0..=duration),
+                        width: slider_width,
+                    },
+                );
+
+                if response.dragged() || response.is_pointer_button_down_on() {
+                    self.seek = Some(elapsed);
+                } else if response.drag_stopped() || response.changed() {
+                    self.seek = None;
+                    self.model.status.elapsed = elapsed;
+                    self.model.received = Some(Instant::now());
+                    self.dispatch(Action::Seek(elapsed));
+                } else {
+                    self.seek = None;
+                }
+                ui.add(TimeLabel(duration));
+            },
+        );
+    }
+
+    fn player_options(&mut self, ui: &mut Ui) {
+        if ui
+            .add(IconButton(icon::QUEUE, "Queue", self.queue_open))
+            .clicked()
+        {
+            self.queue_open = !self.queue_open;
+        }
+        let volume = ui.add_enabled(
+            self.model.connected && self.model.status.volume.is_some(),
+            PlayerSlider {
+                slider: egui::Slider::new(&mut self.volume, 0..=100),
+                width: theme::VOLUME_WIDTH,
+            },
+        );
+        if volume.on_hover_text("Volume").changed() {
+            self.volume_due = Some(Instant::now() + VOLUME_DEBOUNCE);
+            ui.ctx().request_repaint_after(VOLUME_DEBOUNCE);
+        }
+        let speaker = if self.volume == 0 {
+            icon::SPEAKER_X
+        } else {
+            icon::SPEAKER_HIGH
+        };
+        ui.label(
+            RichText::new(speaker)
+                .size(theme::OUTPUT_ICON_SIZE)
+                .color(theme::SECONDARY),
+        );
+        ui.add_space(theme::CONTROL_PADDING);
+
+        let outputs = self.model.outputs.as_deref().unwrap_or_default();
+        let active = outputs
+            .iter()
+            .filter(|output| output.enabled)
+            .map(|output| output.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let menu = ui
+            .add_enabled_ui(
+                self.model.connected && (self.model.can_discover || !outputs.is_empty()),
+                |ui| {
+                    egui::ComboBox::from_id_salt("outputs")
+                        .selected_text(
+                            RichText::new(icon::SPEAKER_HIFI).size(theme::OUTPUT_ICON_SIZE),
+                        )
+                        .width(theme::OUTPUT_WIDTH)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show_ui(ui, |ui| {
+                            ui.set_min_width(theme::OUTPUT_MENU_WIDTH);
+                            for output in outputs {
+                                if ui.selectable_label(output.enabled, &output.name).clicked() {
+                                    ui.close();
+                                    return Some(Action::Output(output.id));
+                                }
+                            }
+                            if self.model.can_discover {
+                                ui.separator();
+                                let glyph = if self.discovering {
+                                    egui::Atom::paint(
+                                        Vec2::splat(theme::OUTPUT_ICON_SIZE),
+                                        |ui, args| {
+                                            egui::Spinner::new().paint_at(ui, args.rect);
+                                        },
+                                    )
+                                } else {
+                                    RichText::new(icon::MAGNIFYING_GLASS)
+                                        .size(theme::OUTPUT_ICON_SIZE)
+                                        .into()
+                                };
+                                if ui
+                                    .add_enabled(
+                                        !self.discovering,
+                                        Button::new((glyph, "Search devices"))
+                                            .frame_when_inactive(false),
+                                    )
+                                    .clicked()
+                                {
+                                    return Some(Action::Discover);
+                                }
+                            }
+                            None
+                        })
+                },
+            )
+            .inner;
+        menu.response.on_hover_text(if active.is_empty() {
+            "Audio outputs".into()
+        } else {
+            active
+        });
+        if let Some(action) = menu.inner.flatten() {
+            self.dispatch(action);
+        }
+    }
+
+    fn error_toast(&mut self, ctx: &egui::Context) {
+        let Some((error, expires)) = &self.error else {
+            return;
+        };
+        let remaining = expires.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            self.error = None;
+            return;
+        }
+        ctx.request_repaint_after(remaining);
+        let dismiss = egui::Area::new(egui::Id::unique("error-toast"))
+            .order(egui::Order::Foreground)
+            .anchor(
+                egui::Align2::RIGHT_TOP,
+                vec2(-theme::PLAYER_GAP, theme::PLAYER_GAP),
+            )
+            .show(ctx, |ui| {
+                Frame::popup(ui.style())
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                [theme::TOAST_TEXT_WIDTH, 0.0],
+                                egui::Label::new(error).truncate(),
+                            )
+                            .on_hover_text(error);
+                            ui.add(IconButton(icon::X, "Dismiss", false)).clicked()
+                        })
+                        .inner
+                    })
+                    .inner
+            })
+            .inner;
+        if dismiss {
+            self.error = None;
+        }
+    }
+
+    fn draw(&mut self, ui: &mut Ui) {
+        egui::Panel::bottom("player")
+            .exact_size(theme::PLAYER_HEIGHT)
+            .resizable(false)
+            .frame(
+                Frame::new()
+                    .fill(theme::SURFACE)
+                    .inner_margin(theme::PLAYER_MARGIN),
+            )
+            .show(ui, |ui| self.player_bar(ui));
+        egui::Panel::left("sidebar")
+            .exact_size(theme::SIDEBAR_WIDTH)
+            .resizable(false)
+            .frame(
+                Frame::new()
+                    .fill(theme::SURFACE)
+                    .inner_margin(theme::SIDEBAR_MARGIN),
+            )
+            .show(ui, |ui| self.sidebar(ui));
+        if self.queue_open {
+            egui::Panel::right("queue")
+                .exact_size(theme::SIDEBAR_WIDTH)
+                .resizable(false)
+                .frame(
+                    Frame::new()
+                        .fill(theme::SURFACE)
+                        .inner_margin(theme::QUEUE_MARGIN),
+                )
+                .show(ui, |ui| {
+                    ui.label(theme::bold("Queue").size(theme::QUEUE_TITLE_SIZE));
+                });
+        }
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(theme::BACKGROUND)
+                    .inner_margin(theme::PAGE_MARGIN),
+            )
+            .show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(theme::bold(self.view.title()).size(theme::PAGE_TITLE_SIZE))
+                        .truncate(),
+                );
+                if !self.model.connected {
+                    Frame::new()
+                        .fill(theme::ELEVATED)
+                        .corner_radius(theme::CARD)
+                        .inner_margin(theme::NOTICE_MARGIN)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("{}  Disconnected — retrying", icon::PLUG))
+                                    .color(theme::SECONDARY),
+                            );
+                        });
+                }
+            });
+        self.playlist_dialog(ui.ctx());
+        self.error_toast(ui.ctx());
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        while let Ok(event) = self.mpd.events.try_recv() {
+            match event {
+                Event::Connected { can_discover } => {
+                    self.model.can_discover = can_discover;
+                    self.model.connected = true;
+                    self.error = None;
+                }
+                Event::Disconnected => {
+                    self.model.status.elapsed = self.elapsed();
+                    self.model.connected = false;
+                    self.model.received = None;
+                    self.model.outputs = None;
+                    self.model.can_discover = false;
+                    self.discovering = false;
+                    self.seek = None;
+                    self.volume_due = None;
+                }
+                Event::Playback(status, song, received) => {
+                    if self.volume_due.is_none() {
+                        self.volume = status.volume.unwrap_or(0);
+                    }
+                    self.model.status = status;
+                    self.model.song = song;
+                    self.model.received = Some(received);
+                }
+                Event::Playlists(playlists) => self.model.playlists = playlists,
+                Event::Outputs(outputs) => self.model.outputs = Some(outputs),
+                Event::DiscoveryFinished => self.discovering = false,
+                Event::Error(error) => self.error = Some((error, Instant::now() + TOAST_DURATION)),
+            }
+        }
+        if let Some(due) = self.volume_due {
+            let remaining = due.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.volume_due = None;
+                self.dispatch(Action::Volume(self.volume));
+            } else {
+                ctx.request_repaint_after(remaining);
+            }
+        }
+        if self.model.connected && self.model.status.state == Playback::Playing {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+
+        let loaded =
+            self.model.connected && self.model.received.is_some() && self.model.outputs.is_some();
+        if self
+            .screenshot
+            .as_mut()
+            .is_some_and(|shot| shot.ready(ui.ctx(), loaded))
+            && let Some(shot) = self.screenshot.take()
+        {
+            shot.capture(ui.ctx());
+        }
+    }
+}
+
+fn nav_item(ui: &mut Ui, glyph: &str, title: &str, active: bool) -> bool {
+    ui.scope(|ui| {
+        let color = if active { theme::ACCENT } else { theme::TEXT };
+        let label = RichText::new(format!("{glyph}   {title}"))
+            .size(theme::NAV_FONT_SIZE)
+            .color(color);
+        let mut button = Button::new(label)
+            .frame_when_inactive(active)
+            .truncate()
+            .min_size(vec2(ui.available_width(), theme::NAV_HEIGHT));
+        if active {
+            button = button.fill(theme::ELEVATED);
+        }
+        ui.with_layout(Layout::top_down_justified(Align::Min), |ui| ui.add(button))
+            .inner
+            .clicked()
+    })
+    .inner
+}
+
+struct IconButton<'a>(&'a str, &'a str, bool);
+
+impl Widget for IconButton<'_> {
+    fn ui(self, ui: &mut Ui) -> egui::Response {
+        let Self(glyph, label, active) = self;
+        ui.scope(|ui| {
+            let color = if active {
+                theme::ACCENT
+            } else {
+                theme::SECONDARY
+            };
+            ui.spacing_mut().button_padding.x = theme::CONTROL_PADDING;
+            ui.add_sized(
+                Vec2::splat(theme::CONTROL_SIZE),
+                Button::new(
+                    RichText::new(glyph)
+                        .size(theme::CONTROL_ICON_SIZE)
+                        .color(color),
+                )
+                .frame_when_inactive(false)
+                .corner_radius(theme::PILL),
+            )
+            .on_hover_text(label)
+        })
+        .inner
+    }
+}
+
+struct PlayButton(bool);
+
+impl Widget for PlayButton {
+    fn ui(self, ui: &mut Ui) -> egui::Response {
+        let (glyph, label) = if self.0 {
+            (icon::PAUSE, "Pause")
+        } else {
+            (icon::PLAY, "Play")
+        };
+        ui.scope(|ui| {
+            let widgets = &mut ui.visuals_mut().widgets;
+            widgets.inactive.weak_bg_fill = theme::ACCENT;
+            widgets.hovered.weak_bg_fill = theme::accent_hover();
+            widgets.active.weak_bg_fill = theme::accent_hover();
+            ui.add_sized(
+                Vec2::splat(theme::PLAY_SIZE),
+                Button::new(
+                    RichText::new(glyph)
+                        .size(theme::PLAY_ICON_SIZE)
+                        .color(theme::BACKGROUND),
+                )
+                .corner_radius(theme::PILL),
+            )
+            .on_hover_text(label)
+        })
+        .inner
+    }
+}
+
+struct CoverPlaceholder;
+
+impl Widget for CoverPlaceholder {
+    fn ui(self, ui: &mut Ui) -> egui::Response {
+        let (rect, response) =
+            ui.allocate_exact_size(Vec2::splat(theme::COVER_SIZE), egui::Sense::hover());
+        ui.painter().rect_filled(rect, theme::CARD, theme::ELEVATED);
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            icon::MUSIC_NOTE,
+            egui::FontId::proportional(theme::COVER_ICON_SIZE),
+            theme::SECONDARY,
+        );
+        response
+    }
+}
+
+struct PlayerSlider<'a> {
+    slider: egui::Slider<'a>,
+    width: f32,
+}
+
+impl Widget for PlayerSlider<'_> {
+    fn ui(self, ui: &mut Ui) -> egui::Response {
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = self.width;
+            ui.add(self.slider.show_value(false))
+        })
+        .inner
+    }
+}
+
+struct TimeLabel(f64);
+
+impl Widget for TimeLabel {
+    fn ui(self, ui: &mut Ui) -> egui::Response {
+        let seconds = self.0 as u64;
+        let text = if seconds < 3600 {
+            format!("{}:{:02}", seconds / 60, seconds % 60)
+        } else {
+            format!(
+                "{}:{:02}:{:02}",
+                seconds / 3600,
+                seconds / 60 % 60,
+                seconds % 60
+            )
+        };
+        ui.add_sized(
+            theme::TIME_SIZE,
+            egui::Label::new(
+                RichText::new(text)
+                    .size(theme::TIME_FONT_SIZE)
+                    .color(theme::SECONDARY),
+            )
+            .truncate(),
+        )
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn player_layout_stays_visible_and_centered() -> std::io::Result<()> {
+    let ctx = egui::Context::default();
+    theme::apply(&ctx);
+    let mut app = App::new(&ctx)?;
+    app.model.connected = true;
+    app.model.status.duration = 226.0;
+    app.model.status.volume = Some(42);
+    app.model.song.title = "Test track".into();
+    app.model.song.artist = "Test artist".into();
+    app.model.outputs = Some(vec![Output {
+        id: 0,
+        name: "Null".into(),
+        enabled: true,
+    }]);
+
+    for (origin, size) in [
+        (egui::Pos2::ZERO, vec2(1715.0, 1385.0)),
+        (egui::pos2(37.0, 24.0), vec2(900.0, 600.0)),
+    ] {
+        let screen = Rect::from_min_size(origin, size);
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.draw(ui),
+        );
+        output.textures_delta.clear();
+        let visible_text = |label| {
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| {
+                    if let egui::Shape::Text(text) = &clipped.shape
+                        && text.galley.text() == label
+                    {
+                        let rect = Rect::from_min_size(text.pos, text.galley.size());
+                        assert!(clipped.clip_rect.contains_rect(rect), "{label} is clipped");
+                        return Some(rect.center());
+                    }
+                    None
+                })
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
+        assert!(visible_text("music-").x < screen.left() + theme::SIDEBAR_WIDTH);
+        assert!(visible_text("Home").x > screen.left() + theme::SIDEBAR_WIDTH);
+        assert!(visible_text("Test track").x < screen.center().x);
+        assert!(visible_text("Test artist").x < screen.center().x);
+        assert!((visible_text(icon::PLAY).x - screen.center().x).abs() < 2.0);
+        assert!(visible_text("3:46").x > screen.center().x);
+        assert!(visible_text(icon::QUEUE).x > visible_text(icon::SPEAKER_HIFI).x);
+    }
+
+    Ok(())
+}

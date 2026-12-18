@@ -8,6 +8,10 @@ default:
 dev:
     cargo run -p mcatd
 
+# avvia il client grafico
+gui:
+    cargo run -p mcat-gui
+
 # compila tutto il workspace
 build:
     cargo build --workspace
@@ -41,11 +45,12 @@ hooks:
     printf '#!/bin/sh\nexec just pre-commit\n' > .git/hooks/pre-commit
     chmod +x .git/hooks/pre-commit
 
-# installa il binario e abilita il servizio utente
+# installa i binari e abilita il servizio utente
 install: build-release
     systemctl --user stop mcatd; or true
-    mkdir -p ~/.local/bin ~/.config/music-cat ~/.config/systemd/user
-    cp target/release/mcatd ~/.local/bin/
+    mkdir -p ~/.local/bin ~/.local/share/applications ~/.config/music-cat ~/.config/systemd/user
+    cp target/release/mcatd target/release/mcat-gui ~/.local/bin/
+    cp deploy/mcat-gui.desktop ~/.local/share/applications/
     test -e ~/.config/music-cat/config.toml; or cp -n deploy/config.toml.example ~/.config/music-cat/config.toml
     cp deploy/mcatd.service ~/.config/systemd/user/
     systemctl --user daemon-reload
