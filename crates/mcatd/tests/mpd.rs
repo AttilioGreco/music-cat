@@ -11,11 +11,10 @@ use mcat_core::Library;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufStream},
     net::{TcpListener, TcpStream},
-    time::timeout,
+    time::{sleep, timeout},
 };
 
-fn write_wav(path: &Path) -> io::Result<()> {
-    let data_len = 4_000_u32;
+fn write_wav(path: &Path, data_len: u32) -> io::Result<()> {
     let mut file = File::create(path)?;
     file.write_all(b"RIFF")?;
     file.write_all(&(36 + data_len).to_le_bytes())?;
@@ -29,7 +28,7 @@ fn write_wav(path: &Path) -> io::Result<()> {
     file.write_all(&16_u16.to_le_bytes())?;
     file.write_all(b"data")?;
     file.write_all(&data_len.to_le_bytes())?;
-    file.write_all(&[0; 4_000])
+    file.write_all(&vec![0; data_len as usize])
 }
 
 struct Client(BufStream<TcpStream>);
@@ -81,7 +80,7 @@ async fn mpd_clients_browse_and_control_the_queue() -> Result<()> {
         fs::create_dir_all(root.join("a"))?;
         fs::create_dir_all(root.join("b"))?;
         for path in ["a/one.wav", "a/two.wav", "b/three.wav"] {
-            write_wav(&root.join(path))?;
+            write_wav(&root.join(path), 80_000)?;
         }
         File::options()
             .write(true)
@@ -110,7 +109,7 @@ async fn mpd_clients_browse_and_control_the_queue() -> Result<()> {
         );
         let listing = first.command("lsinfo a\n").await?;
         assert!(listing.contains("file: a/one.wav\nLast-Modified: 2026-01-02T03:04:05Z\n"));
-        assert!(listing.contains("\nTime: 0\nduration: 0.250\n"));
+        assert!(listing.contains("\nTime: 5\nduration: 5.000\n"));
         assert!(listing.contains("file: a/two.wav\n"));
 
         assert_eq!(first.command("add \"\"\n").await?, "OK\n");
@@ -127,7 +126,7 @@ async fn mpd_clients_browse_and_control_the_queue() -> Result<()> {
         }
         assert_eq!(first.command("play 1\n").await?, "OK\n");
         let status = first.command("status\n").await?;
-        assert!(status.contains("\nstate: play\nsong: 1\nsongid: 2\nelapsed: 0.000\n"));
+        assert!(status.contains("\nstate: play\nsong: 1\nsongid: 2\nelapsed: "));
         assert!(status.contains("nextsong: 2\nnextsongid: 3\n"));
         assert_eq!(first.command("next\n").await?, "OK\n");
         let current = first.command("currentsong\n").await?;
@@ -176,6 +175,89 @@ async fn mpd_clients_browse_and_control_the_queue() -> Result<()> {
         );
         assert!(first.command("stats\n").await?.contains("songs: 3\n"));
 
+        server.abort();
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn null_output_advances_then_stops_and_consumes() -> Result<()> {
+    timeout(Duration::from_secs(3), async {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        write_wav(&root.join("first.wav"), 3_200)?;
+        write_wav(&root.join("second.wav"), 3_200)?;
+        let db_path = root.join("library.db");
+        let mut library = Library::open(&db_path, root)?;
+        assert_eq!(library.update()?.added, 2);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(mcatd::serve(
+            listener,
+            library,
+            db_path,
+            root.to_owned(),
+            None,
+        ));
+        let mut client = Client::connect(addr).await?;
+
+        assert_eq!(client.command("add first.wav\n").await?, "OK\n");
+        assert_eq!(client.command("add second.wav\n").await?, "OK\n");
+        assert_eq!(client.command("consume 1\n").await?, "OK\n");
+        assert_eq!(client.command("play\n").await?, "OK\n");
+        sleep(Duration::from_millis(500)).await;
+        let status = client.command("status\n").await?;
+        assert!(
+            status.contains("\nsongid: 2\n") || status.contains("\nstate: stop\n"),
+            "{status}"
+        );
+        loop {
+            let status = client.command("status\n").await?;
+            if status.contains("\nstate: stop\n") {
+                assert!(status.contains("\nplaylistlength: 0\n"), "{status}");
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        server.abort();
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn null_output_seeks_with_fractional_and_relative_seconds() -> Result<()> {
+    timeout(Duration::from_secs(3), async {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        write_wav(&root.join("track.wav"), 80_000)?;
+        let db_path = root.join("library.db");
+        let mut library = Library::open(&db_path, root)?;
+        assert_eq!(library.update()?.added, 1);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(mcatd::serve(
+            listener,
+            library,
+            db_path,
+            root.to_owned(),
+            None,
+        ));
+        let mut client = Client::connect(addr).await?;
+
+        assert_eq!(client.command("add track.wav\n").await?, "OK\n");
+        assert_eq!(client.command("seekid 1 1.25\n").await?, "OK\n");
+        assert_eq!(client.command("pause 1\n").await?, "OK\n");
+        assert_eq!(client.command("seekcur 1.25\n").await?, "OK\n");
+        let status = client.command("status\n").await?;
+        assert!(status.contains("\nelapsed: 1.250\ntime: 1:5\n"), "{status}");
+        assert_eq!(client.command("seekcur +0.5\n").await?, "OK\n");
+        let status = client.command("status\n").await?;
+        assert!(status.contains("\nelapsed: 1.750\n"), "{status}");
+        assert_eq!(client.command("seekcur -2\n").await?, "OK\n");
+        let status = client.command("status\n").await?;
+        assert!(status.contains("\nelapsed: 0.000\n"), "{status}");
         server.abort();
         Ok(())
     })

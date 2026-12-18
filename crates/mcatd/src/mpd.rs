@@ -2,6 +2,7 @@ use std::{
     borrow::Cow,
     collections::BTreeSet,
     fmt::Write as _,
+    future::poll_fn,
     io,
     path::PathBuf,
     str::FromStr,
@@ -9,6 +10,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    task::Poll,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -16,10 +18,16 @@ use mcat_core::{Library, Tag, Track};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     net::{TcpListener, TcpStream, tcp::OwnedReadHalf},
-    sync::broadcast::{self, error::TryRecvError},
+    sync::{
+        broadcast::{self, error::TryRecvError},
+        mpsc,
+    },
 };
 
-use crate::player::Player;
+use crate::{
+    output::{NullOutput, OutputEvent},
+    player::Player,
+};
 
 const MANY: usize = usize::MAX;
 const COMMANDS: &[(&str, usize, usize)] = &[
@@ -104,11 +112,13 @@ const SUBSYSTEMS: [&str; 7] = [
 struct State {
     library: Library,
     player: Player,
+    output_events: mpsc::UnboundedReceiver<OutputEvent>,
     last_scan: Option<SystemTime>,
 }
 
 struct Server {
     state: Mutex<State>,
+    transitions: Arc<Mutex<()>>,
     events: broadcast::Sender<&'static str>,
     scanning: AtomicBool,
     db_path: PathBuf,
@@ -123,6 +133,7 @@ pub(crate) type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
     pub(crate) const UNKNOWN: Self = Self(5, "unknown command");
+    pub(crate) const NOT_PLAYING: Self = Self(55, "Not playing");
     pub(crate) const MISSING_SONG: Self = Self(50, "no such song");
 
     pub(crate) fn arg(message: &'static str) -> Self {
@@ -144,6 +155,13 @@ impl From<mcat_core::Error> for Error {
     }
 }
 
+impl From<anyhow::Error> for Error {
+    fn from(error: anyhow::Error) -> Self {
+        tracing::error!(%error, "MPD output command failed");
+        Self(52, "output operation failed")
+    }
+}
+
 pub async fn serve(
     listener: TcpListener,
     library: Library,
@@ -152,18 +170,40 @@ pub async fn serve(
     last_scan: Option<SystemTime>,
 ) -> io::Result<()> {
     let (events, _) = broadcast::channel(64);
+    let transitions = Arc::new(Mutex::new(()));
+    let (output_tx, output_events) = mpsc::unbounded_channel();
+    let output = NullOutput::new(output_tx, Arc::clone(&transitions));
     let server = Arc::new(Server {
         state: Mutex::new(State {
             library,
-            player: Player::new(),
+            player: Player::new(Box::new(output)),
+            output_events,
             last_scan,
         }),
+        transitions,
         events,
         scanning: AtomicBool::new(false),
         db_path,
         music_dir,
         started: Instant::now(),
     });
+    let weak = Arc::downgrade(&server);
+    tokio::spawn(poll_fn(move |cx| {
+        let Some(server) = weak.upgrade() else {
+            return Poll::Ready(());
+        };
+        let _transition = server.transitions.lock().unwrap();
+        let mut state = server.state.lock().unwrap();
+        match state.output_events.poll_recv(cx) {
+            Poll::Ready(Some(event)) => {
+                state.player.output_event(event, &server.events);
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            Poll::Ready(None) => Poll::Ready(()),
+            Poll::Pending => Poll::Pending,
+        }
+    }));
     loop {
         let (socket, peer) = listener.accept().await?;
         let server = Arc::clone(&server);
@@ -366,7 +406,11 @@ pub(crate) fn number<T: FromStr>(arg: &str) -> Result<T> {
 
 impl Server {
     fn command(self: &Arc<Self>, command: &str, args: &[String], out: &mut String) -> Result<bool> {
+        let _transition = self.transitions.lock().unwrap();
         let mut state = self.state.lock().unwrap();
+        while let Ok(event) = state.output_events.try_recv() {
+            state.player.output_event(event, &self.events);
+        }
         let uri = args.first().map_or("", String::as_str);
         match command {
             "close" => return Ok(true),
@@ -400,7 +444,11 @@ impl Server {
             "tagtypes" if matches!(uri, "clear" | "all" | "enable" | "disable") => {}
             "tagtypes" => return Err(Error::arg("unknown tagtypes operation")),
             "outputs" => {
-                out.push_str("outputid: 0\noutputname: local\nplugin: null\noutputenabled: 1\n")
+                let name = state.player.output_name();
+                let _ = write!(
+                    out,
+                    "outputid: 0\noutputname: {name}\nplugin: {name}\noutputenabled: 1\n"
+                );
             }
             "enableoutput" | "disableoutput" | "toggleoutput" => {
                 if number::<u32>(uri)? != 0 {

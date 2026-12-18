@@ -24,6 +24,16 @@ struct Config {
     #[serde(default = "default_bind")]
     bind: SocketAddr,
     db_path: Option<PathBuf>,
+    #[serde(default)]
+    output: OutputConfig,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum OutputConfig {
+    Local,
+    #[default]
+    Null,
 }
 
 fn default_bind() -> SocketAddr {
@@ -51,6 +61,9 @@ async fn main() -> Result<()> {
         .with_context(|| format!("reading {}", config_path.display()))?;
     let config: Config =
         toml::from_str(&contents).with_context(|| format!("parsing {}", config_path.display()))?;
+    if matches!(config.output, OutputConfig::Local) {
+        anyhow::bail!("local output is not available yet");
+    }
     let music_dir = expand_home(&config.music_dir)?;
     let db_path = config
         .db_path

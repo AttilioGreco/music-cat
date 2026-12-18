@@ -11,7 +11,7 @@ non tocca il resto.
 
 ```
 crates/
-  mcat-core   # libreria (SQLite), tag, scansione, import/autotag, trait Output
+  mcat-core   # libreria (SQLite), tag, scansione, import/autotag
   mcatd       # daemon: player, coda, server protocollo MPD, server HTTP, output
   mcat        # CLI: import/organizzazione alla beets + comandi alla mpc
   mcat-gui    # egui/eframe, client MPD puro (funziona anche con il vero mpd)
@@ -36,19 +36,19 @@ Due modelli diversi di riproduzione:
 - **Locale**: il daemon decodifica (symphonia) e spinge i campioni alla scheda audio.
 - **Sonos**: il daemon passa un URL e la cassa scarica e decodifica da sola.
 
-Per questo il trait sta al livello del *brano*, non dei campioni:
+Il trait `Output` vive in `crates/mcatd/src/output.rs` e opera a livello di brano.
+`play` avvia un brano da zero e `set_next` prepara il successivo per la
+riproduzione gapless. L'output gestisce pausa, ripresa, arresto, seek e volume.
+`elapsed` restituisce la posizione effettiva nel brano corrente.
 
-```rust
-pub trait Output: Send {
-    fn name(&self) -> &str;
-    fn play(&mut self, track: &Track) -> Result<()>;
-    fn pause(&mut self) -> Result<()>;
-    fn resume(&mut self) -> Result<()>;
-    fn stop(&mut self) -> Result<()>;
-    fn seek(&mut self, pos: Duration) -> Result<()>;
-    fn status(&mut self) -> Result<OutputStatus>; // posizione, stato, brano finito
-}
-```
+L'output invia gli eventi al player tramite un canale Tokio mpsc unbounded.
+`Started(id)` segnala che l'output è già passato al brano preparato,
+`Finished` che ha raggiunto la fine senza un successore e `Error` che il brano
+corrente non è riproducibile.
+
+`NullOutput` simula la riproduzione con un timer, usando la durata del brano e
+tenendo conto di pause e seek. È il valore predefinito di `output` nel file di
+configurazione. Il valore `local` sarà disponibile con `LocalOutput`.
 
 Implementazioni previste:
 
@@ -66,8 +66,9 @@ Selezione output con i comandi MPD standard: `outputs`, `enableoutput`, `disable
 
 `mcatd` è la sorgente di verità: coda, brano corrente, stato. Gli output eseguono.
 - `next`/`previous` dal client → il player chiama `play()` sull'output attivo.
-- Fine brano: il player la rileva da `status()` (Sonos: polling ~1s) e avanza.
-- Comandi dati dall'app Sonos vengono visti al polling successivo (ritardo ≤ 1s).
+- Il player aggiorna il brano corrente e applica le opzioni della coda quando
+  riceve gli eventi dell'output, poi prepara il brano successivo con `set_next`.
+- Sonos rileverà i cambiamenti di riproduzione al polling successivo (~1s).
 
 ## Libreria
 
@@ -101,7 +102,7 @@ Il codice specifico di piattaforma è poco e non merita un trait:
 1. Workspace + justfile; `mcatd` scansiona la libreria in SQLite e parla MPD minimo
    (`status`, `currentsong`, `playlistinfo`, `add`, `play`, `pause`, `next`, `previous`, `idle`).
    Done: ncmpcpp si collega e naviga la libreria.
-2. `LocalOutput`: la musica esce dalle casse del PC.
+2. Trait `Output` e simulazione con `NullOutput`, poi riproduzione audio con `LocalOutput`.
 3. `SonosOutput` + server HTTP.
 4. `mcat-gui` egui.
 5. Import alla beets: tag MusicBrainz, rinomina con path template, copertine.

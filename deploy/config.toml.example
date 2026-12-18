@@ -1,3 +1,5 @@
 music_dir = "~/Music"          # required
 # bind = "127.0.0.1:6600"
 # db_path = "/path/to/library.db"  # defaults to <data_dir>/library.db
+
+# output = "null"  # the default; "local" is reserved for audio playback

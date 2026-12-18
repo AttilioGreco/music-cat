@@ -1,9 +1,12 @@
-use std::{fmt::Write as _, ops::Range};
+use std::{fmt::Write as _, ops::Range, time::Duration};
 
 use mcat_core::Track;
 use tokio::sync::broadcast;
 
-use crate::mpd::{Error, Result, filters, matches_filters, number, song};
+use crate::{
+    mpd::{Error, Result, filters, matches_filters, number, song},
+    output::{Output, OutputEvent},
+};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Playback {
@@ -18,9 +21,12 @@ struct Song {
     track: Track,
 }
 
-#[derive(Default)]
 pub(crate) struct Player {
+    output: Box<dyn Output>,
     queue: Vec<Song>,
+    random_order: Vec<u32>,
+    queued_next: Option<u32>,
+    errors: usize,
     last_id: u32,
     version: u64,
     current: Option<u32>,
@@ -33,11 +39,28 @@ pub(crate) struct Player {
 }
 
 impl Player {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(mut output: Box<dyn Output>) -> Self {
+        output.set_volume(100);
         Self {
+            output,
+            queue: Vec::new(),
+            random_order: Vec::new(),
+            queued_next: None,
+            errors: 0,
+            last_id: 0,
+            version: 0,
+            current: None,
+            playback: Playback::Stop,
             volume: 100,
-            ..Self::default()
+            repeat: false,
+            random: false,
+            single: false,
+            consume: false,
         }
+    }
+
+    pub(crate) fn output_name(&self) -> &str {
+        self.output.name()
     }
 
     pub(crate) fn add(
@@ -62,8 +85,16 @@ impl Player {
                     .zip(tracks)
                     .map(|(id, track)| Song { id, track }),
             );
+            if self.random {
+                let first = self.current_pos().map_or(0, |pos| self.order_of(pos) + 1);
+                for id in self.last_id + 1..=last {
+                    let at = fastrand::usize(first..=self.random_order.len());
+                    self.random_order.insert(at, id);
+                }
+            }
             self.last_id = last;
             self.queue_changed(events);
+            self.set_next()?;
         }
         Ok(last)
     }
@@ -79,20 +110,77 @@ impl Player {
         self.current.and_then(|id| self.pos_of(id).ok())
     }
 
-    fn next_pos(&self, pos: usize) -> Option<usize> {
-        if pos + 1 < self.queue.len() {
-            Some(pos + 1)
-        } else {
-            self.repeat.then_some(0)
+    fn order_of(&self, pos: usize) -> usize {
+        if !self.random {
+            return pos;
         }
+        let id = self.queue[pos].id;
+        self.random_order
+            .iter()
+            .position(|&entry| entry == id)
+            .unwrap()
+    }
+
+    fn pos_at_order(&self, order: usize) -> usize {
+        if self.random {
+            self.pos_of(self.random_order[order]).unwrap()
+        } else {
+            order
+        }
+    }
+
+    fn next_pos(&self, pos: usize, automatic: bool) -> Option<usize> {
+        if self.single {
+            if self.repeat && !self.consume {
+                return Some(pos);
+            }
+            if automatic && !self.repeat {
+                return None;
+            }
+        }
+        self.following_pos(pos)
+    }
+
+    fn following_pos(&self, pos: usize) -> Option<usize> {
+        let order = self.order_of(pos);
+        if order + 1 < self.queue.len() {
+            return Some(self.pos_at_order(order + 1));
+        }
+        (self.repeat && (order > 0 || !self.consume)).then(|| self.pos_at_order(0))
+    }
+
+    fn set_next(&mut self) -> Result<()> {
+        let next = self.playing_pos().ok().and_then(|pos| {
+            let next = self.next_pos(pos, true)?;
+            let order = self.order_of(pos);
+            if self.random && self.order_of(next) < order {
+                return Some(
+                    self.queued_next
+                        .and_then(|id| self.pos_of(id).ok())
+                        .filter(|&next| next != pos)
+                        .unwrap_or_else(|| self.pos_at_order(fastrand::usize(..order))),
+                );
+            }
+            Some(next)
+        });
+        let song = next.map(|pos| &self.queue[pos]);
+        self.output.set_next(song.map(|song| &song.track))?;
+        self.queued_next = song.map(|song| song.id);
+        Ok(())
     }
 
     fn queue_changed(&mut self, events: &broadcast::Sender<&'static str>) {
         self.version += 1;
         let _ = events.send("playlist");
-        if self.current.is_some() && self.current_pos().is_none() {
-            self.set_playback(None, Playback::Stop, events);
+    }
+
+    fn remove(&mut self, range: Range<usize>, events: &broadcast::Sender<&'static str>) {
+        for song in self.queue.drain(range) {
+            if let Some(order) = self.random_order.iter().position(|&id| id == song.id) {
+                self.random_order.remove(order);
+            }
         }
+        self.queue_changed(events);
     }
 
     fn set_playback(
@@ -101,17 +189,144 @@ impl Player {
         playback: Playback,
         events: &broadcast::Sender<&'static str>,
     ) {
-        if self.current != current || self.playback != playback {
-            self.current = current;
-            self.playback = playback;
-            let _ = events.send("player");
+        self.current = current;
+        self.playback = playback;
+        let _ = events.send("player");
+    }
+
+    fn play(
+        &mut self,
+        pos: usize,
+        selected: bool,
+        events: &broadcast::Sender<&'static str>,
+    ) -> Result<()> {
+        let song = self.queue.get(pos).ok_or(Error::MISSING_SONG)?;
+        self.output.play(&song.track)?;
+        if selected {
+            self.errors = 0;
+            if self.random {
+                let from = self.order_of(pos);
+                let to = self
+                    .current_pos()
+                    .map_or(0, |current| self.order_of(current));
+                let id = self.random_order.remove(from);
+                self.random_order.insert(to, id);
+            }
+        }
+        self.queued_next = None;
+        self.set_playback(Some(song.id), Playback::Play, events);
+        self.set_next()
+    }
+
+    fn playing_pos(&self) -> Result<usize> {
+        self.current_pos()
+            .filter(|_| self.playback != Playback::Stop)
+            .ok_or(Error::NOT_PLAYING)
+    }
+
+    fn pause(&mut self, pause: bool, events: &broadcast::Sender<&'static str>) -> Result<()> {
+        match (self.playback, pause) {
+            (Playback::Play, true) => {
+                self.output.pause()?;
+                self.set_playback(self.current, Playback::Pause, events);
+            }
+            (Playback::Pause, false) => {
+                self.output.resume()?;
+                self.set_playback(self.current, Playback::Play, events);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn stop(
+        &mut self,
+        current: Option<u32>,
+        events: &broadcast::Sender<&'static str>,
+    ) -> Result<()> {
+        self.output.stop()?;
+        self.set_playback(current, Playback::Stop, events);
+        self.set_next()
+    }
+
+    fn complete(
+        &mut self,
+        pos: usize,
+        next: Option<usize>,
+        started: bool,
+        events: &broadcast::Sender<&'static str>,
+    ) -> Result<()> {
+        let current = self.queue[pos].id;
+        let next_id = next.map(|next| self.queue[next].id);
+        if self.random
+            && let Some(next) = next
+        {
+            let order = self.order_of(next);
+            if order < self.order_of(pos) {
+                // Keep the pre-queued track first when shuffling the new cycle.
+                self.random_order.swap(0, order);
+                fastrand::shuffle(&mut self.random_order[1..]);
+            }
+        }
+        if self.consume {
+            self.remove(pos..pos + 1, events);
+        }
+        match next_id {
+            Some(id) if started => {
+                self.set_playback(Some(id), Playback::Play, events);
+                self.set_next()
+            }
+            Some(id) => self.play(self.pos_of(id)?, false, events),
+            None => self.stop((!self.consume).then_some(current), events),
         }
     }
 
-    fn play(&mut self, pos: usize, events: &broadcast::Sender<&'static str>) -> Result<()> {
-        let id = self.queue.get(pos).ok_or(Error::MISSING_SONG)?.id;
-        self.set_playback(Some(id), Playback::Play, events);
-        Ok(())
+    pub(crate) fn output_event(
+        &mut self,
+        event: OutputEvent,
+        events: &broadcast::Sender<&'static str>,
+    ) {
+        let Some(pos) = self
+            .current_pos()
+            .filter(|_| self.playback != Playback::Stop)
+        else {
+            return;
+        };
+        let result = match event {
+            OutputEvent::Started(id) => {
+                let Some(next) = self.queued_next.and_then(|id| self.pos_of(id).ok()) else {
+                    return;
+                };
+                if self.queue[next].track.id != id {
+                    return;
+                }
+                self.errors = 0;
+                self.complete(pos, Some(next), true, events)
+            }
+            OutputEvent::Finished => {
+                self.errors = 0;
+                let next = if self.repeat {
+                    self.queued_next
+                        .and_then(|id| self.pos_of(id).ok())
+                        .or_else(|| self.next_pos(pos, true))
+                } else {
+                    None
+                };
+                self.complete(pos, next, false, events)
+            }
+            OutputEvent::Error(error) => {
+                tracing::warn!(%error, "Playback failed");
+                self.errors += 1;
+                let next = (self.consume || self.errors < self.queue.len())
+                    .then(|| self.following_pos(pos))
+                    .flatten()
+                    .filter(|&next| next != pos);
+                self.complete(pos, next, false, events)
+            }
+        };
+        if result.is_err() {
+            let _ = self.stop(self.current, events);
+        }
     }
 
     pub(crate) fn status(&self, out: &mut String) {
@@ -133,13 +348,24 @@ impl Player {
         );
         if let Some(pos) = self.current_pos() {
             let Song { id, track } = &self.queue[pos];
-            let _ = write!(
-                out,
-                "song: {pos}\nsongid: {id}\nelapsed: 0.000\ntime: 0:{}\nduration: {:.3}\n",
-                track.duration.as_secs(),
-                track.duration.as_secs_f64(),
-            );
-            if let Some(next) = self.next_pos(pos) {
+            let _ = write!(out, "song: {pos}\nsongid: {id}\n");
+            if self.playback != Playback::Stop {
+                let elapsed = self.output.elapsed();
+                let _ = write!(
+                    out,
+                    "elapsed: {:.3}\ntime: {}:{}\nduration: {:.3}\n",
+                    elapsed.as_secs_f64(),
+                    elapsed.as_secs(),
+                    track.duration.as_secs(),
+                    track.duration.as_secs_f64(),
+                );
+            }
+            let next = if self.playback == Playback::Stop {
+                self.next_pos(pos, true)
+            } else {
+                self.queued_next.and_then(|id| self.pos_of(id).ok())
+            };
+            if let Some(next) = next {
                 let _ = write!(
                     out,
                     "nextsong: {next}\nnextsongid: {}\n",
@@ -212,8 +438,30 @@ impl Player {
                     _ => 0..len,
                 };
                 if !range.is_empty() {
-                    self.queue.drain(range);
-                    self.queue_changed(events);
+                    let removed = self.current_pos().filter(|pos| range.contains(pos));
+                    let successor = removed
+                        .filter(|_| self.playback != Playback::Stop)
+                        .and_then(|pos| {
+                            if self.single && self.repeat && !self.consume {
+                                return None;
+                            }
+                            let start = self.order_of(pos);
+                            let end = if self.repeat { start + len } else { len };
+                            (start + 1..end)
+                                .map(|order| self.pos_at_order(order % len))
+                                .find(|pos| !range.contains(pos))
+                                .map(|pos| self.queue[pos].id)
+                        });
+                    self.remove(range, events);
+                    if removed.is_some() {
+                        if let Some(id) = successor.filter(|_| self.playback == Playback::Play) {
+                            self.play(self.pos_of(id)?, false, events)?;
+                        } else {
+                            self.stop(successor, events)?;
+                        }
+                    } else {
+                        self.set_next()?;
+                    }
                 }
             }
             "move" | "moveid" => {
@@ -230,15 +478,23 @@ impl Player {
                     let song = self.queue.remove(from);
                     self.queue.insert(to, song);
                     self.queue_changed(events);
+                    self.set_next()?;
                 }
             }
             "shuffle" => {
-                let range = args
+                let mut range = args
                     .first()
                     .map_or(Ok(0..len), |arg| parse_range(arg, len))?;
                 if range.len() > 1 {
+                    if self.playback == Playback::Stop {
+                        self.current = None;
+                    } else if let Some(pos) = self.current_pos().filter(|pos| range.contains(pos)) {
+                        self.queue.swap(pos, range.start);
+                        range.start += 1;
+                    }
                     fastrand::shuffle(&mut self.queue[range]);
                     self.queue_changed(events);
+                    self.set_next()?;
                 }
             }
             "play" | "playid" => {
@@ -246,38 +502,63 @@ impl Player {
                     Some(arg) if command == "playid" => self.pos_of(number(arg)?)?,
                     Some(arg) => number(arg)?,
                     None if len == 0 => return Ok(()),
-                    None => self.current_pos().unwrap_or(0),
+                    None if self.playback != Playback::Stop => return self.pause(false, events),
+                    None => self.current_pos().unwrap_or_else(|| self.pos_at_order(0)),
                 };
-                self.play(pos, events)?;
+                self.play(pos, true, events)?;
             }
             "pause" => {
                 let pause = args
                     .first()
                     .map_or(Ok(self.playback == Playback::Play), |arg| flag(arg))?;
-                if self.playback != Playback::Stop {
-                    let playback = if pause {
-                        Playback::Pause
-                    } else {
-                        Playback::Play
-                    };
-                    self.set_playback(self.current, playback, events);
-                }
+                self.pause(pause, events)?;
             }
-            "stop" => self.set_playback(self.current, Playback::Stop, events),
+            "stop" => self.stop(self.current, events)?,
             "next" | "previous" => {
-                let next = match self.current_pos() {
-                    Some(pos) if command == "next" => self.next_pos(pos),
-                    Some(pos) => Some(pos.saturating_sub(1)),
-                    None if len != 0 => Some(0),
-                    None => None,
-                };
-                if let Some(pos) = next {
-                    self.play(pos, events)?;
+                let pos = self.playing_pos()?;
+                self.errors = 0;
+                if command == "next" {
+                    let next = self
+                        .queued_next
+                        .and_then(|id| self.pos_of(id).ok())
+                        .or_else(|| self.next_pos(pos, false));
+                    self.complete(pos, next, false, events)?;
+                    if next.is_none() {
+                        self.current = None;
+                    }
                 } else {
-                    self.set_playback(self.current, Playback::Stop, events);
+                    let order = self.order_of(pos);
+                    let previous = if order == 0 && self.repeat {
+                        len - 1
+                    } else {
+                        order.saturating_sub(1)
+                    };
+                    self.play(self.pos_at_order(previous), false, events)?;
                 }
             }
-            "seek" | "seekid" | "seekcur" => {}
+            "seek" | "seekid" | "seekcur" => {
+                let (pos, seconds) = match command {
+                    "seek" => (number(&args[0])?, &args[1]),
+                    "seekid" => (self.pos_of(number(&args[0])?)?, &args[1]),
+                    _ => (self.playing_pos()?, &args[0]),
+                };
+                let mut target: f64 = number(seconds)?;
+                if !target.is_finite() {
+                    return Err(Error::arg("invalid seek time"));
+                }
+                if command == "seekcur" && seconds.starts_with(['+', '-']) {
+                    target += self.output.elapsed().as_secs_f64();
+                    target = target.max(0.0);
+                }
+                let target = Duration::try_from_secs_f64(target)
+                    .map_err(|_| Error::arg("invalid seek time"))?;
+                if self.playback == Playback::Stop || self.current_pos() != Some(pos) {
+                    self.play(pos, true, events)?;
+                }
+                self.output.seek(target)?;
+                let _ = events.send("player");
+                self.set_next()?;
+            }
             "getvol" => {
                 let _ = writeln!(out, "volume: {}", self.volume);
             }
@@ -291,17 +572,34 @@ impl Player {
                 } else {
                     i32::from(self.volume).saturating_add(value).clamp(0, 100) as u8
                 };
+                self.output.set_volume(self.volume);
                 let _ = events.send("mixer");
             }
             "repeat" | "random" | "single" | "consume" | "crossfade" => {
                 match command {
                     "repeat" => self.repeat = flag(&args[0])?,
-                    "random" => self.random = flag(&args[0])?,
+                    "random" => {
+                        let random = flag(&args[0])?;
+                        if random != self.random {
+                            self.random = random;
+                            self.random_order.clear();
+                            if random {
+                                self.random_order
+                                    .extend(self.queue.iter().map(|song| song.id));
+                                fastrand::shuffle(&mut self.random_order);
+                                if let Some(pos) = self.current_pos() {
+                                    let order = self.order_of(pos);
+                                    self.random_order.swap(0, order);
+                                }
+                            }
+                        }
+                    }
                     "single" => self.single = flag(&args[0])?,
                     "consume" => self.consume = flag(&args[0])?,
                     _ => {}
                 }
                 let _ = events.send("options");
+                self.set_next()?;
             }
             _ => return Err(Error::UNKNOWN),
         }
@@ -339,6 +637,60 @@ fn parse_range(arg: &str, len: usize) -> Result<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn null_output_consumes_duplicate_tracks_by_queue_id() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::output::NullOutput;
+        use tokio::{sync::mpsc, time::timeout};
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let transitions = Arc::new(Mutex::new(()));
+        let output = NullOutput::new(tx, Arc::clone(&transitions));
+        let mut player = Player::new(Box::new(output));
+        let (events, _) = broadcast::channel(8);
+        let track = Track {
+            id: 7,
+            path: "track.wav".into(),
+            mtime: 0,
+            title: None,
+            artist: None,
+            album: None,
+            album_artist: None,
+            genre: None,
+            date: None,
+            track_no: None,
+            disc_no: None,
+            duration: Duration::from_millis(100),
+        };
+        {
+            let _transition = transitions.lock().unwrap();
+            player
+                .add(vec![track.clone(), track], None, &events)
+                .unwrap();
+            player.consume = true;
+            player.play(0, true, &events).unwrap();
+            player.pause(true, &events).unwrap();
+            player
+                .command("seekcur", &["0.09".into()], &mut String::new(), &events)
+                .unwrap();
+            assert_eq!(player.output.elapsed(), Duration::from_millis(90));
+            player.pause(false, &events).unwrap();
+        }
+
+        for current in [Some(2), None] {
+            let event = timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let _transition = transitions.lock().unwrap();
+            player.output_event(event, &events);
+            assert_eq!(player.current, current);
+        }
+        assert!(player.queue.is_empty());
+        assert!(player.playback == Playback::Stop);
+    }
 
     #[test]
     fn parses_queue_ranges() {
