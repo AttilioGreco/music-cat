@@ -10,7 +10,7 @@ use super::{
     format_time, menu_item, queue,
 };
 use crate::{
-    mpd::{Action, AlbumKey, Playback, PlaylistPlay, PlaylistTrack, Source},
+    mpd::{Action, CoverKey, Playback, PlaylistPlay, PlaylistTrack, Source},
     theme::{self, icons as icon},
 };
 
@@ -181,8 +181,8 @@ impl App {
             return;
         };
         let name = data.name.as_str();
-        let mut keys = Vec::<AlbumKey>::new();
-        for key in tracks.iter().filter_map(|track| track.key.as_ref()) {
+        let mut keys = Vec::new();
+        for key in tracks.iter().map(|track| &track.cover) {
             if keys.len() == 4 {
                 break;
             }
@@ -214,8 +214,8 @@ impl App {
         self.playlist_table(ui, name, tracks);
     }
 
-    /// 2x2 mosaic of the first distinct album covers, one cover alone, or the placeholder.
-    fn playlist_cover(&mut self, art: &mut Ui, size: f32, rect: Rect, keys: &[AlbumKey]) {
+    /// 2x2 mosaic of the first distinct covers, one cover alone, or the placeholder.
+    fn playlist_cover(&mut self, art: &mut Ui, size: f32, rect: Rect, keys: &[CoverKey]) {
         for key in keys {
             self.request_cover(art, rect, key);
         }
@@ -822,7 +822,7 @@ mod tests {
                         artist: "Artist".into(),
                         album: "Album".into(),
                         duration: 200.0,
-                        key: None,
+                        cover: CoverKey::Song(format!("{index}.mp3")),
                     })
                     .collect(),
             ),

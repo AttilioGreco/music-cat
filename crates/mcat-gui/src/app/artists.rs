@@ -9,7 +9,7 @@ use super::{
     search::search_field,
 };
 use crate::{
-    mpd::{Action, AlbumKey, Artist, ArtistDetails},
+    mpd::{Action, Artist, ArtistDetails, CoverKey},
     theme::{self, icons as icon},
 };
 
@@ -136,7 +136,7 @@ impl App {
                 return;
             }
         };
-        let cover = details.albums.first();
+        let cover = details.cover.as_ref();
         let top = cover
             .and_then(|key| self.covers.get(key))
             .map_or(theme::SURFACE, |cover| cover.gradient_top);
@@ -197,7 +197,7 @@ impl App {
         rect: Rect,
         size: f32,
         name: &str,
-        key: Option<&AlbumKey>,
+        key: Option<&CoverKey>,
     ) {
         let cover = key.and_then(|key| {
             self.request_cover(ui, rect, key);
@@ -255,6 +255,7 @@ mod tests {
             Ok(Arc::new(ArtistDetails {
                 albums: vec![],
                 songs: 2,
+                cover: None,
             })),
         );
         assert!(state.loaded());

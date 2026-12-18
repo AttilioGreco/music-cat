@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::protocol::Fields;
+use super::{CoverKey, protocol::Fields};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AlbumKey {
@@ -53,34 +53,44 @@ impl ArtistTag {
 
 pub struct Artist {
     pub name: String,
-    pub cover: Option<AlbumKey>,
+    pub cover: Option<CoverKey>,
 }
 
 pub struct ArtistDetails {
     pub albums: Vec<AlbumKey>,
     pub songs: usize,
+    pub cover: Option<CoverKey>,
 }
 
 pub(super) fn artist_index(
     names: impl Iterator<Item = String>,
-    tag: ArtistTag,
+    artist_tag: ArtistTag,
     fields: &Fields,
     albums: &[Album],
 ) -> Vec<Artist> {
     let tags_by_file: HashMap<_, _> = files(fields).collect();
-    let mut first_albums = HashMap::new();
+    let mut covers = HashMap::new();
     for album in albums {
         for track in &album.tracks {
             if let Some(tags) = tags_by_file.get(&track.file) {
-                for name in tag.values(tags) {
-                    first_albums.entry(name).or_insert(&album.key);
+                for name in artist_tag.values(tags) {
+                    covers
+                        .entry(name)
+                        .or_insert_with(|| CoverKey::Album(album.key.clone()));
                 }
             }
         }
     }
+    for (path, tags) in files(fields).filter(|(_, tags)| tag(tags, "Album").is_none()) {
+        for name in artist_tag.values(tags) {
+            covers
+                .entry(name)
+                .or_insert_with(|| CoverKey::Song(path.clone()));
+        }
+    }
     let mut artists: Vec<_> = names
         .map(|name| Artist {
-            cover: first_albums.get(name.as_str()).map(|key| (*key).clone()),
+            cover: covers.get(name.as_str()).cloned(),
             name,
         })
         .collect();
@@ -90,18 +100,25 @@ pub(super) fn artist_index(
 
 pub(super) fn artist_details(fields: &Fields, albums: &[Album]) -> ArtistDetails {
     let paths: HashSet<_> = song_files(fields).collect();
+    let albums: Vec<_> = albums
+        .iter()
+        .filter(|album| {
+            album
+                .tracks
+                .iter()
+                .any(|track| paths.contains(track.file.as_str()))
+        })
+        .map(|album| album.key.clone())
+        .collect();
+    let cover = albums.first().cloned().map(CoverKey::Album).or_else(|| {
+        files(fields)
+            .find(|(_, tags)| tag(tags, "Album").is_none())
+            .map(|(path, _)| CoverKey::Song(path.clone()))
+    });
     ArtistDetails {
-        albums: albums
-            .iter()
-            .filter(|album| {
-                album
-                    .tracks
-                    .iter()
-                    .any(|track| paths.contains(track.file.as_str()))
-            })
-            .map(|album| album.key.clone())
-            .collect(),
+        albums,
         songs: paths.len(),
+        cover,
     }
 }
 
@@ -165,7 +182,7 @@ pub struct PlaylistTrack {
     pub artist: String,
     pub album: String,
     pub duration: f64,
-    pub key: Option<AlbumKey>,
+    pub cover: CoverKey,
 }
 
 pub(super) fn playlist_tracks(fields: &Fields, albums: &[Album]) -> Vec<PlaylistTrack> {
@@ -174,11 +191,15 @@ pub(super) fn playlist_tracks(fields: &Fields, albums: &[Album]) -> Vec<Playlist
         .flat_map(|album| album.tracks.iter().map(|track| (&track.file, &album.key)))
         .collect::<HashMap<_, _>>();
     files(fields)
-        .map(|(path, tags)| playlist_track(path, tags, keys.get(path).copied().cloned()))
+        .map(|(path, tags)| playlist_track(path, tags, keys.get(path).copied()))
         .collect()
 }
 
-fn playlist_track(path: &str, tags: &[(String, String)], key: Option<AlbumKey>) -> PlaylistTrack {
+fn playlist_track(
+    path: &str,
+    tags: &[(String, String)],
+    album: Option<&AlbumKey>,
+) -> PlaylistTrack {
     PlaylistTrack {
         file: path.into(),
         title: tag(tags, "Title")
@@ -187,8 +208,14 @@ fn playlist_track(path: &str, tags: &[(String, String)], key: Option<AlbumKey>) 
         artist: artists(tags),
         album: tag(tags, "Album").unwrap_or_default().into(),
         duration: duration(tags),
-        key,
+        cover: track_cover(path, album),
     }
+}
+
+fn track_cover(path: &str, album: Option<&AlbumKey>) -> CoverKey {
+    album
+        .cloned()
+        .map_or_else(|| CoverKey::Song(path.into()), CoverKey::Album)
 }
 
 #[derive(Default)]
@@ -247,7 +274,7 @@ pub struct QueueSong {
     pub title: String,
     pub artist: String,
     pub duration: f64,
-    pub key: Option<AlbumKey>,
+    pub cover: CoverKey,
 }
 
 pub(super) fn queue_songs(fields: &Fields, albums: &[Album]) -> Vec<QueueSong> {
@@ -265,7 +292,7 @@ pub(super) fn queue_songs(fields: &Fields, albums: &[Album]) -> Vec<QueueSong> {
                     .into(),
                 artist: artists(tags),
                 duration: duration(tags),
-                key: keys.get(path).map(|key| (*key).clone()),
+                cover: track_cover(path, keys.get(path).copied()),
             })
         })
         .collect()
@@ -418,6 +445,46 @@ fn ellipsize(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mpd::protocol::read_response;
+
+    #[test]
+    fn cover_keys_prefer_albums_and_use_first_single_for_artists_without_albums() {
+        let parse = |mut response: &[u8]| read_response(&mut response, None).unwrap();
+        let mixed = parse(
+            b"file: loose/mixed.flac\nArtist: Mixed\nId: 1\n\
+              file: album/track.flac\nArtist: Mixed\nAlbum: Album\nId: 2\nOK\n",
+        );
+        let singles = parse(
+            b"file: loose/first.flac\nArtist: Singles\nId: 3\n\
+              file: loose/second.flac\nArtist: Singles\nId: 4\nOK\n",
+        );
+        let fields = Fields(mixed.0.iter().chain(&singles.0).cloned().collect());
+        let albums = albums(&fields);
+        let album = CoverKey::Album(albums[0].key.clone());
+        let first = CoverKey::Song("loose/first.flac".into());
+        let expected = [
+            CoverKey::Song("loose/mixed.flac".into()),
+            album.clone(),
+            first.clone(),
+            CoverKey::Song("loose/second.flac".into()),
+        ];
+        let queue = queue_songs(&fields, &albums);
+        let playlist = playlist_tracks(&fields, &albums);
+        assert!(queue.iter().map(|song| &song.cover).eq(&expected));
+        assert!(playlist.iter().map(|track| &track.cover).eq(&expected));
+
+        let artists = artist_index(
+            ["Singles", "Mixed"].into_iter().map(str::to_owned),
+            ArtistTag::Artist,
+            &fields,
+            &albums,
+        );
+        assert_eq!(artists[0].cover.as_ref(), Some(&album));
+        assert_eq!(artists[1].cover.as_ref(), Some(&first));
+
+        assert_eq!(artist_details(&singles, &albums).cover, Some(first));
+        assert_eq!(artist_details(&mixed, &albums).cover, Some(album));
+    }
 
     #[test]
     fn search_derives_distinct_artists_and_albums_and_caps_hits() {
@@ -450,7 +517,6 @@ mod tests {
         assert_eq!(results.albums[1].artist, "Guest 200");
         assert!(results.albums.iter().all(|album| album.title == "Live"));
     }
-    use crate::mpd::protocol::read_response;
 
     #[test]
     fn separates_copies_by_folder_and_trims_names() {

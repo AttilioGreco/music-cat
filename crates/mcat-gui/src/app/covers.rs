@@ -7,7 +7,7 @@ use crate::theme::icons as icon;
 use eframe::egui::{self, Align2, Color32, Ui, Vec2, Widget};
 
 use crate::{
-    mpd::{AlbumKey, COVER_PIXELS, Cover},
+    mpd::{COVER_PIXELS, Cover, CoverKey},
     theme,
 };
 
@@ -15,9 +15,9 @@ const CACHE_CAPACITY: usize = 256;
 const IN_FLIGHT_LIMIT: usize = 8;
 
 pub(super) struct Covers {
-    textures: Lru<AlbumKey, CoverTexture>,
-    pub pending: HashSet<AlbumKey>,
-    pub missing: HashSet<AlbumKey>,
+    textures: Lru<CoverKey, CoverTexture>,
+    pub pending: HashSet<CoverKey>,
+    pub missing: HashSet<CoverKey>,
 }
 
 impl Default for Covers {
@@ -31,14 +31,14 @@ impl Default for Covers {
 }
 
 impl Covers {
-    pub fn request(&mut self, key: &AlbumKey) -> bool {
+    pub fn request(&mut self, key: &CoverKey) -> bool {
         self.pending.len() < IN_FLIGHT_LIMIT
             && !self.textures.entries.contains_key(key)
             && !self.missing.contains(key)
             && self.pending.insert(key.clone())
     }
 
-    pub fn get(&mut self, key: &AlbumKey) -> Option<&CoverTexture> {
+    pub fn get(&mut self, key: &CoverKey) -> Option<&CoverTexture> {
         self.textures.get(key)
     }
 
@@ -46,7 +46,7 @@ impl Covers {
     pub fn paint(
         &mut self,
         ui: &Ui,
-        key: &AlbumKey,
+        key: &CoverKey,
         rect: egui::Rect,
         radius: egui::CornerRadius,
     ) -> bool {
@@ -59,15 +59,15 @@ impl Covers {
         true
     }
 
-    pub fn has_art(&self, key: &AlbumKey) -> bool {
+    pub fn has_art(&self, key: &CoverKey) -> bool {
         !self.missing.contains(key)
     }
 
-    pub fn receive(&mut self, ctx: &egui::Context, key: AlbumKey, cover: Option<Cover>) {
+    pub fn receive(&mut self, ctx: &egui::Context, key: CoverKey, cover: Option<Cover>) {
         self.pending.remove(&key);
         if let Some(cover) = cover {
             let image = egui::ColorImage::from_rgba_unmultiplied([COVER_PIXELS; 2], &cover.rgba);
-            let texture = ctx.load_texture("Album cover", image, egui::TextureOptions::LINEAR);
+            let texture = ctx.load_texture("Cover", image, egui::TextureOptions::LINEAR);
             self.textures.insert(
                 key,
                 CoverTexture {

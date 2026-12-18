@@ -370,19 +370,15 @@ impl App {
             ),
             Vec2::splat(theme::QUEUE_COVER_SIZE),
         );
-        let key = song.key.clone();
+        let key = song.cover.clone();
         let (title, artist, duration) = (song.title.clone(), song.artist.clone(), song.duration);
-        if let Some(key) = &key {
-            self.request_cover(ui, cover, key);
-        }
-        let painted = key.as_ref().is_some_and(|key| {
-            ui.painter()
-                .rect_filled(cover, theme::QUEUE_COVER_RADIUS, theme::BACKGROUND);
-            self.covers.paint(ui, key, cover, theme::QUEUE_COVER_RADIUS)
-        });
-        if !painted {
-            let painter = ui.painter();
-            painter.rect_filled(cover, theme::QUEUE_COVER_RADIUS, theme::BACKGROUND);
+        self.request_cover(ui, cover, &key);
+        let painter = ui.painter();
+        painter.rect_filled(cover, theme::QUEUE_COVER_RADIUS, theme::BACKGROUND);
+        if !self
+            .covers
+            .paint(ui, &key, cover, theme::QUEUE_COVER_RADIUS)
+        {
             painter.text(
                 cover.center(),
                 Align2::CENTER_CENTER,
@@ -535,6 +531,7 @@ fn header_row(ui: &mut Ui, title: &str, clearable: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mpd::CoverKey;
 
     fn song(id: u32) -> QueueSong {
         QueueSong {
@@ -543,7 +540,7 @@ mod tests {
             title: format!("Song {id}"),
             artist: "Artist".into(),
             duration: 200.0,
-            key: None,
+            cover: CoverKey::Song(format!("{id}.mp3")),
         }
     }
 

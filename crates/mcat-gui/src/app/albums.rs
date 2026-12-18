@@ -9,7 +9,7 @@ use eframe::egui::{
 
 use super::{App, IconButton, NowPlayingBars, PlayButton, View, covers::CoverImage, format_time};
 use crate::{
-    mpd::{Action, Album, AlbumKey, AlbumQueue, Playback, Track},
+    mpd::{Action, Album, AlbumKey, AlbumQueue, CoverKey, Playback, Track},
     theme,
 };
 
@@ -94,8 +94,9 @@ impl App {
 
         let inner = rect.shrink(theme::ALBUM_CARD_PADDING);
         let cover_rect = Rect::from_min_size(inner.min, Vec2::splat(inner.width()));
-        self.request_cover(ui, cover_rect, &album.key);
-        let cover = self.covers.get(&album.key);
+        let key = CoverKey::Album(album.key.clone());
+        self.request_cover(ui, cover_rect, &key);
+        let cover = self.covers.get(&key);
         let mut contents = ui.new_child(UiBuilder::new().id_salt(&album.key).max_rect(inner));
         contents.shrink_clip_rect(rect);
         contents.spacing_mut().item_spacing.y = theme::TABLE_ROW_GAP;
@@ -198,9 +199,10 @@ impl App {
     }
 
     fn album_header(&mut self, ui: &mut Ui, album: &Album) {
+        let key = CoverKey::Album(album.key.clone());
         let top = self
             .covers
-            .get(&album.key)
+            .get(&key)
             .map_or(theme::SURFACE, |cover| cover.gradient_top);
         let count = count_text(album.tracks.len(), album.duration);
         let credit = album_credit(album, " • ");
@@ -217,8 +219,8 @@ impl App {
             chip: Some(album.hint.as_str()).filter(|hint| !hint.is_empty()),
         };
         page_header(ui, header, |art, size, rect| {
-            self.request_cover(art, rect, &album.key);
-            let cover = self.covers.get(&album.key);
+            self.request_cover(art, rect, &key);
+            let cover = self.covers.get(&key);
             art.add(CoverImage {
                 size,
                 cover,
@@ -278,7 +280,7 @@ impl App {
         });
     }
 
-    pub(super) fn request_cover(&mut self, ui: &Ui, rect: Rect, key: &AlbumKey) {
+    pub(super) fn request_cover(&mut self, ui: &Ui, rect: Rect, key: &CoverKey) {
         if self.model.connected && ui.is_rect_visible(rect) && self.covers.request(key) {
             self.dispatch(Action::FetchCover(key.clone()));
         }

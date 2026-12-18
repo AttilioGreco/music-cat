@@ -25,6 +25,12 @@ use protocol::{Connection, Error, Fields, Result, outputs, quote};
 pub use protocol::{Output, Playback, Song, Status};
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CoverKey {
+    Album(AlbumKey),
+    Song(String),
+}
+
 const TIMEOUT: Duration = Duration::from_secs(2);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const DISCOVER_COMMAND: &str = "mcat_discover";
@@ -168,7 +174,7 @@ pub enum Action {
         from: usize,
         to: usize,
     },
-    FetchCover(AlbumKey),
+    FetchCover(CoverKey),
     QueueAlbum {
         key: AlbumKey,
         mode: AlbumQueue,
@@ -229,7 +235,7 @@ pub enum Event {
     Artists(std::result::Result<Arc<Vec<Artist>>, String>),
     Artist(u64, std::result::Result<Arc<ArtistDetails>, String>),
     Search(u64, std::result::Result<Arc<SearchResults>, String>),
-    Cover(AlbumKey, Option<Cover>),
+    Cover(CoverKey, Option<Cover>),
     DiscoveryFinished,
     Error(String),
 }
@@ -324,20 +330,6 @@ impl Refresh {
                 fields.values("playlist").map(str::to_owned).collect(),
             ));
         }
-        if self.playlist
-            && let Some(name) = watched
-        {
-            let quoted =
-                quote(name).ok_or(Error::Argument("Playlist names must fit on one line"))?;
-            match conn.command(&format!("listplaylistinfo {quoted}")) {
-                Ok(fields) => publish(Event::Playlist(
-                    name.to_owned(),
-                    Some(library::playlist_tracks(&fields, &library.albums)),
-                )),
-                Err(Error::Ack(_)) => publish(Event::Playlist(name.to_owned(), None)),
-                Err(error) => return Err(error),
-            }
-        }
         if self.outputs {
             publish(Event::Outputs(outputs(&conn.command("outputs")?)));
         }
@@ -357,6 +349,21 @@ impl Refresh {
                 },
             ))?;
             publish(Event::Artists(artists));
+        }
+        // A database update can change which album owns a playlist track.
+        if (self.playlist || self.database)
+            && let Some(name) = watched
+        {
+            let quoted =
+                quote(name).ok_or(Error::Argument("Playlist names must fit on one line"))?;
+            match conn.command(&format!("listplaylistinfo {quoted}")) {
+                Ok(fields) => publish(Event::Playlist(
+                    name.to_owned(),
+                    Some(library::playlist_tracks(&fields, &library.albums)),
+                )),
+                Err(Error::Ack(_)) => publish(Event::Playlist(name.to_owned(), None)),
+                Err(error) => return Err(error),
+            }
         }
         if self.queue {
             let fields = conn.command("playlistinfo")?;
@@ -704,13 +711,16 @@ impl Action {
             Self::MoveId { id, to } => format!("moveid {id} {to}"),
             Self::FetchCover(key) => {
                 conn.set_read_timeout(COVER_TIMEOUT)?;
-                let result = albums
-                    .iter()
-                    .find(|album| album.key == key)
-                    .map_or(Ok(None), |album| cover::fetch(conn, album));
+                let uri = match &key {
+                    CoverKey::Album(key) => albums
+                        .iter()
+                        .find(|album| &album.key == key)
+                        .map(Album::cover_uri),
+                    CoverKey::Song(file) => Some(file.as_str()),
+                };
+                let result = uri.map_or(Ok(None), |uri| cover::fetch(conn, &key, uri));
                 conn.set_read_timeout(TIMEOUT)?;
-                // An album the daemon cannot read art for just shows the placeholder;
-                // only a broken connection is worth reporting.
+                // Missing art is common, so only a broken connection is worth reporting.
                 return match result {
                     Ok(cover) => {
                         publish(Event::Cover(key, cover));

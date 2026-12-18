@@ -314,7 +314,24 @@ impl App {
     }
 
     fn track(&mut self, ui: &mut Ui) {
-        ui.add(CoverPlaceholder);
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(theme::COVER_SIZE), Sense::hover());
+        ui.painter().rect_filled(rect, theme::CARD, theme::ELEVATED);
+        let key = self
+            .current_index()
+            .map(|index| self.model.queue[index].cover.clone());
+        let painted = key.is_some_and(|key| {
+            self.request_cover(ui, rect, &key);
+            self.covers.paint(ui, &key, rect, theme::CARD)
+        });
+        if !painted {
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                icon::MUSIC_NOTE,
+                theme::icon_font(theme::COVER_ICON_SIZE),
+                theme::SECONDARY,
+            );
+        }
         ui.add_space(theme::PLAYER_GAP);
         let title = if self.model.song.title.is_empty() {
             "Nothing playing"
@@ -999,24 +1016,6 @@ impl Widget for NowPlayingBars {
             );
             ui.painter().rect_filled(bar, theme::PILL, theme::ACCENT);
         }
-        response
-    }
-}
-
-struct CoverPlaceholder;
-
-impl Widget for CoverPlaceholder {
-    fn ui(self, ui: &mut Ui) -> egui::Response {
-        let (rect, response) =
-            ui.allocate_exact_size(Vec2::splat(theme::COVER_SIZE), egui::Sense::hover());
-        ui.painter().rect_filled(rect, theme::CARD, theme::ELEVATED);
-        ui.painter().text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            icon::MUSIC_NOTE,
-            theme::icon_font(theme::COVER_ICON_SIZE),
-            theme::SECONDARY,
-        );
         response
     }
 }

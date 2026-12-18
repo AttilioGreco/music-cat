@@ -7,7 +7,7 @@ use std::{
 use image::{ImageFormat, RgbaImage, imageops::FilterType};
 
 use super::{
-    library::Album,
+    CoverKey,
     protocol::{Connection, Error, Result, quote},
 };
 
@@ -27,8 +27,8 @@ impl Cover {
     }
 }
 
-pub(super) fn fetch(conn: &mut Connection, album: &Album) -> Result<Option<Cover>> {
-    let path = cache_path(album);
+pub(super) fn fetch(conn: &mut Connection, key: &CoverKey, uri: &str) -> Result<Option<Cover>> {
+    let path = cache_path(key);
     if let Some(path) = &path
         && let Ok(image) = image::open(path)
         && image.width() == SIZE as u32
@@ -37,9 +37,15 @@ pub(super) fn fetch(conn: &mut Connection, album: &Album) -> Result<Option<Cover
         return Ok(Some(Cover::new(image.into_rgba8())));
     }
 
-    let uri = quote(album.cover_uri()).ok_or(Error::Argument("Invalid cover URI"))?;
-    let result = match conn.picture("albumart", &uri) {
-        Err(Error::Ack(ack)) if ack.no_exist() => conn.picture("readpicture", &uri),
+    let uri = quote(uri).ok_or(Error::Argument("Invalid cover URI"))?;
+    let (first, fallback) = match key {
+        CoverKey::Album(_) => ("albumart", "readpicture"),
+        // Loose singles can share a folder even when each has different art.
+        CoverKey::Song(_) => ("readpicture", "albumart"),
+    };
+    let result = match conn.picture(first, &uri) {
+        Err(Error::Ack(ack)) if ack.no_exist() => conn.picture(fallback, &uri),
+        Ok(bytes) if bytes.is_empty() => conn.picture(fallback, &uri),
         result => result,
     };
     let bytes = match result {
@@ -68,14 +74,24 @@ pub(super) fn fetch(conn: &mut Connection, album: &Album) -> Result<Option<Cover
     Ok(Some(Cover::new(image)))
 }
 
-fn cache_path(album: &Album) -> Option<PathBuf> {
+fn cache_path(key: &CoverKey) -> Option<PathBuf> {
     let base = directories::BaseDirs::new()?;
     let mut hasher = DefaultHasher::new();
-    album.key.hash(&mut hasher);
+    let prefix = match key {
+        // Keep existing album cache entries readable.
+        CoverKey::Album(album) => {
+            album.hash(&mut hasher);
+            ""
+        }
+        CoverKey::Song(file) => {
+            file.hash(&mut hasher);
+            "song-"
+        }
+    };
     Some(
         base.cache_dir()
             .join("music-cat/covers")
-            .join(format!("{:016x}.png", hasher.finish())),
+            .join(format!("{prefix}{:016x}.png", hasher.finish())),
     )
 }
 
@@ -95,4 +111,28 @@ fn average_color(image: &RgbaImage) -> [u8; 3] {
 fn computes_cover_average() {
     let image = RgbaImage::from_raw(2, 1, vec![255, 0, 100, 255, 1, 200, 200, 255]).unwrap();
     assert_eq!(average_color(&image), [128, 100, 150]);
+}
+
+#[cfg(test)]
+#[test]
+fn cover_keys_keep_album_cache_paths_and_separate_song_paths() {
+    let album = super::AlbumKey {
+        artist: "Artist".into(),
+        title: "Album".into(),
+        directory: "Artist/Album".into(),
+    };
+    let mut hasher = DefaultHasher::new();
+    album.hash(&mut hasher);
+    let old_path = directories::BaseDirs::new()
+        .unwrap()
+        .cache_dir()
+        .join("music-cat/covers")
+        .join(format!("{:016x}.png", hasher.finish()));
+    assert_eq!(cache_path(&CoverKey::Album(album)), Some(old_path.clone()));
+
+    let first = cache_path(&CoverKey::Song("loose/first.flac".into())).unwrap();
+    let second = cache_path(&CoverKey::Song("loose/second.flac".into())).unwrap();
+    assert_ne!(first, old_path);
+    assert_ne!(second, old_path);
+    assert_ne!(first, second);
 }
