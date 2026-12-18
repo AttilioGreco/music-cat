@@ -1,14 +1,15 @@
 use std::{
-    env, fs,
+    env, fs, io,
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use directories::ProjectDirs;
 use mcat_core::Library;
-use mcatd::OutputConfig;
+use mcatd::{Media, OutputConfig};
 use serde::Deserialize;
 use tokio::net::TcpListener;
 
@@ -23,6 +24,8 @@ struct Config {
     music_dir: PathBuf,
     #[serde(default = "default_bind")]
     bind: SocketAddr,
+    #[serde(default = "default_http_bind")]
+    http_bind: SocketAddr,
     db_path: Option<PathBuf>,
     #[serde(default)]
     output: OutputConfig,
@@ -30,6 +33,17 @@ struct Config {
 
 fn default_bind() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 6600))
+}
+
+// Speakers fetch tracks over the LAN, so unlike MPD this listens on all interfaces.
+fn default_http_bind() -> SocketAddr {
+    SocketAddr::from(([0, 0, 0, 0], 6680))
+}
+
+async fn bind_media(addr: SocketAddr) -> io::Result<(TcpListener, Arc<Media>)> {
+    let listener = TcpListener::bind(addr).await?;
+    let media = Media::new(listener.local_addr()?.port())?;
+    Ok((listener, Arc::new(media)))
 }
 
 fn expand_home(path: &Path) -> Result<PathBuf> {
@@ -70,6 +84,21 @@ async fn main() -> Result<()> {
     tracing::info!(address = %listener.local_addr()?, "MPD server listening");
     let library = Library::open(&db_path, &music_dir)
         .with_context(|| format!("opening {}", db_path.display()))?;
-    mcatd::serve(listener, library, db_path, music_dir, None, config.output).await?;
+    // MPD keeps working without the HTTP server, only speakers are lost.
+    let media = bind_media(config.http_bind)
+        .await
+        .inspect(|(listener, _)| tracing::info!(address = ?listener.local_addr(), "HTTP server listening"))
+        .inspect_err(|error| tracing::error!(%error, address = %config.http_bind, "cannot start HTTP server"))
+        .ok();
+    mcatd::serve(
+        listener,
+        library,
+        db_path,
+        music_dir,
+        None,
+        config.output,
+        media,
+    )
+    .await?;
     Ok(())
 }

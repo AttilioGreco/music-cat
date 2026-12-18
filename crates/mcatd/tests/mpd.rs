@@ -101,6 +101,7 @@ async fn mpd_clients_browse_and_control_the_queue() -> Result<()> {
             root,
             Some(SystemTime::now()),
             mcatd::OutputConfig::Null,
+            None,
         ));
         let mut first = Client::connect(addr).await?;
 
@@ -201,6 +202,7 @@ async fn null_output_advances_then_stops_and_consumes() -> Result<()> {
             root.to_owned(),
             Some(SystemTime::now()),
             mcatd::OutputConfig::Null,
+            None,
         ));
         let mut client = Client::connect(addr).await?;
 
@@ -246,6 +248,7 @@ async fn null_output_seeks_with_fractional_and_relative_seconds() -> Result<()> 
             root.to_owned(),
             Some(SystemTime::now()),
             mcatd::OutputConfig::Null,
+            None,
         ));
         let mut client = Client::connect(addr).await?;
 

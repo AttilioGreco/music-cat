@@ -26,8 +26,30 @@ justfile      # dev, test, lint, fmt, install
 - **Protocollo MPD** su TCP (`6600`) e socket unix: è l'unica API pubblica.
   ncmpcpp, mpc, client Android e la nostra GUI parlano questo.
   Funzioni extra (import, retag) come comandi aggiuntivi, come fa MPD con `sticker`.
-- **HTTP** (`6680`): serve i file della libreria (`/track/<id>`, `/cover/<id>`)
-  agli output che "tirano" l'audio, cioè Sonos.
+- **HTTP** (`6680`, `http_bind`, tutte le interfacce): serve i file della libreria
+  agli output che "tirano" l'audio, cioè Sonos. Vedi sotto.
+
+## HTTP
+
+`crates/mcatd/src/http.rs`, axum + `tower-http::ServeFile` (HEAD, Range e
+If-Modified-Since: Sonos fa seek con Range). Ascolta su tutta la LAN perché la
+cassa deve raggiungerlo, quindi l'unico controllo d'accesso è un token.
+
+- Token: 128 bit dal CSPRNG del sistema (`getrandom`), esadecimale, generato a
+  ogni avvio e tenuto solo in memoria (gli URL vengono rimandati alla cassa a
+  ogni play). Confronto a tempo costante (`subtle`).
+- Unica route: `GET|HEAD /{token}/track/{id}.{ext}`. Il path sul disco viene
+  sempre dal database tramite l'id numerico, mai dalla richiesta. `{ext}` è
+  cosmetica (Sonos riconosce il formato da lì) ma deve coincidere con quella del
+  brano. Token errato, id sconosciuto, estensione diversa, altri metodi e altri
+  path rispondono tutti 404, senza rivelare che la route esiste.
+- Il path canonico del file deve stare sotto la radice canonica della libreria:
+  un symlink che punta fuori viene rifiutato anche se la scansione lo segue.
+- Il lock dello stato globale è tenuto solo per la ricerca dell'id, non durante lo streaming.
+- Il token non viene mai loggato; le richieste sono a livello debug senza URI.
+- Se il bind fallisce, `mcatd` logga l'errore e continua senza HTTP (MPD funziona).
+- `Media::track_url(host, &track)` costruisce l'URL per la cassa; `host` è
+  l'indirizzo locale raggiungibile dalla cassa, da `local_ip_towards(peer)`.
 
 ## Output
 

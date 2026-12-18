@@ -26,6 +26,7 @@ use tokio::{
 };
 
 use crate::{
+    http::{self, Media},
     local::{CallbackGuard, LocalOutput, PlaybackSync},
     output::{NullOutput, Output, OutputEvent},
     player::Player,
@@ -118,7 +119,7 @@ struct State {
     last_scan: Option<SystemTime>,
 }
 
-struct Server {
+pub(crate) struct Server {
     state: Mutex<State>,
     transitions: Arc<Mutex<()>>,
     local: Option<Arc<PlaybackSync>>,
@@ -173,6 +174,12 @@ pub enum OutputConfig {
     Null,
 }
 
+impl Server {
+    pub(crate) fn track(&self, id: i64) -> Option<Track> {
+        self.state.lock().unwrap().library.track(id).ok().flatten()
+    }
+}
+
 pub async fn serve(
     listener: TcpListener,
     library: Library,
@@ -180,6 +187,7 @@ pub async fn serve(
     music_dir: PathBuf,
     last_scan: Option<SystemTime>,
     output_config: OutputConfig,
+    media: Option<(TcpListener, Arc<Media>)>,
 ) -> io::Result<()> {
     let (events, _) = broadcast::channel(64);
     let (output_tx, output_events) = mpsc::unbounded_channel();
@@ -215,6 +223,14 @@ pub async fn serve(
         db_path,
         music_dir,
         started: Instant::now(),
+    });
+    let _http = media.map(|(listener, media)| {
+        http::spawn(
+            listener,
+            media,
+            Arc::clone(&server),
+            server.music_dir.clone(),
+        )
     });
     if last_scan.is_none() {
         server.start_scan(false);
