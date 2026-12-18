@@ -66,7 +66,9 @@ riproduzione gapless. L'output gestisce pausa, ripresa, arresto, seek e volume.
 L'output invia gli eventi al player tramite un canale Tokio mpsc unbounded.
 `Started(id)` segnala che l'output è già passato al brano preparato,
 `Finished` che ha raggiunto la fine senza un successore e `Error` che il brano
-corrente non è riproducibile.
+corrente non è riproducibile. `Paused`, `Resumed` e `Stopped` segnalano
+cambiamenti rilevati sulla cassa Sonos, per esempio dall'app Sonos. Il player
+aggiorna lo stato e notifica il sottosistema MPD `player`.
 
 `LocalOutput` è il valore predefinito. Un thread decodifica l'audio con
 Symphonia, un altro possiede lo stream cpal e il callback legge da un buffer
@@ -88,7 +90,26 @@ tenendo conto di pause e seek. Si può selezionare con `output = "null"`.
 cpal copre già le tre piattaforme: il porting a mac/windows dell'audio è gratis.
 PipeWire nativo, HTTP stream alla `httpd`, ecc. sono altre impl dello stesso trait.
 
-Selezione output con i comandi MPD standard: `outputs`, `enableoutput`, `disableoutput`.
+All'avvio l'output locale ha ID 0 ed è attivo. Con il server HTTP disponibile,
+ogni cassa Sonos configurata in `sonos` o trovata via SSDP ha un output con il
+nome della stanza. La discovery dura circa due secondi e un errore lascia
+disponibile l'output locale.
+
+I comandi MPD `outputs`, `enableoutput`, `disableoutput` e `toggleoutput`
+gestiscono la selezione. Una sola uscita può essere attiva alla volta. Se si
+cambia uscita durante la riproduzione, il player ferma quella precedente e
+avvia il brano corrente dalla posizione raggiunta. Disabilitare l'unica
+uscita attiva ferma la riproduzione. Un cambio di uscita notifica `output`.
+
+`SonosOutput` accoda le richieste SOAP a un task Tokio. La cassa scarica
+l'URL HTTP del brano e riceve i metadati DIDL-Lite. Il task prepara il
+successivo con `SetNextAVTransportURI` per il gapless. Se la cassa rifiuta il
+comando, il task avvia il successivo quando rileva la fine del brano. Il
+polling di posizione e stato avviene ogni secondo durante la riproduzione
+e la pausa. `elapsed` interpola l'ultima posizione quando il brano è in
+riproduzione. Se un'altra sorgente prende il controllo, il task segnala
+l'arresto e interrompe il polling. Lo spegnimento del daemon termina il task
+senza inviare `Stop`.
 
 ## Player
 
@@ -120,7 +141,7 @@ Il codice specifico di piattaforma è poco e non merita un trait:
 | Tag | lofty |
 | DB | rusqlite |
 | HTTP | axum |
-| UPnP/SOAP Sonos | reqwest + quick-xml (SSDP a mano, è un UDP multicast) |
+| UPnP/SOAP Sonos | Hyper + quick-xml (SSDP via UDP multicast) |
 | GUI | eframe/egui |
 | Errori | thiserror (lib), anyhow (bin) |
 | Log | tracing |

@@ -153,7 +153,7 @@ impl HttpState {
     }
 }
 
-fn extension(path: &str) -> &str {
+pub(crate) fn extension(path: &str) -> &str {
     Path::new(path)
         .extension()
         .and_then(OsStr::to_str)

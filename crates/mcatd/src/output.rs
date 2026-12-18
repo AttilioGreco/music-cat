@@ -16,14 +16,19 @@ pub enum OutputEvent {
     Started(i64),
     /// Playback ended with no next track queued.
     Finished,
+    /// Playback was paused, resumed or stopped outside the daemon.
+    Paused,
+    Resumed,
+    Stopped,
     /// The current track could not be played.
     Error(String),
 }
 
 pub trait Output: Send {
     fn name(&self) -> &str;
-    /// Replace playback and start the track from zero.
-    fn play(&mut self, track: &Track) -> Result<()>;
+    fn set_active(&mut self, _active: bool) {}
+    /// Replace playback and start the track at the given position.
+    fn play(&mut self, track: &Track, start: Duration) -> Result<()>;
     /// Pre-queue a track for a gapless switch, or clear the pending track.
     fn set_next(&mut self, track: Option<&Track>) -> Result<()>;
     fn pause(&mut self) -> Result<()>;
@@ -32,6 +37,7 @@ pub trait Output: Send {
     fn seek(&mut self, pos: Duration) -> Result<()>;
     /// The position currently audible in the active track.
     fn elapsed(&self) -> Duration;
+    fn volume(&self) -> Option<u8>;
     fn set_volume(&mut self, percent: u8);
 }
 
@@ -125,9 +131,10 @@ impl Output for NullOutput {
         "null"
     }
 
-    fn play(&mut self, track: &Track) -> Result<()> {
+    fn play(&mut self, track: &Track, start: Duration) -> Result<()> {
         *self.clock.lock().unwrap() = Clock {
             duration: track.duration,
+            position: start.min(track.duration),
             since: Some(Instant::now()),
             ..Clock::default()
         };
@@ -175,6 +182,10 @@ impl Output for NullOutput {
 
     fn elapsed(&self) -> Duration {
         self.clock.lock().unwrap().elapsed()
+    }
+
+    fn volume(&self) -> Option<u8> {
+        None
     }
 
     fn set_volume(&mut self, _percent: u8) {}

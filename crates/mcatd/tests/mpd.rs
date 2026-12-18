@@ -139,7 +139,7 @@ async fn mpd_clients_browse_and_control_the_queue() -> Result<()> {
             first
                 .command("command_list_ok_begin\nping\ngetvol\ncommand_list_end\n")
                 .await?,
-            "list_OK\nvolume: 100\nlist_OK\nOK\n"
+            "list_OK\nlist_OK\nOK\n"
         );
         assert_eq!(
             first

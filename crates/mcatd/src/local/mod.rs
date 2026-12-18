@@ -120,6 +120,7 @@ pub(crate) struct LocalOutput {
     current: Option<Song>,
     next: Option<Song>,
     token: u64,
+    volume: u8,
     commands: Sender<Command>,
     decoder: Option<JoinHandle<()>>,
 }
@@ -156,6 +157,7 @@ impl LocalOutput {
             current: None,
             next: None,
             token: 0,
+            volume: 100,
             commands,
             decoder: Some(decoder),
         })
@@ -189,6 +191,11 @@ impl LocalOutput {
     }
 
     fn start(&mut self, song: Song, position: Duration, paused: bool) -> Result<()> {
+        let position = if song.track.duration.is_zero() {
+            position
+        } else {
+            position.min(song.track.duration)
+        };
         let generation = self.shared.generation.fetch_add(1, AcqRel) + 1;
         self.timeline = Arc::new(Timeline {
             generation,
@@ -222,10 +229,10 @@ impl Output for LocalOutput {
         "local"
     }
 
-    fn play(&mut self, track: &Track) -> Result<()> {
+    fn play(&mut self, track: &Track, start: Duration) -> Result<()> {
         self.next = None;
         let song = self.song(track);
-        self.start(song, Duration::ZERO, false)
+        self.start(song, start, false)
     }
 
     fn set_next(&mut self, track: Option<&Track>) -> Result<()> {
@@ -266,21 +273,21 @@ impl Output for LocalOutput {
     fn seek(&mut self, pos: Duration) -> Result<()> {
         self.promote();
         let song = self.current.clone().context("no track to seek")?;
-        let position = if song.track.duration.is_zero() {
-            pos
-        } else {
-            pos.min(song.track.duration)
-        };
-        self.start(song, position, self.shared.paused.load(Acquire))
+        self.start(song, pos, self.shared.paused.load(Acquire))
     }
 
     fn elapsed(&self) -> Duration {
         Duration::from_nanos(self.timeline.elapsed.load(Acquire))
     }
 
+    fn volume(&self) -> Option<u8> {
+        Some(self.volume)
+    }
+
     fn set_volume(&mut self, percent: u8) {
         // A squared gain gives finer control at low volumes.
-        let gain = (f32::from(percent.min(100)) / 100.0).powi(2);
+        self.volume = percent.min(100);
+        let gain = (f32::from(self.volume) / 100.0).powi(2);
         self.shared.volume.store(gain.to_bits(), Relaxed);
     }
 }

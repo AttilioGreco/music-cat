@@ -1,6 +1,6 @@
 use std::{
     env, fs, io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use directories::ProjectDirs;
 use mcat_core::Library;
-use mcatd::{Media, OutputConfig};
+use mcatd::{Media, OutputConfig, OutputsConfig};
 use serde::Deserialize;
 use tokio::net::TcpListener;
 
@@ -29,6 +29,7 @@ struct Config {
     db_path: Option<PathBuf>,
     #[serde(default)]
     output: OutputConfig,
+    sonos: Option<Vec<IpAddr>>,
 }
 
 fn default_bind() -> SocketAddr {
@@ -96,7 +97,7 @@ async fn main() -> Result<()> {
         db_path,
         music_dir,
         None,
-        config.output,
+        OutputsConfig::with_sonos(config.output, config.sonos),
         media,
     )
     .await?;

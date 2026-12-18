@@ -1,6 +1,7 @@
 music_dir = "~/Music"          # required
 # bind = "127.0.0.1:6600"
 # http_bind = "0.0.0.0:6680"  # serves tracks to Sonos; requests need a per-run secret token
+# sonos = ["192.168.1.50"]  # default: discover on the LAN
 # db_path = "/path/to/library.db"  # defaults to <data_dir>/library.db
 
 # output = "local"  # use "null" to simulate playback without a sound card

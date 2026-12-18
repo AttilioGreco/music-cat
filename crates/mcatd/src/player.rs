@@ -22,7 +22,7 @@ struct Song {
 }
 
 pub(crate) struct Player {
-    output: Box<dyn Output>,
+    output: Option<Box<dyn Output>>,
     queue: Vec<Song>,
     random_order: Vec<u32>,
     queued_next: Option<u32>,
@@ -31,7 +31,7 @@ pub(crate) struct Player {
     version: u64,
     current: Option<u32>,
     playback: Playback,
-    volume: u8,
+    paused_handoff: Option<Duration>,
     repeat: bool,
     random: bool,
     single: bool,
@@ -40,9 +40,9 @@ pub(crate) struct Player {
 
 impl Player {
     pub(crate) fn new(mut output: Box<dyn Output>) -> Self {
-        output.set_volume(100);
+        output.set_active(true);
         Self {
-            output,
+            output: Some(output),
             queue: Vec::new(),
             random_order: Vec::new(),
             queued_next: None,
@@ -51,7 +51,7 @@ impl Player {
             version: 0,
             current: None,
             playback: Playback::Stop,
-            volume: 100,
+            paused_handoff: None,
             repeat: false,
             random: false,
             single: false,
@@ -59,8 +59,62 @@ impl Player {
         }
     }
 
-    pub(crate) fn output_name(&self) -> &str {
-        self.output.name()
+    pub(crate) fn switch_output(
+        &mut self,
+        output: &mut Option<Box<dyn Output>>,
+        events: &broadcast::Sender<&'static str>,
+    ) -> Result<()> {
+        std::mem::swap(&mut self.output, output);
+        if let Some(old) = output.as_mut() {
+            old.set_active(false);
+        }
+        if let Some(new) = self.output.as_mut() {
+            new.set_active(true);
+        }
+        let result = (|| {
+            if self.playback == Playback::Stop {
+                return Ok(());
+            }
+            let elapsed = match (self.paused_handoff, output.as_mut()) {
+                (Some(elapsed), _) => elapsed,
+                (None, Some(old)) => {
+                    let elapsed = old.elapsed();
+                    old.stop()?;
+                    elapsed
+                }
+                (None, None) => Duration::ZERO,
+            };
+            let pos = self.current_pos().ok_or(Error::MISSING_SONG)?;
+            // `mpc enable only N` disables the active output before enabling N:
+            // keep song, position and play state for whichever output comes next.
+            let Some(new) = &mut self.output else {
+                self.paused_handoff = Some(elapsed);
+                return Ok(());
+            };
+            if self.playback == Playback::Pause {
+                self.paused_handoff = Some(elapsed);
+            } else {
+                self.paused_handoff = None;
+                new.play(&self.queue[pos].track, elapsed)?;
+            }
+            self.set_next()
+        })();
+        if result.is_err() {
+            let _ = self.stop(self.current, events);
+        }
+        result
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.paused_handoff.unwrap_or_else(|| {
+            self.output
+                .as_ref()
+                .map_or(Duration::ZERO, |out| out.elapsed())
+        })
+    }
+
+    fn volume(&self) -> Option<u8> {
+        self.output.as_ref().and_then(|output| output.volume())
     }
 
     pub(crate) fn add(
@@ -164,7 +218,11 @@ impl Player {
             Some(next)
         });
         let song = next.map(|pos| &self.queue[pos]);
-        self.output.set_next(song.map(|song| &song.track))?;
+        if self.paused_handoff.is_none()
+            && let Some(output) = &mut self.output
+        {
+            output.set_next(song.map(|song| &song.track))?;
+        }
         self.queued_next = song.map(|song| song.id);
         Ok(())
     }
@@ -191,6 +249,9 @@ impl Player {
     ) {
         self.current = current;
         self.playback = playback;
+        if playback != Playback::Pause {
+            self.paused_handoff = None;
+        }
         let _ = events.send("player");
     }
 
@@ -201,7 +262,10 @@ impl Player {
         events: &broadcast::Sender<&'static str>,
     ) -> Result<()> {
         let song = self.queue.get(pos).ok_or(Error::MISSING_SONG)?;
-        self.output.play(&song.track)?;
+        self.output
+            .as_mut()
+            .ok_or(Error::NO_OUTPUT)?
+            .play(&song.track, Duration::ZERO)?;
         if selected {
             self.errors = 0;
             if self.random {
@@ -227,12 +291,22 @@ impl Player {
     fn pause(&mut self, pause: bool, events: &broadcast::Sender<&'static str>) -> Result<()> {
         match (self.playback, pause) {
             (Playback::Play, true) => {
-                self.output.pause()?;
+                self.output.as_mut().ok_or(Error::NO_OUTPUT)?.pause()?;
                 self.set_playback(self.current, Playback::Pause, events);
             }
             (Playback::Pause, false) => {
-                self.output.resume()?;
+                let handoff = self.paused_handoff;
+                let pos = self.playing_pos()?;
+                let output = self.output.as_mut().ok_or(Error::NO_OUTPUT)?;
+                if let Some(elapsed) = handoff {
+                    output.play(&self.queue[pos].track, elapsed)?;
+                } else {
+                    output.resume()?;
+                }
                 self.set_playback(self.current, Playback::Play, events);
+                if handoff.is_some() {
+                    self.set_next()?;
+                }
             }
             _ => {}
         }
@@ -244,7 +318,9 @@ impl Player {
         current: Option<u32>,
         events: &broadcast::Sender<&'static str>,
     ) -> Result<()> {
-        self.output.stop()?;
+        if let Some(output) = &mut self.output {
+            output.stop()?;
+        }
         self.set_playback(current, Playback::Stop, events);
         self.set_next()
     }
@@ -273,7 +349,7 @@ impl Player {
         }
         match next_id {
             Some(id) if started => {
-                self.set_playback(Some(id), Playback::Play, events);
+                self.set_playback(Some(id), self.playback, events);
                 self.set_next()
             }
             Some(id) => self.play(self.pos_of(id)?, false, events),
@@ -294,14 +370,13 @@ impl Player {
         };
         let result = match event {
             OutputEvent::Started(id) => {
-                let Some(next) = self.queued_next.and_then(|id| self.pos_of(id).ok()) else {
-                    return;
-                };
-                if self.queue[next].track.id != id {
-                    return;
-                }
+                let next = self
+                    .queued_next
+                    .and_then(|id| self.pos_of(id).ok())
+                    .filter(|&next| self.queue[next].track.id == id)
+                    .or_else(|| self.queue.iter().position(|song| song.track.id == id));
                 self.errors = 0;
-                self.complete(pos, Some(next), true, events)
+                self.complete(pos, next, true, events)
             }
             OutputEvent::Finished => {
                 self.errors = 0;
@@ -310,6 +385,20 @@ impl Player {
                     .and_then(|id| self.pos_of(id).ok())
                     .or_else(|| self.repeat.then(|| self.next_pos(pos, true)).flatten());
                 self.complete(pos, next, false, events)
+            }
+            OutputEvent::Paused | OutputEvent::Resumed | OutputEvent::Stopped => {
+                let playback = match event {
+                    OutputEvent::Paused => Playback::Pause,
+                    OutputEvent::Resumed => Playback::Play,
+                    _ => Playback::Stop,
+                };
+                if playback == Playback::Stop {
+                    self.queued_next = None;
+                }
+                if playback != self.playback {
+                    self.set_playback(self.current, playback, events);
+                }
+                Ok(())
             }
             OutputEvent::Error(error) => {
                 tracing::warn!(%error, "Playback failed");
@@ -335,7 +424,7 @@ impl Player {
         let _ = write!(
             out,
             "volume: {}\nrepeat: {}\nrandom: {}\nsingle: {}\nconsume: {}\nplaylist: {}\nplaylistlength: {}\nstate: {state}\n",
-            self.volume,
+            self.volume().map_or(-1, i16::from),
             u8::from(self.repeat),
             u8::from(self.random),
             u8::from(self.single),
@@ -347,7 +436,7 @@ impl Player {
             let Song { id, track } = &self.queue[pos];
             let _ = write!(out, "song: {pos}\nsongid: {id}\n");
             if self.playback != Playback::Stop {
-                let elapsed = self.output.elapsed();
+                let elapsed = self.elapsed();
                 let _ = write!(
                     out,
                     "elapsed: {:.3}\ntime: {}:{}\nduration: {:.3}\n",
@@ -544,7 +633,7 @@ impl Player {
                     return Err(Error::arg("invalid seek time"));
                 }
                 if command == "seekcur" && seconds.starts_with(['+', '-']) {
-                    target += self.output.elapsed().as_secs_f64();
+                    target += self.elapsed().as_secs_f64();
                     target = target.max(0.0);
                 }
                 let target = Duration::try_from_secs_f64(target)
@@ -552,24 +641,40 @@ impl Player {
                 if self.playback == Playback::Stop || self.current_pos() != Some(pos) {
                     self.play(pos, true, events)?;
                 }
-                self.output.seek(target)?;
+                if let Some(elapsed) = &mut self.paused_handoff {
+                    let duration = self.queue[pos].track.duration;
+                    *elapsed = if duration.is_zero() {
+                        target
+                    } else {
+                        target.min(duration)
+                    };
+                } else {
+                    self.output.as_mut().ok_or(Error::NO_OUTPUT)?.seek(target)?;
+                }
                 let _ = events.send("player");
                 self.set_next()?;
             }
             "getvol" => {
-                let _ = writeln!(out, "volume: {}", self.volume);
+                if let Some(volume) = self.volume() {
+                    let _ = writeln!(out, "volume: {volume}");
+                }
             }
             "setvol" | "volume" => {
                 let value: i32 = number(&args[0])?;
-                self.volume = if command == "setvol" {
+                let volume = if command == "setvol" {
                     if !(0..=100).contains(&value) {
                         return Err(Error::arg("volume must be between 0 and 100"));
                     }
                     value as u8
                 } else {
-                    i32::from(self.volume).saturating_add(value).clamp(0, 100) as u8
+                    let Some(volume) = self.volume() else {
+                        return Ok(());
+                    };
+                    i32::from(volume).saturating_add(value).clamp(0, 100) as u8
                 };
-                self.output.set_volume(self.volume);
+                if let Some(output) = &mut self.output {
+                    output.set_volume(volume);
+                }
                 let _ = events.send("mixer");
             }
             "repeat" | "random" | "single" | "consume" | "crossfade" => {
@@ -635,6 +740,67 @@ fn parse_range(arg: &str, len: usize) -> Result<Range<usize>> {
 mod tests {
     use super::*;
 
+    struct Mixer(u8);
+
+    impl Output for Mixer {
+        fn name(&self) -> &str {
+            "test mixer"
+        }
+
+        fn play(&mut self, _: &Track, _: Duration) -> anyhow::Result<()> {
+            unreachable!()
+        }
+
+        fn set_next(&mut self, _: Option<&Track>) -> anyhow::Result<()> {
+            unreachable!()
+        }
+
+        fn pause(&mut self) -> anyhow::Result<()> {
+            unreachable!()
+        }
+
+        fn resume(&mut self) -> anyhow::Result<()> {
+            unreachable!()
+        }
+
+        fn stop(&mut self) -> anyhow::Result<()> {
+            unreachable!()
+        }
+
+        fn seek(&mut self, _: Duration) -> anyhow::Result<()> {
+            unreachable!()
+        }
+
+        fn elapsed(&self) -> Duration {
+            unreachable!()
+        }
+
+        fn volume(&self) -> Option<u8> {
+            Some(self.0)
+        }
+
+        fn set_volume(&mut self, percent: u8) {
+            self.0 = percent;
+        }
+    }
+
+    fn track(duration: Duration) -> Track {
+        Track {
+            id: 7,
+            path: "track.wav".into(),
+            mtime: 0,
+            title: None,
+            artist: None,
+            album: None,
+            album_artist: None,
+            genre: None,
+            date: None,
+            track_no: None,
+            disc_no: None,
+            duration,
+        }
+    }
+
     #[tokio::test]
     async fn null_output_consumes_duplicate_tracks_by_queue_id() {
         use std::sync::{Arc, Mutex};
@@ -647,20 +813,7 @@ mod tests {
         let output = NullOutput::new(tx, Arc::clone(&transitions));
         let mut player = Player::new(Box::new(output));
         let (events, _) = broadcast::channel(8);
-        let track = Track {
-            id: 7,
-            path: "track.wav".into(),
-            mtime: 0,
-            title: None,
-            artist: None,
-            album: None,
-            album_artist: None,
-            genre: None,
-            date: None,
-            track_no: None,
-            disc_no: None,
-            duration: Duration::from_millis(100),
-        };
+        let track = track(Duration::from_millis(100));
         {
             let _transition = transitions.lock().unwrap();
             player
@@ -672,7 +825,7 @@ mod tests {
             player
                 .command("seekcur", &["0.09".into()], &mut String::new(), &events)
                 .unwrap();
-            assert_eq!(player.output.elapsed(), Duration::from_millis(90));
+            assert_eq!(player.elapsed(), Duration::from_millis(90));
             player.pause(false, &events).unwrap();
         }
 
@@ -686,6 +839,106 @@ mod tests {
             assert_eq!(player.current, current);
         }
         assert!(player.queue.is_empty());
+        assert!(player.playback == Playback::Stop);
+    }
+
+    #[tokio::test]
+    async fn switch_output_preserves_paused_track_and_position() {
+        use crate::output::NullOutput;
+        use tokio::sync::mpsc;
+
+        let (tx, _) = mpsc::unbounded_channel();
+        let mut player = Player::new(Box::new(NullOutput::new(tx.clone(), Default::default())));
+        let mut other: Option<Box<dyn Output>> =
+            Some(Box::new(NullOutput::new(tx, Default::default())));
+        let (events, _) = broadcast::channel(8);
+
+        player
+            .add(vec![track(Duration::from_secs(60))], None, &events)
+            .unwrap();
+        player.play(0, true, &events).unwrap();
+        player.pause(true, &events).unwrap();
+        let position = Duration::from_secs(23);
+        player.output.as_mut().unwrap().seek(position).unwrap();
+
+        player.switch_output(&mut other, &events).unwrap();
+        assert_eq!(player.current, Some(1));
+        assert!(player.playback == Playback::Pause);
+        assert_eq!(player.elapsed(), position);
+        assert_eq!(player.output.as_ref().unwrap().elapsed(), Duration::ZERO);
+        assert_eq!(other.unwrap().elapsed(), Duration::ZERO);
+
+        player.pause(false, &events).unwrap();
+        assert!(player.playback == Playback::Play);
+        assert!(player.elapsed() >= position);
+        player.pause(true, &events).unwrap();
+
+        // No active output in between, like `mpc enable only`: nothing is lost.
+        player.pause(false, &events).unwrap();
+        let mut disabled = None;
+        player.switch_output(&mut disabled, &events).unwrap();
+        assert!(player.playback == Playback::Play);
+        assert_eq!(player.current, Some(1));
+        let parked = player.elapsed();
+        assert!(parked >= position);
+        player.switch_output(&mut disabled, &events).unwrap();
+        assert!(player.playback == Playback::Play);
+        assert!(player.output.as_ref().unwrap().elapsed() >= parked);
+    }
+
+    #[test]
+    fn volume_follows_active_output_without_writing_on_switch() {
+        let mut player = Player::new(Box::new(Mixer(37)));
+        let mut other: Option<Box<dyn Output>> = Some(Box::new(Mixer(21)));
+        let (events, _) = broadcast::channel(8);
+        let mut out = String::new();
+
+        player.status(&mut out);
+        assert!(out.starts_with("volume: 37\n"));
+        player
+            .command("setvol", &["55".into()], &mut out, &events)
+            .unwrap();
+        player.switch_output(&mut other, &events).unwrap();
+        out.clear();
+        player.command("getvol", &[], &mut out, &events).unwrap();
+        assert_eq!(out, "volume: 21\n");
+        player
+            .command("volume", &["-3".into()], &mut out, &events)
+            .unwrap();
+        player.switch_output(&mut other, &events).unwrap();
+        assert_eq!(player.volume(), Some(55));
+        assert_eq!(other.unwrap().volume(), Some(18));
+    }
+
+    #[tokio::test]
+    async fn started_while_paused_accepts_unexpected_track_without_resuming() {
+        use crate::output::NullOutput;
+        use tokio::sync::mpsc;
+
+        let (tx, _) = mpsc::unbounded_channel();
+        let mut player = Player::new(Box::new(NullOutput::new(tx, Default::default())));
+        let (events, _) = broadcast::channel(8);
+        let first = track(Duration::from_secs(60));
+        let next = Track {
+            id: 8,
+            ..first.clone()
+        };
+        let old_next = Track {
+            id: 9,
+            ..first.clone()
+        };
+        player
+            .add(vec![first, next, old_next], None, &events)
+            .unwrap();
+        player.play(0, true, &events).unwrap();
+        player.pause(true, &events).unwrap();
+        assert_eq!(player.queued_next, Some(2));
+
+        player.output_event(OutputEvent::Started(9), &events);
+        assert_eq!(player.current, Some(3));
+        assert!(player.playback == Playback::Pause);
+
+        player.output_event(OutputEvent::Started(10), &events);
         assert!(player.playback == Playback::Stop);
     }
 

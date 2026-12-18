@@ -4,6 +4,7 @@ use std::{
     fmt::Write as _,
     future::poll_fn,
     io,
+    net::IpAddr,
     path::PathBuf,
     str::FromStr,
     sync::{
@@ -30,6 +31,7 @@ use crate::{
     local::{CallbackGuard, LocalOutput, PlaybackSync},
     output::{NullOutput, Output, OutputEvent},
     player::Player,
+    sonos,
 };
 
 const MANY: usize = usize::MAX;
@@ -115,8 +117,16 @@ const SUBSYSTEMS: [&str; 7] = [
 struct State {
     library: Library,
     player: Player,
-    output_events: mpsc::UnboundedReceiver<OutputEvent>,
+    outputs: Vec<OutputSlot>,
+    active_output: Option<usize>,
     last_scan: Option<SystemTime>,
+}
+
+struct OutputSlot {
+    name: String,
+    plugin: String,
+    inactive: Option<Box<dyn Output>>,
+    events: mpsc::UnboundedReceiver<OutputEvent>,
 }
 
 pub(crate) struct Server {
@@ -138,6 +148,7 @@ pub(crate) type Result<T> = std::result::Result<T, Error>;
 impl Error {
     pub(crate) const UNKNOWN: Self = Self(5, "unknown command");
     pub(crate) const NOT_PLAYING: Self = Self(55, "Not playing");
+    pub(crate) const NO_OUTPUT: Self = Self(52, "No audio output enabled");
     pub(crate) const MISSING_SONG: Self = Self(50, "no such song");
 
     pub(crate) fn arg(message: &'static str) -> Self {
@@ -174,6 +185,29 @@ pub enum OutputConfig {
     Null,
 }
 
+pub struct OutputsConfig {
+    local: OutputConfig,
+    sonos: Option<Vec<IpAddr>>,
+}
+
+impl OutputsConfig {
+    pub fn with_sonos(local: OutputConfig, addresses: Option<Vec<IpAddr>>) -> Self {
+        Self {
+            local,
+            sonos: addresses,
+        }
+    }
+}
+
+impl From<OutputConfig> for OutputsConfig {
+    fn from(local: OutputConfig) -> Self {
+        Self {
+            local,
+            sonos: Some(Vec::new()),
+        }
+    }
+}
+
 impl Server {
     pub(crate) fn track(&self, id: i64) -> Option<Track> {
         self.state.lock().unwrap().library.track(id).ok().flatten()
@@ -186,12 +220,13 @@ pub async fn serve(
     db_path: PathBuf,
     music_dir: PathBuf,
     last_scan: Option<SystemTime>,
-    output_config: OutputConfig,
+    output_config: impl Into<OutputsConfig>,
     media: Option<(TcpListener, Arc<Media>)>,
 ) -> io::Result<()> {
+    let output_config = output_config.into();
     let (events, _) = broadcast::channel(64);
     let (output_tx, output_events) = mpsc::unbounded_channel();
-    let local_output = match output_config {
+    let local_output = match output_config.local {
         OutputConfig::Local => match LocalOutput::new(music_dir.clone(), output_tx.clone()) {
             Ok(output) => Some(output),
             Err(error) => {
@@ -209,11 +244,43 @@ pub async fn serve(
         Some(output) => Box::new(output),
         None => Box::new(NullOutput::new(output_tx, Arc::clone(&transitions))),
     };
+    let mut outputs = vec![OutputSlot {
+        name: output.name().to_owned(),
+        plugin: output.name().to_owned(),
+        inactive: None,
+        events: output_events,
+    }];
+    if output_config
+        .sonos
+        .as_ref()
+        .is_none_or(|addresses| !addresses.is_empty())
+    {
+        if let Some((_, media)) = &media {
+            for speaker in sonos::speakers(output_config.sonos).await {
+                let (tx, rx) = mpsc::unbounded_channel();
+                let output = sonos::SonosOutput::new(
+                    speaker,
+                    Arc::clone(media),
+                    tx,
+                    Arc::clone(&transitions),
+                );
+                outputs.push(OutputSlot {
+                    name: output.name().to_owned(),
+                    plugin: "sonos".to_owned(),
+                    inactive: Some(Box::new(output)),
+                    events: rx,
+                });
+            }
+        } else {
+            tracing::warn!("Sonos outputs require the HTTP media server");
+        }
+    }
     let server = Arc::new(Server {
         state: Mutex::new(State {
             library,
             player: Player::new(output),
-            output_events,
+            outputs,
+            active_output: Some(0),
             last_scan,
         }),
         transitions,
@@ -242,15 +309,18 @@ pub async fn serve(
         };
         let _transition = server.transitions.lock().unwrap();
         let mut state = server.state.lock().unwrap();
-        match state.output_events.poll_recv(cx) {
-            Poll::Ready(Some(event)) => {
-                state.player.output_event(event, &server.events);
+        let active = state.active_output;
+        for (id, slot) in state.outputs.iter_mut().enumerate() {
+            if let Poll::Ready(Some(event)) = slot.events.poll_recv(cx) {
+                if active == Some(id) {
+                    state.player.output_event(event, &server.events);
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
                 cx.waker().wake_by_ref();
-                Poll::Pending
             }
-            Poll::Ready(None) => Poll::Ready(()),
-            Poll::Pending => Poll::Pending,
         }
+        Poll::Pending
     }));
     loop {
         let (socket, peer) = listener.accept().await?;
@@ -459,8 +529,13 @@ pub(crate) fn number<T: FromStr>(arg: &str) -> Result<T> {
 
 impl Server {
     fn sync_output(&self, state: &mut State) -> Option<CallbackGuard<'_>> {
-        let callback = self.local.as_ref().map(|local| local.lock_and_flush());
-        while let Ok(event) = state.output_events.try_recv() {
+        let id = state.active_output?;
+        let callback = self
+            .local
+            .as_ref()
+            .filter(|_| id == 0)
+            .map(|local| local.lock_and_flush());
+        while let Ok(event) = state.outputs[id].events.try_recv() {
             state.player.output_event(event, &self.events);
         }
         callback
@@ -502,17 +577,43 @@ impl Server {
             "tagtypes" if matches!(uri, "clear" | "all" | "enable" | "disable") => {}
             "tagtypes" => return Err(Error::arg("unknown tagtypes operation")),
             "outputs" => {
-                let name = state.player.output_name();
-                let _ = write!(
-                    out,
-                    "outputid: 0\noutputname: {name}\nplugin: {name}\noutputenabled: 1\n"
-                );
+                for (id, slot) in state.outputs.iter().enumerate() {
+                    let OutputSlot { name, plugin, .. } = slot;
+                    let enabled = u8::from(state.active_output == Some(id));
+                    let _ = write!(
+                        out,
+                        "outputid: {id}\noutputname: {name}\nplugin: {plugin}\noutputenabled: {enabled}\n"
+                    );
+                }
             }
             "enableoutput" | "disableoutput" | "toggleoutput" => {
-                if number::<u32>(uri)? != 0 {
+                let id = number::<usize>(uri)?;
+                if id >= state.outputs.len() {
                     return Err(Error(50, "no such output"));
                 }
-                let _ = self.events.send("output");
+                let active = state.active_output;
+                let next = match command {
+                    "disableoutput" if active != Some(id) => active,
+                    "disableoutput" => None,
+                    "toggleoutput" if active == Some(id) => None,
+                    _ => Some(id),
+                };
+                if active != next {
+                    let _callback = self.sync_output(&mut state);
+                    // MPD can enable multiple outputs. Ours would play out of sync.
+                    let mut output = next.and_then(|id| {
+                        let slot = &mut state.outputs[id];
+                        while slot.events.try_recv().is_ok() {}
+                        slot.inactive.take()
+                    });
+                    let result = state.player.switch_output(&mut output, &self.events);
+                    if let Some(id) = active {
+                        state.outputs[id].inactive = output;
+                    }
+                    state.active_output = next;
+                    let _ = self.events.send("output");
+                    result?;
+                }
             }
             "replay_gain_status" => out.push_str("replay_gain_mode: off\n"),
             "status" => {
