@@ -298,6 +298,65 @@ async fn start_mpd_with_playlists(
 }
 
 #[tokio::test]
+async fn mpd_clients_add_filter_matches_to_the_queue() -> Result<()> {
+    timeout(Duration::from_secs(5), async {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("music");
+        fs::create_dir(&root)?;
+        for path in ["A-one.wav", "A-two.wav", "B-three.wav"] {
+            write_wav(&root.join(path), 80_000)?;
+        }
+        let (addr, server) =
+            start_mpd_with_playlists(temp.path(), &root, &temp.path().join("playlists")).await?;
+        let mut client = Client::connect(addr).await?;
+
+        let commands = client.command("commands\n").await?;
+        for command in ["findadd", "searchadd"] {
+            assert!(
+                commands
+                    .lines()
+                    .any(|line| line == format!("command: {command}"))
+            );
+            for args in ["", " position 0"] {
+                let response = client.command(&format!("{command}{args}\n")).await?;
+                assert!(response.starts_with(&format!("ACK [2@0] {{{command}}} ")));
+            }
+        }
+
+        assert_eq!(client.command("findadd file B-three.wav\n").await?, "OK\n");
+        let status = client.command("status\n").await?;
+        let queue = client.command("playlistinfo\n").await?;
+        for command in [
+            "findadd file A-\n",
+            "findadd file b-three.wav\n",
+            "searchadd file missing position 99\n",
+        ] {
+            assert_eq!(client.command(command).await?, "OK\n");
+        }
+        assert_eq!(client.command("status\n").await?, status);
+        assert_eq!(client.command("playlistinfo\n").await?, queue);
+        assert_eq!(
+            client
+                .command("command_list_ok_begin\nsearchadd file a- position 0\ncommand_list_end\n")
+                .await?,
+            "list_OK\nOK\n"
+        );
+        let queue = client.command("playlistinfo\n").await?;
+        assert_eq!(
+            queue
+                .lines()
+                .filter_map(|line| line.strip_prefix("file: "))
+                .collect::<Vec<_>>(),
+            ["A-one.wav", "A-two.wav", "B-three.wav"]
+        );
+
+        server.abort();
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn mpd_stored_playlists_round_trip() -> Result<()> {
     timeout(Duration::from_secs(5), async {
         let temp = tempfile::tempdir()?;

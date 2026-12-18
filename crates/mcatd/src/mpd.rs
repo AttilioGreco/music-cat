@@ -61,6 +61,7 @@ const COMMANDS: &[(&str, usize, usize)] = &[
     ("disableoutput", 1, 1),
     ("enableoutput", 1, 1),
     ("find", 1, MANY),
+    ("findadd", 1, MANY),
     ("getvol", 0, 0),
     ("idle", 0, MANY),
     ("list", 1, MANY),
@@ -104,6 +105,7 @@ const COMMANDS: &[(&str, usize, usize)] = &[
     ("rm", 1, 1),
     ("save", 1, 2),
     ("search", 1, MANY),
+    ("searchadd", 1, MANY),
     ("seek", 2, 2),
     ("seekcur", 1, 1),
     ("seekid", 2, 2),
@@ -902,11 +904,28 @@ impl Server {
                 }
             }
             "lsinfo" | "listall" | "listallinfo" => browse(&state.library, command, uri, out)?,
-            "find" | "search" | "count" => {
-                let search = command == "search";
+            "find" | "search" | "count" | "findadd" | "searchadd" => {
+                let search = matches!(command, "search" | "searchadd");
+                let add = matches!(command, "findadd" | "searchadd");
+                let (args, pos) = match args {
+                    [filters @ .., keyword, pos]
+                        if add && keyword.eq_ignore_ascii_case("position") =>
+                    {
+                        if filters.is_empty() {
+                            return Err(Error::arg("expected a filter"));
+                        }
+                        (filters, Some(number(pos)?))
+                    }
+                    _ => (args, None),
+                };
                 let filters = filters(args, search)?;
                 let tracks = filtered_tracks(&state.library, &filters, search)?;
-                if command == "count" {
+                if add {
+                    if !tracks.is_empty() {
+                        let _callback = self.sync_output(&mut state);
+                        state.player.add(tracks, pos, &self.events)?;
+                    }
+                } else if command == "count" {
                     let duration: Duration = tracks.iter().map(|track| track.duration).sum();
                     let _ = write!(
                         out,
