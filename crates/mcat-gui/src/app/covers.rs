@@ -3,8 +3,8 @@ use std::{
     hash::Hash,
 };
 
+use crate::theme::icons as icon;
 use eframe::egui::{self, Align2, Color32, Ui, Vec2, Widget};
-use egui_phosphor::regular as icon;
 
 use crate::{
     mpd::{AlbumKey, COVER_PIXELS, Cover},

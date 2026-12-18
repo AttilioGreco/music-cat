@@ -76,8 +76,35 @@ pub const DIVIDER: Stroke = Stroke {
     width: 1.0,
     color: ELEVATED,
 };
+pub const BARS_SIZE: f32 = 16.0;
+pub const BARS_CYCLE_SECONDS: f64 = 1.2;
 pub const MOTION_SECONDS: f32 = 0.15;
-const ICON_FAMILY: &str = "Phosphor Regular";
+const ICON_FAMILY: &str = "Lucide";
+
+/// Codepoints from lucide-static's `font/info.json`.
+pub mod icons {
+    pub const ARROW_LEFT: &str = "\u{e048}";
+    pub const HOUSE: &str = "\u{e0f5}";
+    pub const LIST_PLUS: &str = "\u{e23f}";
+    pub const SEARCH: &str = "\u{e151}";
+    pub const MICROPHONE: &str = "\u{e349}";
+    pub const MUSIC_NOTE: &str = "\u{e122}";
+    pub const PLAYLIST: &str = "\u{e2e0}";
+    pub const PAUSE: &str = "\u{e12e}";
+    pub const PLAY: &str = "\u{e13c}";
+    pub const PLUG: &str = "\u{e37f}";
+    pub const PLUS: &str = "\u{e13d}";
+    pub const QUEUE: &str = "\u{e106}";
+    pub const REPEAT: &str = "\u{e146}";
+    pub const SHUFFLE: &str = "\u{e15e}";
+    pub const SKIP_BACK: &str = "\u{e15f}";
+    pub const SKIP_FORWARD: &str = "\u{e160}";
+    pub const SPEAKER: &str = "\u{e166}";
+    pub const VOLUME: &str = "\u{e1ab}";
+    pub const VOLUME_OFF: &str = "\u{e1ac}";
+    pub const VINYL: &str = "\u{e494}";
+    pub const X: &str = "\u{e1b2}";
+}
 
 pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
@@ -121,12 +148,14 @@ pub fn apply(ctx: &egui::Context) {
     });
 
     let mut fonts = egui::FontDefinitions::default();
-    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
-    // Inter also maps private-use code points, including Phosphor's house.
-    fonts.families.insert(
-        FontFamily::Name(ICON_FAMILY.into()),
-        vec!["phosphor".into()],
+    fonts.font_data.insert(
+        "lucide".into(),
+        egui::FontData::from_static(include_bytes!("../assets/fonts/lucide.ttf")).into(),
     );
+    // A dedicated family: Inter also maps private-use code points.
+    fonts
+        .families
+        .insert(FontFamily::Name(ICON_FAMILY.into()), vec!["lucide".into()]);
     #[cfg(inter_fonts)]
     install_inter(&mut fonts);
     ctx.set_fonts(fonts);

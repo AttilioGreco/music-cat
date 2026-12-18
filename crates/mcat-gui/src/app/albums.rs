@@ -1,13 +1,13 @@
+use crate::theme::icons as icon;
 use chrono::Timelike;
 use eframe::egui::{
     self, Align, Align2, Button, Color32, Layout, Rect, RichText, Sense, Ui, UiBuilder, Vec2,
     Widget, pos2, vec2,
 };
-use egui_phosphor::regular as icon;
 
-use super::{App, IconButton, PlayButton, View, covers::CoverImage, format_time};
+use super::{App, IconButton, NowPlayingBars, PlayButton, View, covers::CoverImage, format_time};
 use crate::{
-    mpd::{Action, Album, AlbumKey, AlbumQueue, Track},
+    mpd::{Action, Album, AlbumKey, AlbumQueue, Playback, Track},
     theme,
 };
 
@@ -296,6 +296,7 @@ impl App {
                             track,
                             index,
                             current,
+                            playing: self.model.status.state == Playback::Playing,
                         });
                         if self.model.connected
                             && (row.double_clicked()
@@ -333,10 +334,10 @@ fn album_credit(album: &Album, separator: &str) -> String {
         album.year.as_str(),
         album.hint.as_str(),
     ]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(separator)
+    .into_iter()
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join(separator)
 }
 
 fn gradient(ui: &Ui, rect: Rect, top: Color32) {
@@ -366,6 +367,7 @@ struct TrackRow<'a> {
     track: &'a Track,
     index: usize,
     current: bool,
+    playing: bool,
 }
 
 impl Widget for TrackRow<'_> {
@@ -381,20 +383,20 @@ impl Widget for TrackRow<'_> {
             };
             egui::WidgetInfo::labeled(egui::Role::Button, true, label)
         });
-        let painter = ui.painter();
+        let painter = ui.painter().clone();
         if response.hovered() || response.has_focus() {
             painter.rect_filled(rect, theme::CARD, theme::ELEVATED);
         }
         let [number, title, duration] = track_columns(rect);
         let font = egui::FontId::proportional(theme::SMALL_FONT_SIZE);
         if self.current {
-            painter.text(
+            let mut bars = ui.new_child(UiBuilder::new().max_rect(Rect::from_center_size(
                 number.center(),
-                Align2::CENTER_CENTER,
-                icon::WAVEFORM,
-                theme::icon_font(theme::CONTROL_ICON_SIZE),
-                theme::ACCENT,
-            );
+                Vec2::splat(theme::BARS_SIZE),
+            )));
+            bars.add(NowPlayingBars {
+                playing: self.playing,
+            });
         } else {
             painter.text(
                 number.center(),

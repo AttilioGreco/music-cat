@@ -24,6 +24,8 @@ pub use protocol::{Output, Playback, Song, Status};
 const TIMEOUT: Duration = Duration::from_secs(2);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const DISCOVER_COMMAND: &str = "mcat_discover";
+// The daemon abandons a stuck cover read after 10 s; waiting less would drop the connection.
+const COVER_TIMEOUT: Duration = Duration::from_secs(12);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 const FIRST_RETRY: Duration = Duration::from_millis(250);
 const MAX_RETRY: Duration = Duration::from_secs(5);
@@ -402,13 +404,21 @@ impl Action {
                 return queue_album(conn, album, mode);
             }
             Self::FetchCover(key) => {
+                conn.set_read_timeout(COVER_TIMEOUT)?;
                 let result = albums
                     .iter()
                     .find(|album| album.key == key)
                     .map_or(Ok(None), |album| cover::fetch(conn, album));
+                conn.set_read_timeout(TIMEOUT)?;
+                // An album the daemon cannot read art for just shows the placeholder;
+                // only a broken connection is worth reporting.
                 return match result {
                     Ok(cover) => {
                         publish(Event::Cover(key, cover));
+                        Ok(())
+                    }
+                    Err(Error::Ack(_) | Error::Argument(_)) => {
+                        publish(Event::Cover(key, None));
                         Ok(())
                     }
                     Err(error) => {

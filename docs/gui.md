@@ -25,6 +25,13 @@ Regole per tutto il codice di `crates/mcat-gui`. Spunti presi da FigCraft
   Il colore non è mai l'unico segnale (brano in riproduzione = accento **e**
   icona).
 
+## Icone
+
+- Lucide (ISC), font `assets/fonts/lucide.ttf`; i codepoint stanno solo in
+  `theme::icons`.
+- Le icone nei pulsanti passano tutte dallo stesso widget, che le centra sul
+  riquadro del glifo e non sulla linea di base del testo.
+
 ## Widget
 
 - Widget foglia (`PlayButton`, `CoverImage`, `TrackRow`, `Slider` del player)
@@ -52,6 +59,8 @@ Regole per tutto il codice di `crates/mcat-gui`. Spunti presi da FigCraft
   `animate_value_with_time`: hover delle card, comparsa del pulsante play,
   apertura della coda. Niente animazioni continue a vuoto: si ridisegna solo
   mentre qualcosa si muove o mentre la musica suona (avanzamento).
+- Unica animazione continua: l'equalizzatore a 3 barre sul brano in
+  riproduzione (fermo in pausa), ridisegnato solo mentre suona.
 - Preferenza "riduci animazioni" che porta tutte le durate a zero.
 
 ## Tastiera e accessibilità

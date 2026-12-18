@@ -3,11 +3,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::theme::icons as icon;
 use eframe::egui::{
-    self, Align, Align2, Button, Frame, Layout, Rect, RichText, Sense, Ui, UiBuilder, Vec2, Widget,
-    pos2, vec2,
+    self, Align, Align2, Button, Color32, Frame, Layout, Rect, RichText, Sense, Ui, UiBuilder,
+    Vec2, Widget, pos2, vec2,
 };
-use egui_phosphor::regular as icon;
 
 use crate::{
     mpd::{Action, Album, AlbumKey, Client, Event, Output, Playback, Song, Status},
@@ -155,9 +155,9 @@ impl App {
 
         for (view, glyph) in [
             (View::Home, icon::HOUSE),
-            (View::Albums, icon::VINYL_RECORD),
-            (View::Artists, icon::MICROPHONE_STAGE),
-            (View::Search, icon::MAGNIFYING_GLASS),
+            (View::Albums, icon::VINYL),
+            (View::Artists, icon::MICROPHONE),
+            (View::Search, icon::SEARCH),
         ] {
             let active =
                 self.view == view || matches!((&self.view, &view), (View::Album(_), View::Albums));
@@ -190,7 +190,7 @@ impl App {
                     for name in self.model.playlists.iter().take(rows.end).skip(rows.start) {
                         let active =
                             matches!(&self.view, View::Playlist(current) if current == name);
-                        if nav_item(ui, icon::MUSIC_NOTES, name, active) {
+                        if nav_item(ui, icon::PLAYLIST, name, active) {
                             return Some(View::Playlist(name.clone()));
                         }
                     }
@@ -313,7 +313,14 @@ impl App {
             vec2(ui.available_width(), height),
             Layout::top_down(Align::Min),
             |ui| {
-                ui.add(egui::Label::new(theme::semibold(title)).truncate());
+                ui.horizontal(|ui| {
+                    if self.model.status.state != Playback::Stopped {
+                        ui.add(NowPlayingBars {
+                            playing: self.model.status.state == Playback::Playing,
+                        });
+                    }
+                    ui.add(egui::Label::new(theme::semibold(title)).truncate());
+                });
                 if !self.model.song.artist.is_empty() {
                     ui.add(
                         egui::Label::new(
@@ -443,9 +450,9 @@ impl App {
             ui.ctx().request_repaint_after(VOLUME_DEBOUNCE);
         }
         let speaker = if self.volume == 0 {
-            icon::SPEAKER_X
+            icon::VOLUME_OFF
         } else {
-            icon::SPEAKER_HIGH
+            icon::VOLUME
         };
         ui.label(theme::icon(speaker, theme::OUTPUT_ICON_SIZE).color(theme::SECONDARY));
         ui.add_space(theme::CONTROL_PADDING);
@@ -462,7 +469,7 @@ impl App {
                 self.model.connected && (self.model.can_discover || !outputs.is_empty()),
                 |ui| {
                     egui::ComboBox::from_id_salt("outputs")
-                        .selected_text(theme::icon(icon::SPEAKER_HIFI, theme::OUTPUT_ICON_SIZE))
+                        .selected_text(theme::icon(icon::SPEAKER, theme::OUTPUT_ICON_SIZE))
                         .width(theme::OUTPUT_WIDTH)
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show_ui(ui, |ui| {
@@ -483,8 +490,7 @@ impl App {
                                         },
                                     )
                                 } else {
-                                    theme::icon(icon::MAGNIFYING_GLASS, theme::OUTPUT_ICON_SIZE)
-                                        .into()
+                                    theme::icon(icon::SEARCH, theme::OUTPUT_ICON_SIZE).into()
                                 };
                                 if ui
                                     .add_enabled(
@@ -712,8 +718,10 @@ impl eframe::App for App {
 }
 
 fn nav_item(ui: &mut Ui, glyph: &str, title: &str, active: bool) -> bool {
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), theme::NAV_HEIGHT), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(ui.available_width(), theme::NAV_HEIGHT),
+        Sense::click(),
+    );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
     if !ui.is_rect_visible(rect) {
         return false;
@@ -738,7 +746,10 @@ fn nav_item(ui: &mut Ui, glyph: &str, title: &str, active: bool) -> bool {
     let color = if active { theme::ACCENT } else { theme::TEXT };
     let padding = theme::NAV_ICON_GAP;
     let icon_rect = Rect::from_center_size(
-        pos2(rect.left() + padding + theme::NAV_ICON_SIZE / 2.0, rect.center().y),
+        pos2(
+            rect.left() + padding + theme::NAV_ICON_SIZE / 2.0,
+            rect.center().y,
+        ),
         Vec2::splat(theme::NAV_ICON_SIZE),
     );
     painter.text(
@@ -771,22 +782,19 @@ struct IconButton<'a>(&'a str, &'a str, bool);
 impl Widget for IconButton<'_> {
     fn ui(self, ui: &mut Ui) -> egui::Response {
         let Self(glyph, label, active) = self;
-        ui.scope(|ui| {
-            let color = if active {
-                theme::ACCENT
-            } else {
-                theme::SECONDARY
-            };
-            ui.spacing_mut().button_padding.x = theme::CONTROL_PADDING;
-            ui.add_sized(
-                Vec2::splat(theme::CONTROL_SIZE),
-                Button::new(theme::icon(glyph, theme::CONTROL_ICON_SIZE).color(color))
-                    .frame_when_inactive(false)
-                    .corner_radius(theme::PILL),
-            )
-            .on_hover_text(label)
-        })
-        .inner
+        let color = if active {
+            theme::ACCENT
+        } else {
+            theme::SECONDARY
+        };
+        round_icon_button(
+            ui,
+            glyph,
+            label,
+            (theme::CONTROL_SIZE, theme::CONTROL_ICON_SIZE),
+            color,
+            None,
+        )
     }
 }
 
@@ -802,19 +810,95 @@ impl Widget for PlayButton {
         } else {
             (icon::PLAY, "Play")
         };
-        ui.scope(|ui| {
-            let widgets = &mut ui.visuals_mut().widgets;
-            widgets.inactive.weak_bg_fill = theme::ACCENT;
-            widgets.hovered.weak_bg_fill = theme::accent_hover();
-            widgets.active.weak_bg_fill = theme::accent_hover();
-            ui.add_sized(
-                Vec2::splat(self.size),
-                Button::new(theme::icon(glyph, theme::PLAY_ICON_SIZE).color(theme::BACKGROUND))
-                    .corner_radius(theme::PILL),
-            )
-            .on_hover_text(label)
-        })
-        .inner
+        round_icon_button(
+            ui,
+            glyph,
+            label,
+            (self.size, theme::PLAY_ICON_SIZE),
+            theme::BACKGROUND,
+            Some(theme::ACCENT),
+        )
+    }
+}
+
+/// The one icon button. The glyph is centered by its laid-out box rather than its baseline;
+/// Lucide's em box is symmetric, so this lands on the visual center.
+fn round_icon_button(
+    ui: &mut Ui,
+    glyph: &str,
+    label: &str,
+    (size, icon_size): (f32, f32),
+    color: Color32,
+    fill: Option<Color32>,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    if ui.is_rect_visible(rect) {
+        let enabled = ui.is_enabled();
+        let hot = enabled && (response.hovered() || response.is_pointer_button_down_on());
+        let background = match (fill, hot) {
+            (Some(_), true) => Some(theme::accent_hover()),
+            (Some(fill), false) => Some(fill),
+            (None, true) => Some(theme::ELEVATED),
+            (None, false) => None,
+        };
+        let fade = if enabled { 1.0 } else { 0.4 };
+        let painter = ui.painter();
+        if let Some(background) = background {
+            painter.rect_filled(rect, theme::PILL, background.gamma_multiply(fade));
+        }
+        if response.has_focus() {
+            painter.circle_stroke(
+                rect.center(),
+                size / 2.0,
+                egui::Stroke::new(1.0, theme::SECONDARY),
+            );
+        }
+        let galley = painter.layout_no_wrap(
+            glyph.to_owned(),
+            theme::icon_font(icon_size),
+            color.gamma_multiply(fade),
+        );
+        painter.galley(rect.center() - galley.size() / 2.0, galley, color);
+    }
+    response.on_hover_text(label)
+}
+
+/// Three bars that bounce while music plays and rest while paused.
+struct NowPlayingBars {
+    playing: bool,
+}
+
+impl Widget for NowPlayingBars {
+    fn ui(self, ui: &mut Ui) -> egui::Response {
+        let (rect, response) =
+            ui.allocate_exact_size(Vec2::splat(theme::BARS_SIZE), Sense::hover());
+        let animated = self.playing && ui.style().animation_time > 0.0;
+        let time = if animated {
+            ui.ctx().request_repaint_after(Duration::from_millis(40));
+            ui.input(|input| input.time)
+        } else {
+            0.0
+        };
+        let width = rect.width() / 5.0;
+        for (index, (rest, phase)) in [(0.55, 0.0), (0.85, 1.7), (0.4, 3.4)]
+            .into_iter()
+            .enumerate()
+        {
+            let wave = (std::f64::consts::TAU * time / theme::BARS_CYCLE_SECONDS + phase).sin();
+            let height = if animated {
+                0.3f32.mul_add(wave as f32, 0.6)
+            } else {
+                rest
+            } * rect.height();
+            let left = rect.left() + width * (2 * index) as f32;
+            let bar = Rect::from_min_max(
+                pos2(left, rect.bottom() - height),
+                pos2(left + width, rect.bottom()),
+            );
+            ui.painter().rect_filled(bar, theme::PILL, theme::ACCENT);
+        }
+        response
     }
 }
 
@@ -837,14 +921,9 @@ impl Widget for CoverPlaceholder {
 }
 
 fn empty_track(ui: &mut Ui, width: f32) {
-    let (rect, _) = ui.allocate_exact_size(
-        vec2(width, ui.spacing().interact_size.y),
-        Sense::hover(),
-    );
-    let rail = Rect::from_center_size(
-        rect.center(),
-        vec2(width, ui.spacing().slider_rail_height),
-    );
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(width, ui.spacing().interact_size.y), Sense::hover());
+    let rail = Rect::from_center_size(rect.center(), vec2(width, ui.spacing().slider_rail_height));
     ui.painter().rect_filled(rail, theme::PILL, theme::ELEVATED);
 }
 
@@ -947,7 +1026,7 @@ fn player_layout_stays_visible_and_centered() -> std::io::Result<()> {
         assert!(visible_text("Test artist").x < screen.center().x);
         assert!((visible_text(icon::PLAY).x - screen.center().x).abs() < 2.0);
         assert!(visible_text("3:46").x > screen.center().x);
-        assert!(visible_text(icon::QUEUE).x > visible_text(icon::SPEAKER_HIFI).x);
+        assert!(visible_text(icon::QUEUE).x > visible_text(icon::SPEAKER).x);
     }
 
     Ok(())

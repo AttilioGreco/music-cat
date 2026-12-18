@@ -142,8 +142,9 @@ fn read_picture(path: &Path, offset: u64, limit: usize) -> Result<Option<Chunk>>
         )
         .read()
         .map_err(|error| {
-            tracing::debug!(%error, "cannot read embedded artwork");
-            Error(52, "cover art read failed")
+            // A file lofty cannot parse has no usable artwork; that is not a server failure.
+            tracing::debug!(%error, path = %path.display(), "cannot read embedded artwork");
+            NO_ART
         })?;
     let mut pictures = audio.tags().iter().flat_map(|tag| tag.pictures());
     let Some(first) = pictures.next() else {
