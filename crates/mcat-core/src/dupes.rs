@@ -188,21 +188,33 @@ pub fn find(root: &Path, paths: &[String], progress: &Progress) -> io::Result<Op
 }
 
 fn file_size(path: &Path) -> io::Result<Option<u64>> {
+    Ok(file_metadata(path)?
+        .map(|metadata| metadata.len())
+        .filter(|&size| size != 0))
+}
+
+/// Checks whether the library recognizes this path as audio.
+pub fn is_audio(path: &Path) -> bool {
+    crate::library::is_audio(path)
+}
+
+/// Returns metadata for a regular file with one link and a canonical path.
+pub fn file_metadata(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
     let metadata = path.symlink_metadata()?;
-    if !metadata.is_file() || metadata.len() == 0 {
+    if !metadata.is_file() {
         return Ok(None);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if metadata.nlink() > 1 {
+        if metadata.nlink() != 1 {
             return Ok(None);
         }
     }
     if path.canonicalize()? != path {
         return Ok(None);
     }
-    Ok(Some(metadata.len()))
+    Ok(Some(metadata))
 }
 
 pub fn hash_file(path: &Path) -> io::Result<[u8; 32]> {

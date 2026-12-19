@@ -9,6 +9,7 @@ use std::{
 
 use mcat_core::{Library, Track};
 use tempfile::NamedTempFile;
+use tokio::sync::broadcast;
 
 use super::{Error, Result, Server, number, song, tracks_under, utc_timestamp};
 use crate::player::parse_range;
@@ -18,7 +19,7 @@ const EXISTS: Error = Error(56, "Playlist already exists");
 
 pub(super) struct Store {
     dir: PathBuf,
-    access: Mutex<()>,
+    pub(super) access: Mutex<()>,
 }
 
 impl Store {
@@ -74,10 +75,22 @@ impl Store {
     }
 
     fn write(&self, path: &Path, entries: &[String], create: bool) -> Result<()> {
+        self.write_atomic(path, create, |file| {
+            for entry in entries {
+                writeln!(file, "{entry}")?;
+            }
+            Ok(())
+        })
+    }
+
+    fn write_atomic(
+        &self,
+        path: &Path,
+        create: bool,
+        write: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> Result<()> {
         let mut temp = NamedTempFile::with_prefix_in(".playlist-", &self.dir).map_err(io_error)?;
-        for entry in entries {
-            writeln!(temp, "{entry}").map_err(io_error)?;
-        }
+        write(temp.as_file_mut()).map_err(io_error)?;
         let result = if create {
             temp.persist_noclobber(path)
         } else {
@@ -85,6 +98,64 @@ impl Store {
         };
         result.map_err(|error| io_error(error.error))?;
         Ok(())
+    }
+
+    pub(super) fn replace_path(
+        &self,
+        music_dir: &Path,
+        copy: &str,
+        kept: &str,
+        events: &broadcast::Sender<&'static str>,
+    ) -> Result<()> {
+        let mut changed = false;
+        let result = (|| {
+            for entry in fs::read_dir(&self.dir).map_err(io_error)? {
+                let entry = entry.map_err(io_error)?;
+                let filename = entry.file_name();
+                if !filename
+                    .to_str()
+                    .and_then(|name| name.strip_suffix(".m3u"))
+                    .is_some_and(valid_name)
+                    || !entry.file_type().map_err(io_error)?.is_file()
+                {
+                    continue;
+                }
+                let path = entry.path();
+                let Some(contents) = read_contents(&path)? else {
+                    continue;
+                };
+                let mut replaced = String::new();
+                for line in contents.split_inclusive('\n') {
+                    let value = line.lines().next().unwrap_or_default();
+                    if playlist_entry(value, music_dir).as_deref() == Some(copy) {
+                        if kept.contains(['\n', '\r']) {
+                            return Err(Error::arg("invalid playlist entry"));
+                        }
+                        if Path::new(value).is_absolute() || kept.starts_with('#') {
+                            let absolute = music_dir.join(kept);
+                            let absolute = absolute
+                                .to_str()
+                                .ok_or(Error::arg("invalid playlist entry"))?;
+                            replaced.push_str(absolute);
+                        } else {
+                            replaced.push_str(kept);
+                        }
+                        replaced.push_str(&line[value.len()..]);
+                    } else {
+                        replaced.push_str(line);
+                    }
+                }
+                if replaced != contents {
+                    self.write_atomic(&path, false, |file| file.write_all(replaced.as_bytes()))?;
+                    changed = true;
+                }
+            }
+            Ok(())
+        })();
+        if changed {
+            let _ = events.send("stored_playlist");
+        }
+        result
     }
 }
 
@@ -236,18 +307,23 @@ fn valid_name(name: &str) -> bool {
 fn parse(contents: &str, music_dir: &Path) -> Vec<String> {
     contents
         .lines()
-        .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
-        .map(|line| {
-            let path = Path::new(line);
-            if path.is_absolute()
-                && let Ok(relative) = path.strip_prefix(music_dir)
-                && let Some(relative) = relative.to_str()
-            {
-                return relative.replace(std::path::MAIN_SEPARATOR, "/");
-            }
-            line.to_owned()
-        })
+        .filter_map(|line| playlist_entry(line, music_dir))
+        .map(std::borrow::Cow::into_owned)
         .collect()
+}
+
+fn playlist_entry<'a>(line: &'a str, music_dir: &Path) -> Option<std::borrow::Cow<'a, str>> {
+    if line.trim().is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let path = Path::new(line);
+    if path.is_absolute()
+        && let Ok(relative) = path.strip_prefix(music_dir)
+        && let Some(relative) = relative.to_str()
+    {
+        return Some(relative.replace(std::path::MAIN_SEPARATOR, "/").into());
+    }
+    Some(line.into())
 }
 
 fn require_file(path: &Path) -> Result<()> {
@@ -258,6 +334,10 @@ fn require_file(path: &Path) -> Result<()> {
 }
 
 fn read(path: &Path, music_dir: &Path) -> Result<Option<Vec<String>>> {
+    Ok(read_contents(path)?.map(|contents| parse(&contents, music_dir)))
+}
+
+fn read_contents(path: &Path) -> Result<Option<String>> {
     match require_file(path) {
         Ok(()) => {}
         Err(Error(50, _)) => return Ok(None),
@@ -273,7 +353,7 @@ fn read(path: &Path, music_dir: &Path) -> Result<Option<Vec<String>>> {
     }
     let mut contents = String::new();
     file.read_to_string(&mut contents).map_err(io_error)?;
-    Ok(Some(parse(&contents, music_dir)))
+    Ok(Some(contents))
 }
 
 #[cfg(unix)]

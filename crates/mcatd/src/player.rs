@@ -256,6 +256,31 @@ impl Player {
         let _ = events.send("playlist");
     }
 
+    pub(crate) fn uses_path(&self, path: &str) -> bool {
+        self.playing_pos()
+            .is_ok_and(|pos| self.queue[pos].track.path == path)
+    }
+
+    pub(crate) fn replace_path(
+        &mut self,
+        path: &str,
+        kept: &Track,
+        events: &broadcast::Sender<&'static str>,
+    ) -> Result<()> {
+        let mut changed = false;
+        for song in &mut self.queue {
+            if song.track.path == path {
+                song.track = kept.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            self.queue_changed(events);
+            self.set_next()?;
+        }
+        Ok(())
+    }
+
     fn remove(&mut self, range: Range<usize>, events: &broadcast::Sender<&'static str>) {
         for song in self.queue.drain(range) {
             if let Some(order) = self.random_order.iter().position(|&id| id == song.id) {

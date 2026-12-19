@@ -81,6 +81,7 @@ const COMMANDS: &[(&str, usize, usize)] = &[
     ("mcat_dupes_cancel", 0, 0),
     ("mcat_dupes_scan", 0, 0),
     ("mcat_dupes_songs", 2, 2),
+    ("mcat_dupes_trash", 3, 3),
     ("move", 2, 2),
     ("moveid", 2, 2),
     ("next", 0, 0),
@@ -800,6 +801,7 @@ impl Server {
             "mcat_dupes_cancel" => self.cancel_dupes(),
             "mcat_dupes_scan" => self.start_dupes()?,
             "mcat_dupes_songs" => self.list_dupe_songs(&args, out)?,
+            "mcat_dupes_trash" => self.trash_dupes(&args)?,
             "albumart" | "readpicture" => {
                 self.artwork(command, &args, *binary_limit, out).await?;
             }

@@ -128,9 +128,13 @@ ID e un cambio di IP produce una nuova voce.
 `mcat_dupes_scan` avvia in background una ricerca di copie identiche tra i
 brani della libreria, in sola lettura. `mcat_dupes` mostra stato, avanzamento e
 gruppi trovati, `mcat_dupes_songs` elenca le copie di un gruppo e
-`mcat_dupes_cancel` richiede l'annullamento. I risultati restano in memoria
-fino alla ricerca successiva. I cambi di stato sono visibili ai client che
-indicano esplicitamente `mcat_dupes` in `idle`.
+`mcat_dupes_trash SCAN GROUP KEEP` ricontrolla i file del gruppo, aggiorna
+playlist e coda, sposta le copie nel cestino del desktop e avvia una scansione
+incrementale. `mcat_dupes_cancel` richiede l'annullamento. Dopo lo spostamento,
+`mcat_dupes` riporta il conteggio delle copie spostate e i file saltati con la
+relativa causa. I risultati e gli indici dei gruppi restano in memoria fino
+alla ricerca successiva. I cambi di stato sono visibili ai client che indicano
+esplicitamente `mcat_dupes` in `idle`.
 
 ## Player
 

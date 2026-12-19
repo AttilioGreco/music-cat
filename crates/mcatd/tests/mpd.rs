@@ -220,7 +220,7 @@ async fn duplicate_search_lists_nested_copies_and_notifies_only_explicit_idle() 
         let mut client = Client::connect(addr).await?;
         let mut observer = Client::connect(addr).await?;
         let commands = client.command("commands\n").await?;
-        for command in ["mcat_dupes", "mcat_dupes_cancel", "mcat_dupes_scan", "mcat_dupes_songs"] {
+        for command in ["mcat_dupes", "mcat_dupes_cancel", "mcat_dupes_scan", "mcat_dupes_songs", "mcat_dupes_trash"] {
             assert!(commands.contains(&format!("command: {command}\n")));
         }
         assert_eq!(client.command("mcat_dupes_cancel\n").await?, "OK\n");
