@@ -248,7 +248,7 @@ static STRING_PATTERNS: LazyLock<[(Regex, &str, f64); 6]> = LazyLock::new(|| {
     })
 });
 
-fn normalize_text(text: &str) -> String {
+pub(crate) fn normalize_text(text: &str) -> String {
     let mut text = text.to_lowercase();
     for article in [", the", ", a", ", an"] {
         if let Some(prefix) = text.strip_suffix(article) {
@@ -258,26 +258,76 @@ fn normalize_text(text: &str) -> String {
     text.replace('&', "and")
 }
 
-fn string_dist_basic(a: &str, b: &str) -> f64 {
-    fn ascii(text: &str) -> String {
-        deunicode::deunicode(text)
-            .bytes()
-            .filter(u8::is_ascii_alphanumeric)
-            .map(|byte| char::from(byte.to_ascii_lowercase()))
-            .collect()
+fn ascii_key(text: &str) -> String {
+    deunicode::deunicode(text)
+        .bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|byte| char::from(byte.to_ascii_lowercase()))
+        .collect()
+}
+
+pub(crate) fn text_key(text: &str) -> String {
+    static LATIN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[\p{Latin}\p{M}]+").expect("valid Latin script pattern"));
+    let folded = if text.is_ascii() {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        LATIN.replace_all(text, |word: &regex::Captures<'_>| ascii_key(&word[0]))
+    };
+    folded.chars().filter(|ch| ch.is_alphanumeric()).collect()
+}
+
+pub(crate) struct PreparedText {
+    normalized: String,
+    pub(crate) key: String,
+    len: usize,
+    has_patterns: bool,
+}
+
+impl PreparedText {
+    pub(crate) fn new(text: &str) -> Self {
+        Self::with_key(text, text_key)
     }
-    let a = ascii(a);
-    let b = ascii(b);
-    strsim::levenshtein(&a, &b) as f64 / a.len().max(b.len()).max(1) as f64
+
+    fn with_key(text: &str, fold: fn(&str) -> String) -> Self {
+        let normalized = normalize_text(text);
+        let key = fold(&normalized);
+        Self {
+            len: key.chars().count(),
+            has_patterns: STRING_PATTERNS
+                .iter()
+                .any(|(pattern, _, _)| pattern.is_match(&normalized)),
+            normalized,
+            key,
+        }
+    }
 }
 
 fn string_dist(a: &str, b: &str) -> f64 {
     if a == b {
         return 0.0;
     }
-    let mut a = normalize_text(a);
-    let mut b = normalize_text(b);
-    let mut base = string_dist_basic(&a, &b);
+    string_dist_with_key(
+        &PreparedText::with_key(a, ascii_key),
+        &PreparedText::with_key(b, ascii_key),
+        ascii_key,
+    )
+}
+
+pub(crate) fn prepared_string_dist(a: &PreparedText, b: &PreparedText) -> f64 {
+    string_dist_with_key(a, b, text_key)
+}
+
+fn string_dist_with_key(a: &PreparedText, b: &PreparedText, fold: fn(&str) -> String) -> f64 {
+    if a.key == b.key {
+        return 0.0;
+    }
+    let mut base = strsim::levenshtein(&a.key, &b.key) as f64 / a.len.max(b.len).max(1) as f64;
+    if !a.has_patterns && !b.has_patterns {
+        return base;
+    }
+    let mut a = std::borrow::Cow::Borrowed(a.normalized.as_str());
+    let mut b = std::borrow::Cow::Borrowed(b.normalized.as_str());
     let mut penalty = 0.0;
     for (pattern, replacement, weight) in STRING_PATTERNS.iter() {
         let stripped_a = pattern.replace_all(&a, *replacement);
@@ -285,12 +335,19 @@ fn string_dist(a: &str, b: &str) -> f64 {
         if stripped_a == a && stripped_b == b {
             continue;
         }
-        let stripped = string_dist_basic(&stripped_a, &stripped_b);
+        let a_key = fold(&stripped_a);
+        let b_key = fold(&stripped_b);
+        let len = a_key.chars().count().max(b_key.chars().count()).max(1);
+        let stripped = strsim::levenshtein(&a_key, &b_key) as f64 / len as f64;
         if stripped < base {
             penalty += weight * (base - stripped);
             base = stripped;
-            a = stripped_a.into_owned();
-            b = stripped_b.into_owned();
+            if let std::borrow::Cow::Owned(text) = stripped_a {
+                a = std::borrow::Cow::Owned(text);
+            }
+            if let std::borrow::Cow::Owned(text) = stripped_b {
+                b = std::borrow::Cow::Owned(text);
+            }
         }
     }
     base + penalty
@@ -451,7 +508,7 @@ fn unmatched(matched: Vec<bool>) -> Vec<usize> {
         .collect()
 }
 
-fn hungarian(costs: &[Vec<f64>]) -> Vec<(usize, usize)> {
+pub(crate) fn hungarian(costs: &[Vec<f64>]) -> Vec<(usize, usize)> {
     let (rows, columns) = (costs.len(), costs[0].len());
     let mut row_potential = vec![0.0; rows + 1];
     let mut col_potential = vec![0.0; columns + 1];

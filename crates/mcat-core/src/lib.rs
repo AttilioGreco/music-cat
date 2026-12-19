@@ -1,4 +1,5 @@
 pub mod dupes;
+pub mod editions;
 mod library;
 pub mod tagger;
 
