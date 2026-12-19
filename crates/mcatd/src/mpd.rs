@@ -7,15 +7,13 @@ use std::{
     net::IpAddr,
     path::PathBuf,
     str::FromStr,
-    sync::{
-        Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, LazyLock, Mutex},
     task::{Poll, Waker},
     time::{Duration, Instant, SystemTime},
 };
 
 use mcat_core::{Library, Tag, Track};
+use notify::{Event, RecursiveMode, Watcher};
 use serde::Deserialize;
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines},
@@ -24,7 +22,7 @@ use tokio::{
         broadcast::{self, error::TryRecvError},
         mpsc, watch,
     },
-    time::{Instant as TokioInstant, MissedTickBehavior, interval_at, sleep_until},
+    time::{Instant as TokioInstant, MissedTickBehavior, interval_at, sleep_until, timeout_at},
 };
 
 use crate::{
@@ -41,6 +39,10 @@ mod art;
 mod playlists;
 
 const MANY: usize = usize::MAX;
+/// How long the music folder must stay quiet before an automatic scan.
+const SCAN_QUIET: Duration = Duration::from_secs(5);
+/// Minimum time between automatic scans, and the longest a steady copy can postpone one.
+const SCAN_GAP: Duration = Duration::from_secs(30);
 const COMMANDS: &[(&str, usize, usize)] = &[
     ("add", 1, 1),
     ("addid", 1, 2),
@@ -149,6 +151,8 @@ struct State {
     output_waker: Option<Waker>,
     active_output: Option<usize>,
     last_scan: Option<SystemTime>,
+    scanning: bool,
+    pending_scan: Option<bool>,
 }
 
 struct OutputSlot {
@@ -176,7 +180,6 @@ pub(crate) struct Server {
     local: Option<Arc<PlaybackSync>>,
     sonos: Option<SonosDiscovery>,
     events: broadcast::Sender<&'static str>,
-    scanning: AtomicBool,
     db_path: PathBuf,
     music_dir: PathBuf,
     playlists: playlists::Store,
@@ -324,6 +327,13 @@ pub async fn serve_with_paths(
     if last_scan.is_none() {
         server.start_scan(false);
     }
+    let mut watcher = tokio::task::JoinSet::new();
+    let watch_server = Arc::clone(&server);
+    watcher.spawn(async move {
+        if let Err(error) = watch_server.watch_music(SCAN_QUIET, SCAN_GAP).await {
+            tracing::warn!(path = %watch_server.music_dir.display(), %error, "Cannot watch music library");
+        }
+    });
     let weak = Arc::downgrade(&server);
     tokio::spawn(poll_fn(move |cx| {
         let Some(server) = weak.upgrade() else {
@@ -421,12 +431,13 @@ fn create_server(
             output_waker: None,
             active_output: Some(0),
             last_scan,
+            scanning: false,
+            pending_scan: None,
         }),
         transitions,
         local,
         sonos,
         events,
-        scanning: AtomicBool::new(false),
         db_path,
         music_dir,
         playlists,
@@ -865,7 +876,7 @@ impl Server {
             "status" => {
                 let _callback = self.sync_output(&mut state);
                 state.player.status(out);
-                if self.scanning.load(Ordering::Relaxed) {
+                if state.scanning {
                     out.push_str("updating_db: 1\n");
                 }
             }
@@ -887,6 +898,7 @@ impl Server {
             }
             "update" | "rescan" => {
                 out.push_str("updating_db: 1\n");
+                drop(state);
                 self.start_scan(command == "rescan");
             }
             "add" | "addid" => {
@@ -948,39 +960,95 @@ impl Server {
         Ok(false)
     }
 
+    async fn watch_music(self: &Arc<Self>, quiet: Duration, gap: Duration) -> anyhow::Result<()> {
+        let music_dir = self.music_dir.clone();
+        let (tx, mut changes) = mpsc::unbounded_channel();
+        let _watcher = tokio::task::spawn_blocking(move || {
+            let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
+                match event {
+                    // Scanning opens files, so reacting to access events would never end.
+                    Ok(event) if event.kind.is_access() && !event.need_rescan() => return,
+                    Ok(_) => {}
+                    // One unwatchable folder must not stop the others.
+                    Err(error) => tracing::warn!(%error, "Cannot watch part of the music library"),
+                }
+                let _ = tx.send(());
+            })?;
+            watcher.watch(&music_dir, RecursiveMode::Recursive)?;
+            Ok::<_, notify::Error>(watcher)
+        })
+        .await??;
+
+        // A copy may have reached a directory before its watch was installed.
+        self.start_scan(false);
+        let mut earliest = TokioInstant::now();
+        while changes.recv().await.is_some() {
+            let limit = TokioInstant::now() + gap;
+            let mut settled = TokioInstant::now() + quiet;
+            loop {
+                let due = settled.min(limit).max(earliest);
+                // `timeout_at` never expires while changes keep arriving.
+                if TokioInstant::now() >= due {
+                    break;
+                }
+                match timeout_at(due, changes.recv()).await {
+                    Ok(Some(())) => settled = TokioInstant::now() + quiet,
+                    Ok(None) => return Ok(()),
+                    Err(_) => break,
+                }
+            }
+            self.start_scan(false);
+            earliest = TokioInstant::now() + gap;
+        }
+        Ok(())
+    }
+
     fn start_scan(self: &Arc<Self>, force: bool) {
-        if self.scanning.swap(true, Ordering::Relaxed) {
+        let mut state = self.state.lock().unwrap();
+        if state.scanning {
+            state.pending_scan = Some(force || state.pending_scan == Some(true));
             return;
         }
+        state.scanning = true;
         let _ = self.events.send("update");
         let server = Arc::clone(self);
         tokio::task::spawn_blocking(move || server.scan(force));
     }
 
-    fn scan(&self, force: bool) {
-        let result = Library::open(&self.db_path, &self.music_dir).and_then(|mut library| {
-            if force {
-                library.rescan()
-            } else {
-                library.update()
+    fn scan(&self, mut force: bool) {
+        loop {
+            let result = Library::open(&self.db_path, &self.music_dir).and_then(|mut library| {
+                if force {
+                    library.rescan()
+                } else {
+                    library.update()
+                }
+            });
+            let mut state = self.state.lock().unwrap();
+            match result {
+                Ok(stats) => {
+                    state.last_scan = Some(SystemTime::now());
+                    if stats.added + stats.updated + stats.removed > 0 {
+                        tracing::info!(
+                            added = stats.added,
+                            updated = stats.updated,
+                            removed = stats.removed,
+                            "Music library scan complete"
+                        );
+                        let _ = self.events.send("database");
+                    } else {
+                        tracing::debug!("Music library scan complete");
+                    }
+                }
+                Err(error) => tracing::error!(%error, "Music library scan failed"),
             }
-        });
-        let mut state = self.state.lock().unwrap();
-        match result {
-            Ok(stats) => {
-                tracing::info!(
-                    added = stats.added,
-                    updated = stats.updated,
-                    removed = stats.removed,
-                    "Music library scan complete"
-                );
-                state.last_scan = Some(SystemTime::now());
-                let _ = self.events.send("database");
-            }
-            Err(error) => tracing::error!(%error, "Music library scan failed"),
+            let pending = state.pending_scan.take();
+            state.scanning = pending.is_some();
+            let _ = self.events.send("update");
+            let Some(next) = pending else { return };
+            force = next;
+            let _ = self.events.send("update");
         }
-        self.scanning.store(false, Ordering::Relaxed);
-        let _ = self.events.send("update");
     }
 }
 
@@ -1213,7 +1281,7 @@ fn utc_timestamp(timestamp: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::DuplexStream;
 
     fn connect(server: &Arc<Server>) -> BufReader<DuplexStream> {
@@ -1237,6 +1305,62 @@ mod tests {
                 return Ok(response);
             }
         }
+    }
+
+    async fn wait_for(events: &mut broadcast::Receiver<&'static str>, name: &str) {
+        while events.recv().await.unwrap() != name {}
+    }
+
+    #[tokio::test]
+    async fn watcher_follows_the_music_folder_and_spaces_out_scans() -> anyhow::Result<()> {
+        const GAP: Duration = Duration::from_millis(400);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let temp = tempfile::tempdir()?;
+            let music_dir = temp.path().join("music");
+            std::fs::create_dir(&music_dir)?;
+            let db_path = temp.path().join("library.db");
+            let server = create_server(
+                Library::open(&db_path, &music_dir)?,
+                ServerPaths {
+                    db_path,
+                    music_dir: music_dir.clone(),
+                    playlist_dir: temp.path().join("playlists"),
+                },
+                None,
+                OutputConfig::Null.into(),
+                None,
+            )?;
+            let mut events = server.events.subscribe();
+            let watching = Arc::clone(&server);
+            let watcher =
+                tokio::spawn(
+                    async move { watching.watch_music(Duration::from_millis(20), GAP).await },
+                );
+            // The catch-up scan starts and ends before the folder changes.
+            wait_for(&mut events, "update").await;
+            wait_for(&mut events, "update").await;
+
+            let mut wav = b"RIFF\x2c\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+            wav.extend(8_000_u32.to_le_bytes());
+            wav.extend(16_000_u32.to_le_bytes());
+            wav.extend(b"\x02\0\x10\0data\x08\0\0\0\0\0\0\0\0\0\0\0");
+            let album = music_dir.join("album");
+            let started = Instant::now();
+            std::fs::create_dir(&album)?;
+            std::fs::write(album.join("track.wav"), wav)?;
+            wait_for(&mut events, "database").await;
+            let tracks = || server.state.lock().unwrap().library.tracks_under("");
+            assert_eq!(tracks()?[0].path, "album/track.wav");
+
+            std::fs::remove_dir_all(album)?;
+            wait_for(&mut events, "database").await;
+            assert!(tracks()?.is_empty());
+            assert!(started.elapsed() >= GAP);
+
+            watcher.abort();
+            Ok(())
+        })
+        .await?
     }
 
     #[tokio::test]

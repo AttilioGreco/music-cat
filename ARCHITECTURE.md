@@ -189,5 +189,8 @@ Il codice specifico di piattaforma è poco e non merita un trait:
 4. `mcat-gui` egui.
 5. Import alla beets: tag MusicBrainz, rinomina con path template, copertine.
 
-Fuori scope per ora: partitions, crossfade, replaygain, stickers,
-inotify (si usa `update` manuale come MPD).
+`mcatd` osserva ricorsivamente la directory musicale con `notify` (inotify su Linux)
+e avvia scansioni incrementali dopo 5 s di quiete, al massimo una ogni 30 s.
+Il comando MPD `update` rimane disponibile.
+
+Fuori scope per ora: partitions, crossfade, replaygain, stickers.

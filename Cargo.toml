@@ -17,6 +17,7 @@ fastrand = "2"
 getrandom = "0.4.4"
 lofty = "0.26.0"
 mcat-core = { path = "crates/mcat-core" }
+notify = "9.0.0"
 rtrb = "0.4.1"
 rusqlite = { version = "0.44.0", features = ["bundled", "functions"] }
 serde = { version = "1.0.230", features = ["derive"] }

@@ -70,6 +70,16 @@ impl Client {
         self.send(commands).await?;
         self.response().await
     }
+
+    async fn wait_for_scan(&mut self) -> Result<()> {
+        while self.command("status\n").await?.contains("updating_db: ") {
+            assert_eq!(
+                self.command("idle update\n").await?,
+                "changed: update\nOK\n"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[tokio::test]
@@ -171,11 +181,75 @@ async fn mpd_clients_browse_and_control_the_queue() -> Result<()> {
         assert_eq!(first.response().await?, "OK\n");
 
         assert_eq!(second.command("update a\n").await?, "updating_db: 1\nOK\n");
+        first.wait_for_scan().await?;
+        assert_eq!(first.command("idle database\nnoidle\n").await?, "OK\n");
+        assert!(first.command("stats\n").await?.contains("songs: 3\n"));
+
+        server.abort();
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn scan_requests_during_an_update_preserve_the_pending_rescan() -> Result<()> {
+    timeout(Duration::from_secs(5), async {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("music");
+        fs::create_dir(&root)?;
+        let track = root.join("track.wav");
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_323_045);
+        write_wav(&track, 16_000)?;
+        File::options()
+            .write(true)
+            .open(&track)?
+            .set_modified(modified)?;
+        let db_path = temp.path().join("library.db");
+        let mut library = Library::open(&db_path, &root)?;
+        assert_eq!(library.update()?.added, 1);
+        write_wav(&track, 32_000)?;
+        File::options()
+            .write(true)
+            .open(&track)?
+            .set_modified(modified)?;
+
+        // Hold the first scan open until all the commands have reached the server.
+        let writer = rusqlite::Connection::open(&db_path)?;
+        writer.execute_batch("BEGIN IMMEDIATE")?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(mcatd::serve(
+            listener,
+            library,
+            db_path,
+            root,
+            Some(SystemTime::now()),
+            mcatd::OutputConfig::Null,
+            None,
+        ));
+        let mut client = Client::connect(addr).await?;
+        for command in ["update\n", "rescan\n", "update\n"] {
+            assert_eq!(client.command(command).await?, "updating_db: 1\nOK\n");
+        }
+        assert!(
+            client
+                .command("status\n")
+                .await?
+                .contains("updating_db: 1\n")
+        );
+        writer.execute_batch("COMMIT")?;
+
+        client.wait_for_scan().await?;
+        assert!(
+            client
+                .command("lsinfo\n")
+                .await?
+                .contains("duration: 2.000\n")
+        );
         assert_eq!(
-            first.command("idle database\n").await?,
+            client.command("idle database\nnoidle\n").await?,
             "changed: database\nOK\n"
         );
-        assert!(first.command("stats\n").await?.contains("songs: 3\n"));
 
         server.abort();
         Ok(())
@@ -324,7 +398,9 @@ async fn mpd_clients_add_filter_matches_to_the_queue() -> Result<()> {
         }
 
         assert_eq!(client.command("findadd file B-three.wav\n").await?, "OK\n");
-        let status = client.command("status\n").await?;
+        // The startup scan can begin or end between the two snapshots.
+        let without_scan = |status: String| status.replace("updating_db: 1\n", "");
+        let status = without_scan(client.command("status\n").await?);
         let queue = client.command("playlistinfo\n").await?;
         for command in [
             "findadd file A-\n",
@@ -333,7 +409,7 @@ async fn mpd_clients_add_filter_matches_to_the_queue() -> Result<()> {
         ] {
             assert_eq!(client.command(command).await?, "OK\n");
         }
-        assert_eq!(client.command("status\n").await?, status);
+        assert_eq!(without_scan(client.command("status\n").await?), status);
         assert_eq!(client.command("playlistinfo\n").await?, queue);
         assert_eq!(
             client
