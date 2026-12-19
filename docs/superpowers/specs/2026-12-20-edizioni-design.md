@@ -1,6 +1,6 @@
 # Edizioni ripetute: tenere un solo album
 
-Stato: proposta, da approvare. Non c'è ancora codice.
+Stato: approvata. Passi 1 e 2 fatti e revisionati, manca il passo 3.
 
 ## Perché
 Dopo la pulizia delle copie identiche restano gli stessi album in stampe diverse
@@ -59,11 +59,20 @@ Riusa il percorso dei doppioni: solo client locali, cestino del desktop, playlis
 aggiornate verso il brano corrispondente, risultato con spostati e saltati. Differenze:
 - Al posto del confronto byte per byte, subito prima si ricontrolla che nessun file sia
   cambiato dalla ricerca e che l'edizione tenuta sia ancora completa.
-- I brani senza corrispondente nell'edizione tenuta **non si spostano**, salvo conferma
-  separata.
-- Copertine e log seguono la cartella solo se non vi resta altra musica.
-- Se l'edizione da tenere ha file rovinati, la scelta è sbagliata: prima si verifica che i
-  suoi file si leggano fino in fondo.
+- I brani senza corrispondente nell'edizione tenuta **non si spostano**. In questa versione
+  non c'è modo di spostarli da qui.
+- Copertine e log seguono la cartella solo se non vi resta altra musica. La cartella che
+  contiene i dischi si svuota solo se questi si chiamano `CD1`, `Disc 2` e simili e non ci
+  sono altre cartelle: altrimenti potrebbe essere quella dell'artista.
+- Prima si leggono fino in fondo tutti i file da tenere. Se uno è rovinato non si sposta
+  **niente**, e il risultato dice quale. Sui 281 file preselezionati nella libreria reale:
+  28 secondi, nessun falso allarme.
+- Un file modificato dopo l'ultima scansione della libreria resta fuori dalla ricerca: i
+  suoi titoli potrebbero non essere più veri.
+
+Limiti accettati: un altro programma che sostituisce un file nell'istante dello spostamento
+può mandare nel cestino la versione nuova (recuperabile); se lo spostamento fallisce, le
+playlist puntano già all'edizione tenuta.
 
 ## Ordine dei lavori
 1. Raggruppamento in `mcat-core`, provato in sola lettura sulla libreria reale.
