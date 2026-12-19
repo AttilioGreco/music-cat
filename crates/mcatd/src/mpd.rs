@@ -35,6 +35,8 @@ use crate::{
 
 #[path = "art.rs"]
 mod art;
+#[path = "dupes.rs"]
+mod dupes;
 #[path = "playlists.rs"]
 mod playlists;
 
@@ -75,6 +77,10 @@ const COMMANDS: &[(&str, usize, usize)] = &[
     ("load", 1, 3),
     ("lsinfo", 0, 1),
     ("mcat_discover", 0, 0),
+    ("mcat_dupes", 0, 0),
+    ("mcat_dupes_cancel", 0, 0),
+    ("mcat_dupes_scan", 0, 0),
+    ("mcat_dupes_songs", 2, 2),
     ("move", 2, 2),
     ("moveid", 2, 2),
     ("next", 0, 0),
@@ -176,6 +182,9 @@ type TestProbe = Box<dyn Fn() -> Vec<sonos::Speaker> + Send + Sync>;
 
 pub(crate) struct Server {
     state: Mutex<State>,
+    dupes: Mutex<Option<dupes::Search>>,
+    // Duplicate searches must not wake bare idle, even if the standard event queue lags.
+    dupes_events: watch::Sender<()>,
     transitions: Arc<Mutex<()>>,
     local: Option<Arc<PlaybackSync>>,
     sonos: Option<SonosDiscovery>,
@@ -434,6 +443,8 @@ fn create_server(
             scanning: false,
             pending_scan: None,
         }),
+        dupes: Mutex::default(),
+        dupes_events: watch::Sender::new(()),
         transitions,
         local,
         sonos,
@@ -455,6 +466,7 @@ async fn connection(
     let mut pending = BTreeSet::new();
     let mut list: Option<(bool, Vec<String>)> = None;
     let mut binary_limit = art::DEFAULT_LIMIT;
+    let mut dupes_events = server.dupes_events.subscribe();
     write.write_all(b"OK MPD 0.24.0\n").await?;
 
     'connection: while let Some(line) = lines.next_line().await? {
@@ -502,7 +514,16 @@ async fn connection(
         } else {
             match parse_args(command, args) {
                 Ok(args) if command == "idle" => {
-                    if !idle(&args, &mut lines, &mut events, &mut pending, &mut out).await? {
+                    if !idle(
+                        &args,
+                        &mut lines,
+                        &mut events,
+                        &mut dupes_events,
+                        &mut pending,
+                        &mut out,
+                    )
+                    .await?
+                    {
                         break;
                     }
                     write.write_all(&out).await?;
@@ -538,11 +559,13 @@ async fn idle(
     args: &[String],
     lines: &mut Lines<BufReader<impl AsyncRead + Unpin>>,
     events: &mut broadcast::Receiver<&'static str>,
+    dupes_events: &mut watch::Receiver<()>,
     pending: &mut BTreeSet<&'static str>,
     out: &mut Vec<u8>,
 ) -> io::Result<bool> {
     use io::Write as _;
     let requested = |name: &str| args.is_empty() || args.iter().any(|arg| arg == name);
+    let wants_dupes = args.iter().any(|arg| arg == dupes::SUBSYSTEM);
     loop {
         loop {
             match events.try_recv() {
@@ -553,6 +576,10 @@ async fn idle(
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Closed) => return Ok(false),
             }
+        }
+        if wants_dupes && dupes_events.has_changed().unwrap_or(false) {
+            drop(dupes_events.borrow_and_update());
+            pending.insert(dupes::SUBSYSTEM);
         }
         if pending.iter().copied().any(requested) {
             pending.retain(|name| {
@@ -581,6 +608,12 @@ async fn idle(
                 Ok(name) => { pending.insert(name); }
                 Err(broadcast::error::RecvError::Lagged(_)) => pending.extend(SUBSYSTEMS),
                 Err(broadcast::error::RecvError::Closed) => return Ok(false),
+            },
+            event = dupes_events.changed(), if wants_dupes => {
+                if event.is_err() {
+                    return Ok(false);
+                }
+                pending.insert(dupes::SUBSYSTEM);
             }
         }
     }
@@ -763,6 +796,10 @@ impl Server {
         match command {
             "binarylimit" => art::set_limit(binary_limit, &args[0])?,
             "mcat_discover" => self.discover_sonos().await,
+            "mcat_dupes" => self.list_dupes(out),
+            "mcat_dupes_cancel" => self.cancel_dupes(),
+            "mcat_dupes_scan" => self.start_dupes()?,
+            "mcat_dupes_songs" => self.list_dupe_songs(&args, out)?,
             "albumart" | "readpicture" => {
                 self.artwork(command, &args, *binary_limit, out).await?;
             }

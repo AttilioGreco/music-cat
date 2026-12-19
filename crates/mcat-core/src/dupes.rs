@@ -23,6 +23,15 @@ pub struct Group {
     pub songs: Vec<Song>,
 }
 
+impl Group {
+    pub fn reclaimable_bytes(&self) -> u64 {
+        self.songs
+            .iter()
+            .map(|song| song.size * (song.paths.len() as u64 - 1))
+            .sum()
+    }
+}
+
 #[derive(Default)]
 pub struct Progress {
     done: AtomicU64,
@@ -171,8 +180,8 @@ pub fn find(root: &Path, paths: &[String], progress: &Progress) -> io::Result<Op
         })
         .collect();
     groups.sort_unstable_by(|a, b| {
-        reclaimable_bytes(b)
-            .cmp(&reclaimable_bytes(a))
+        b.reclaimable_bytes()
+            .cmp(&a.reclaimable_bytes())
             .then_with(|| a.roots.cmp(&b.roots))
     });
     Ok((!progress.cancelled()).then_some(groups))
@@ -269,14 +278,6 @@ fn folder_roots(paths: &[&str]) -> Vec<String> {
         return roots(stripped);
     }
     initial
-}
-
-fn reclaimable_bytes(group: &Group) -> u64 {
-    group
-        .songs
-        .iter()
-        .map(|song| song.size * (song.paths.len() as u64 - 1))
-        .sum()
 }
 
 #[cfg(test)]
@@ -417,7 +418,7 @@ mod tests {
         let mut copies = 0;
         let mut bytes = 0;
         for group in &groups {
-            let reclaimable = reclaimable_bytes(group);
+            let reclaimable = group.reclaimable_bytes();
             println!(
                 "{} | {} songs | {:.2} MB",
                 group.roots.join(" | "),

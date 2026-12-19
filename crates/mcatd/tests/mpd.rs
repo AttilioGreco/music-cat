@@ -192,6 +192,79 @@ async fn mpd_clients_browse_and_control_the_queue() -> Result<()> {
 }
 
 #[tokio::test]
+async fn duplicate_search_lists_nested_copies_and_notifies_only_explicit_idle() -> Result<()> {
+    timeout(Duration::from_secs(5), async {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("music");
+        for dir in ["album/disc", "album/backup/album/disc"] {
+            fs::create_dir_all(root.join(dir))?;
+            write_wav(&root.join(dir).join("one.wav"), 16_000)?;
+            write_wav(&root.join(dir).join("two.wav"), 32_000)?;
+        }
+        let db_path = temp.path().join("library.db");
+        let mut library = Library::open(&db_path, &root)?;
+        assert_eq!(library.update()?.added, 4);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .context("binding the MPD test listener")?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(mcatd::serve(
+            listener,
+            library,
+            db_path,
+            root,
+            Some(SystemTime::now()),
+            mcatd::OutputConfig::Null,
+            None,
+        ));
+        let mut client = Client::connect(addr).await?;
+        let mut observer = Client::connect(addr).await?;
+        let commands = client.command("commands\n").await?;
+        for command in ["mcat_dupes", "mcat_dupes_cancel", "mcat_dupes_scan", "mcat_dupes_songs"] {
+            assert!(commands.contains(&format!("command: {command}\n")));
+        }
+        assert_eq!(client.command("mcat_dupes_cancel\n").await?, "OK\n");
+        assert_eq!(client.command("mcat_dupes\n").await?, "state: idle\nOK\n");
+
+        let mut previous = 0;
+        for _ in 0..2 {
+            assert_eq!(client.command("mcat_dupes_scan\n").await?, "OK\n");
+            let listing = loop {
+                assert_eq!(client.command("idle mcat_dupes\n").await?, "changed: mcat_dupes\nOK\n");
+                let listing = client.command("mcat_dupes\n").await?;
+                if !listing.contains("state: scanning\n") {
+                    break listing;
+                }
+            };
+            let (id, _) = listing.split_once('\n').context("missing scan line")?;
+            let id: u64 = id.strip_prefix("scan: ").context("missing scan ID")?.parse()?;
+            assert!(id > previous);
+            assert_eq!(listing, format!("scan: {id}\nstate: done\ngroup: 0\nsongs: 2\nbytes: 48088\nroot: album\nroot: album/backup/album\nOK\n"));
+            assert_eq!(client.command(&format!("mcat_dupes_songs {id} 0\n")).await?,
+                "size: 16044\ncopy: album/disc/one.wav\ncopy: album/backup/album/disc/one.wav\nsize: 32044\ncopy: album/disc/two.wav\ncopy: album/backup/album/disc/two.wav\nOK\n");
+            assert_eq!(client.command(&format!("mcat_dupes_songs {previous} 0\n")).await?,
+                "ACK [50@0] {mcat_dupes_songs} no such finished duplicate search\n");
+            assert_eq!(client.command(&format!("mcat_dupes_songs {id} 1\n")).await?,
+                "ACK [50@0] {mcat_dupes_songs} no such duplicate group\n");
+            previous = id;
+        }
+
+        loop {
+            let response = observer.command("idle\nnoidle\n").await?;
+            assert!(!response.contains("mcat_dupes"));
+            if response == "OK\n" {
+                break;
+            }
+            assert!(response.starts_with("changed: "));
+        }
+        assert_eq!(observer.command("idle mcat_dupes\n").await?, "changed: mcat_dupes\nOK\n");
+        server.abort();
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn scan_requests_during_an_update_preserve_the_pending_rescan() -> Result<()> {
     timeout(Duration::from_secs(5), async {
         let temp = tempfile::tempdir()?;

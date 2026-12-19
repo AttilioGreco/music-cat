@@ -125,6 +125,13 @@ comando riprova gli indirizzi configurati dopo l'avvio. Ogni nuovo IP ottiene
 un nuovo ID e genera una notifica `output`. Le casse assenti conservano il loro
 ID e un cambio di IP produce una nuova voce.
 
+`mcat_dupes_scan` avvia in background una ricerca di copie identiche tra i
+brani della libreria, in sola lettura. `mcat_dupes` mostra stato, avanzamento e
+gruppi trovati, `mcat_dupes_songs` elenca le copie di un gruppo e
+`mcat_dupes_cancel` richiede l'annullamento. I risultati restano in memoria
+fino alla ricerca successiva. I cambi di stato sono visibili ai client che
+indicano esplicitamente `mcat_dupes` in `idle`.
+
 ## Player
 
 `mcatd` è la sorgente di verità: coda, brano corrente, stato. Gli output eseguono.
