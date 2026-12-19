@@ -234,6 +234,39 @@ impl App {
         });
         self.new_playlist_field(ui);
 
+        egui::Panel::bottom("library_update")
+            .exact_size(theme::CONTROL_SIZE + ui.spacing().item_spacing.y)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(Frame::NONE)
+            .show(ui, |ui| {
+                ui.add_space(ui.spacing().item_spacing.y);
+                let updating = self.model.connected && self.model.status.updating_db.is_some();
+                let (tooltip, angle) = if updating {
+                    let angle = if ui.style().animation_time > 0.0 {
+                        ui.ctx().request_repaint();
+                        let time = ui.input(|input| input.time);
+                        ((time / theme::UPDATE_CYCLE_SECONDS).fract() * std::f64::consts::TAU)
+                            as f32
+                    } else {
+                        0.0
+                    };
+                    ("Updating library…", angle)
+                } else {
+                    ("Update library", 0.0)
+                };
+                if ui
+                    .add_enabled(
+                        self.model.connected && !updating,
+                        IconButton(icon::REFRESH_CW, tooltip, false).with_angle(angle),
+                    )
+                    .on_disabled_hover_text(tooltip)
+                    .clicked()
+                {
+                    self.dispatch(Action::UpdateLibrary);
+                }
+            });
+
         let opened = egui::ScrollArea::vertical()
             .show_rows(
                 ui,
@@ -897,22 +930,31 @@ fn nav_item(ui: &mut Ui, glyph: &str, title: &str, active: bool) -> bool {
 
 struct IconButton<'a>(&'a str, &'a str, bool);
 
-impl Widget for IconButton<'_> {
-    fn ui(self, ui: &mut Ui) -> egui::Response {
+impl<'a> IconButton<'a> {
+    fn with_angle(self, angle: f32) -> impl Widget + 'a {
         let Self(glyph, label, active) = self;
         let color = if active {
             theme::ACCENT
         } else {
             theme::SECONDARY
         };
-        round_icon_button(
-            ui,
-            glyph,
-            label,
-            (theme::CONTROL_SIZE, theme::CONTROL_ICON_SIZE),
-            color,
-            None,
-        )
+        move |ui: &mut Ui| {
+            round_icon_button(
+                ui,
+                glyph,
+                label,
+                (theme::CONTROL_SIZE, theme::CONTROL_ICON_SIZE),
+                color,
+                None,
+                angle,
+            )
+        }
+    }
+}
+
+impl Widget for IconButton<'_> {
+    fn ui(self, ui: &mut Ui) -> egui::Response {
+        self.with_angle(0.0).ui(ui)
     }
 }
 
@@ -935,6 +977,7 @@ impl Widget for PlayButton {
             (self.size, theme::PLAY_ICON_SIZE),
             theme::BACKGROUND,
             Some(theme::ACCENT),
+            0.0,
         )
     }
 }
@@ -948,9 +991,10 @@ fn round_icon_button(
     (size, icon_size): (f32, f32),
     color: Color32,
     fill: Option<Color32>,
+    angle: f32,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     if ui.is_rect_visible(rect) {
         let enabled = ui.is_enabled();
         let hot = enabled && (response.hovered() || response.is_pointer_button_down_on());
@@ -977,7 +1021,10 @@ fn round_icon_button(
             theme::icon_font(icon_size),
             color.gamma_multiply(fade),
         );
-        painter.galley(rect.center() - galley.size() / 2.0, galley, color);
+        painter.add(
+            egui::epaint::TextShape::new(rect.center() - galley.size() / 2.0, galley, color)
+                .with_angle_and_anchor(angle, Align2::CENTER_CENTER),
+        );
     }
     response.on_hover_text(label)
 }
@@ -1078,13 +1125,14 @@ fn format_time(duration: f64) -> String {
 
 #[cfg(test)]
 #[test]
-fn player_layout_stays_visible_and_centered() -> std::io::Result<()> {
+fn sidebar_and_player_layout_stay_visible() -> std::io::Result<()> {
     let ctx = egui::Context::default();
     theme::apply(&ctx);
     let mut app = App::new(&ctx)?;
     app.view = View::Home;
     app.history.clear();
     app.model.connected = true;
+    app.model.playlists = (0..500).map(|id| format!("Playlist {id}")).collect();
     app.model.status.duration = 226.0;
     app.model.status.volume = Some(42);
     app.model.song.title = "Test track".into();
@@ -1125,6 +1173,19 @@ fn player_layout_stays_visible_and_centered() -> std::io::Result<()> {
                 .unwrap_or_else(|| panic!("missing {label}"))
         };
         assert!(visible_text("music-").x < screen.left() + theme::SIDEBAR_WIDTH);
+        let update = visible_text(icon::REFRESH_CW);
+        let button_top = update.y - theme::CONTROL_SIZE / 2.0;
+        let expected_bottom =
+            screen.bottom() - theme::PLAYER_HEIGHT - f32::from(theme::SIDEBAR_MARGIN.bottom);
+        assert!(update.x < screen.left() + theme::SIDEBAR_WIDTH);
+        assert!((update.y + theme::CONTROL_SIZE / 2.0 - expected_bottom).abs() < 2.0);
+        let playlist_rows = output.shapes.iter().filter(|clipped| {
+            matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == icon::PLAYLIST)
+        });
+        assert!(playlist_rows.clone().count() > 0);
+        for row in playlist_rows {
+            assert!(row.clip_rect.bottom() <= button_top);
+        }
         assert!(visible_text(albums::greeting()).x > screen.left() + theme::SIDEBAR_WIDTH);
         assert!(visible_text("Test track").x < screen.center().x);
         assert!(visible_text("Test artist").x < screen.center().x);

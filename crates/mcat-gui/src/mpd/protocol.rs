@@ -35,6 +35,7 @@ pub struct Status {
     pub volume: Option<u8>,
     pub shuffle: bool,
     pub repeat: bool,
+    pub updating_db: Option<u32>,
     pub elapsed: f64,
     pub duration: f64,
     /// Queue position of the current song.
@@ -62,6 +63,7 @@ impl Status {
                 .filter(|n| *n <= 100),
             shuffle: field("random") == Some("1"),
             repeat: field("repeat") == Some("1"),
+            updating_db: field("updating_db").and_then(|n| n.parse().ok()),
             elapsed: field("elapsed")
                 .and_then(seconds)
                 .or_else(|| seconds(time?.0))
@@ -356,6 +358,14 @@ fn read_line(reader: &mut impl BufRead, running: Option<&AtomicBool>) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_parses_optional_updating_db() {
+        let active = read_response(&mut &b"state: stop\nupdating_db: 42\nOK\n"[..], None).unwrap();
+        let inactive = read_response(&mut &b"state: stop\nOK\n"[..], None).unwrap();
+        assert_eq!(Status::from_fields(&active).updating_db, Some(42));
+        assert_eq!(Status::from_fields(&inactive).updating_db, None);
+    }
 
     #[test]
     fn reads_picture_across_binary_chunks() {

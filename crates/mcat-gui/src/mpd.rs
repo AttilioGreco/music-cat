@@ -132,6 +132,7 @@ pub enum Action {
     Volume(u8),
     Output(u32),
     Discover,
+    UpdateLibrary,
     Search {
         revision: u64,
         query: String,
@@ -270,6 +271,10 @@ impl Refresh {
         outputs: true,
         database: false,
     };
+    const ALL: Self = Self {
+        database: true,
+        ..Self::STATUS
+    };
     const PLAYLISTS: Self = Self {
         playback: false,
         playlists: true,
@@ -291,7 +296,7 @@ impl Refresh {
         let mut refresh = Self::default();
         for change in fields.values("changed") {
             match change {
-                "player" | "mixer" | "options" => refresh.playback = true,
+                "player" | "mixer" | "options" | "update" => refresh.playback = true,
                 "playlist" => refresh.queue = true,
                 "stored_playlist" => {
                     refresh.playlists = true;
@@ -401,14 +406,16 @@ fn command_loop(
                 return Err(error);
             }
             publish(Event::Connected { can_discover });
-            let initial = Refresh {
-                database: true,
-                ..Refresh::STATUS
-            };
             report_ack(
-                initial.run(&mut conn, &mut library, watched.as_deref(), &publish),
+                Refresh::ALL.run(&mut conn, &mut library, watched.as_deref(), &publish),
                 &publish,
             )?;
+            // Nobody asked for this update, so a server that refuses it is not worth a message.
+            if let Err(error) = conn.command("update")
+                && !matches!(error, Error::Ack(_))
+            {
+                return Err(error);
+            }
             delay = FIRST_RETRY;
             while running.load(Ordering::Relaxed) {
                 match inbox.recv_timeout(IDLE_TIMEOUT) {
@@ -492,11 +499,12 @@ fn idle_loop(config: &Config, requests: &Sender<Request>, running: &AtomicBool) 
             conn.set_read_timeout(IDLE_TIMEOUT)?;
             while running.load(Ordering::Relaxed) {
                 conn.write_command(
-                    "idle player mixer options playlist stored_playlist output database",
+                    "idle player mixer options playlist stored_playlist output database update",
                 )?;
                 if !subscribed {
+                    // A scan can finish before this idle connection exists.
                     requests
-                        .send(Request::Refresh(Refresh::STATUS))
+                        .send(Request::Refresh(Refresh::ALL))
                         .map_err(io::Error::other)?;
                     subscribed = true;
                 }
@@ -572,6 +580,7 @@ impl Action {
             Self::Repeat(active) => format!("repeat {}", u8::from(active)),
             Self::Seek(seconds) => format!("seekcur {seconds:.3}"),
             Self::Volume(volume) => format!("setvol {volume}"),
+            Self::UpdateLibrary => "update".into(),
             Self::Discover => {
                 // The daemon can spend up to three seconds probing speakers before it replies.
                 conn.set_read_timeout(DISCOVERY_TIMEOUT)?;
@@ -894,6 +903,14 @@ pub(crate) fn test_library(response: &str) -> Vec<Album> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_idle_change_refreshes_status() {
+        let fields = Fields(vec![("changed".into(), "update".into())]);
+        let refresh = Refresh::changes(&fields);
+        assert!(refresh.playback);
+        assert!(!refresh.database);
+    }
 
     #[test]
     fn artist_list_falls_back_only_when_album_artist_is_empty() {

@@ -97,6 +97,7 @@ pub const MENU_MAX_HEIGHT: f32 = 260.0;
 pub const MENU_WIDTH: f32 = 200.0;
 pub const BARS_SIZE: f32 = 16.0;
 pub const BARS_CYCLE_SECONDS: f64 = 1.2;
+pub const UPDATE_CYCLE_SECONDS: f64 = 1.0;
 pub const MOTION_SECONDS: f32 = 0.15;
 const ICON_FAMILY: &str = "Lucide";
 
@@ -118,6 +119,7 @@ pub mod icons {
     pub const PLUG: &str = "\u{e37f}";
     pub const PLUS: &str = "\u{e13d}";
     pub const QUEUE: &str = "\u{e106}";
+    pub const REFRESH_CW: &str = "\u{e145}";
     pub const REPEAT: &str = "\u{e146}";
     pub const SHUFFLE: &str = "\u{e15e}";
     pub const SKIP_BACK: &str = "\u{e15f}";
