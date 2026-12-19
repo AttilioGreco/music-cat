@@ -19,16 +19,48 @@ struct Cli {
 enum Command {
     /// Find and manage duplicate music folders
     Dupes {
+        /// Find alternate pressings of the same album
+        #[arg(long)]
+        editions: bool,
         /// Start a new duplicate search
         #[arg(long, conflicts_with = "trash")]
         rescan: bool,
         /// Move copies from this group to the trash
         #[arg(long, value_name = "N")]
         trash: Option<usize>,
-        /// Keep this numbered root (default 1)
+        /// Keep this numbered root or edition (default 1)
         #[arg(long, requires = "trash", value_name = "K")]
         keep: Option<usize>,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Dupes,
+    Editions,
+}
+
+impl Mode {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Dupes => "mcat_dupes",
+            Self::Editions => "mcat_editions",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Dupes => "duplicate",
+            Self::Editions => "edition",
+        }
+    }
+
+    fn invocation(self) -> &'static str {
+        match self {
+            Self::Dupes => "mcat dupes",
+            Self::Editions => "mcat dupes --editions",
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -44,18 +76,27 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<bool> {
     let Command::Dupes {
+        editions,
         rescan,
         trash,
         keep,
     } = cli.command;
-    let mut connection = Connection::connect()?;
+    let mode = if editions {
+        Mode::Editions
+    } else {
+        Mode::Dupes
+    };
+    let mut connection = Connection::connect(mode)?;
     let mut status = connection.status()?;
     if let Some(index) = trash {
         return trash_group(&mut connection, &status, index, keep.unwrap_or(1));
     }
 
     if !rescan && status.state == State::Done {
-        eprintln!("Using the daemon's finished search. Run mcat dupes --rescan for a new search.");
+        eprintln!(
+            "Using the daemon's finished search. Run {} --rescan for a new search.",
+            mode.invocation()
+        );
     } else {
         if rescan {
             loop {
@@ -72,9 +113,62 @@ fn run(cli: Cli) -> Result<bool> {
         }
         status = wait(&mut connection, status)?;
     }
-    ensure_done(status.state, "Duplicate search")?;
-    list_groups(&status.groups);
+    match mode {
+        Mode::Dupes => {
+            ensure_done(status.state, "Duplicate search")?;
+            list_groups(&status.groups);
+        }
+        Mode::Editions => {
+            ensure_done(status.state, "Edition search")?;
+            list_editions(&status.groups);
+        }
+    }
     Ok(true)
+}
+
+fn list_editions(groups: &[Group]) {
+    let (mut extra, mut bytes) = (0, 0);
+    for group in groups {
+        let Some(first) = group.editions.first() else {
+            continue;
+        };
+        println!(
+            "[{}] {} – {}   {} editions, {} to free",
+            group.index,
+            escape_controls(&group.artist),
+            escape_controls(&group.title),
+            group.editions.len(),
+            format_size(first.frees)
+        );
+        for (index, edition) in group.editions.iter().enumerate() {
+            let folder = edition.folders.first().map_or("", String::as_str);
+            let folders = if edition.folders.len() > 1 {
+                format!(" (+{} folders)", edition.folders.len() - 1)
+            } else {
+                String::new()
+            };
+            let quality = if edition.lossless {
+                "lossless".into()
+            } else {
+                format!("{} kbps", edition.bitrate)
+            };
+            let default = if index == 0 { " (default to keep)" } else { "" };
+            println!(
+                "  {}  {}{folders}   {} songs, {quality}{default}{}",
+                index + 1,
+                display_path(folder),
+                edition.songs,
+                edition.stays_note()
+            );
+        }
+        extra += group.editions.len() - 1;
+        bytes += first.frees;
+    }
+    println!(
+        "Total: {} groups, {extra} extra editions, {} to free",
+        groups.len(),
+        format_size(bytes)
+    );
 }
 
 fn list_groups(groups: &[Group]) {
@@ -112,33 +206,103 @@ fn trash_group(
     index: usize,
     keep: usize,
 ) -> Result<bool> {
+    let mode = connection.mode;
+    let label = mode.label();
+    let invocation = mode.invocation();
     ensure!(
         status.state == State::Done,
-        "No finished duplicate search. Run mcat dupes first."
+        "No finished {label} search. Run {invocation} first."
     );
-    let scan = status.scan.context("Missing duplicate search ID")?;
+    let scan = status
+        .scan
+        .with_context(|| format!("Missing {label} search ID"))?;
     let group = status
         .groups
         .iter()
         .find(|group| group.index == index)
-        .with_context(|| format!("No duplicate group [{index}]. Run mcat dupes to list groups."))?;
-    ensure!(
-        (1..=group.roots.len()).contains(&keep),
-        "Choose a root from 1 to {} with --keep.",
-        group.roots.len()
-    );
-    let keep = keep - 1;
+        .with_context(|| format!("No {label} group [{index}]. Run {invocation} to list groups."))?;
+    let edition = match mode {
+        Mode::Dupes => {
+            ensure!(
+                (1..=group.roots.len()).contains(&keep),
+                "Choose a root from 1 to {} with --keep.",
+                group.roots.len()
+            );
+            None
+        }
+        Mode::Editions => Some(group.edition_to_keep(keep)?),
+    };
 
+    let command = format!("{}_trash", mode.prefix());
+    let advertised = format!("command: {command}");
     ensure!(
         connection
             .command("commands")?
             .iter()
-            .any(|line| line == "command: mcat_dupes_trash"),
-        "This server does not offer mcat_dupes_trash on this connection. Run mcat on the daemon host."
+            .any(|line| line == &advertised),
+        "This server does not offer {command} on this connection. Run mcat on the daemon host."
     );
 
+    let keep = if let Some(edition) = edition {
+        print_edition_trash(group, edition);
+        edition.index
+    } else {
+        print_dupe_trash(connection, scan, group, keep - 1)?;
+        keep - 1
+    };
+    println!("You can restore them from the trash. Disk space is freed when you empty it.");
+    print!("Move to trash? [y/N] ");
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    if !io::stdin().is_terminal() || answer.is_empty() {
+        println!();
+    }
+    if !confirmed(&answer) {
+        return Ok(true);
+    }
+
+    connection.command(&format!("{command} {scan} {index} {keep}"))?;
+    let status = connection.status()?;
+    let status = wait(connection, status)?;
+    ensure!(
+        status.scan == Some(scan),
+        "The daemon replaced the {label} search before the trash report could be read."
+    );
+    let moved = status
+        .moved
+        .with_context(|| format!("Missing {label} trash report"))?;
+    println!("Moved {moved} songs to the trash.");
+    for (path, reason) in &status.skipped {
+        println!(
+            "Skipped {}: {}",
+            display_path(path),
+            escape_controls(reason)
+        );
+    }
+    if mode == Mode::Editions
+        && moved == 0
+        && status
+            .skipped
+            .iter()
+            .any(|(_, reason)| reason == "kept file does not play to the end")
+    {
+        println!(
+            "Nothing was moved: the edition to keep has damaged songs. Choose another one with --keep."
+        );
+    }
+    ensure_done(status.state, "Moving to trash")?;
+    Ok(status.skipped.is_empty())
+}
+
+fn print_dupe_trash(
+    connection: &mut Connection,
+    scan: u64,
+    group: &Group,
+    keep: usize,
+) -> Result<()> {
     let (mut songs, mut copies) = (0, 0usize);
-    for line in connection.command(&format!("mcat_dupes_songs {scan} {index}"))? {
+    for line in connection.command(&format!("mcat_dupes_songs {scan} {}", group.index))? {
         if line.starts_with("size: ") {
             songs += 1;
         } else if line.starts_with("copy: ") {
@@ -157,36 +321,28 @@ fn trash_group(
         copies.saturating_sub(songs),
         format_size(group.bytes)
     );
-    println!("You can restore them from the trash. Disk space is freed when you empty it.");
-    print!("Move to trash? [y/N] ");
-    io::stdout().flush()?;
-    let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
-    if !io::stdin().is_terminal() || answer.is_empty() {
-        println!();
-    }
-    if !confirmed(&answer) {
-        return Ok(true);
-    }
+    Ok(())
+}
 
-    connection.command(&format!("mcat_dupes_trash {scan} {index} {keep}"))?;
-    let status = connection.status()?;
-    let status = wait(connection, status)?;
-    ensure!(
-        status.scan == Some(scan),
-        "The daemon replaced the duplicate search before the trash report could be read."
-    );
-    let moved = status.moved.context("Missing duplicate trash report")?;
-    println!("Moved {moved} songs to the trash.");
-    for (path, reason) in &status.skipped {
-        println!(
-            "Skipped {}: {}",
-            display_path(path),
-            escape_controls(reason)
-        );
+fn print_edition_trash(group: &Group, kept: &Edition) {
+    println!("Edition kept: {}", escape_controls(&kept.album));
+    for folder in &kept.folders {
+        println!("  {}", display_path(folder));
     }
-    ensure_done(status.state, "Moving to trash")?;
-    Ok(status.skipped.is_empty())
+    println!("Folders to empty:");
+    for edition in &group.editions {
+        if edition.index != kept.index {
+            for folder in &edition.folders {
+                println!("  {}", display_path(folder));
+            }
+        }
+    }
+    println!(
+        "Move up to {}{}",
+        format_size(kept.frees),
+        kept.stays_note()
+    );
+    println!("The tracks match by title and length. Pressings can sound different.");
 }
 
 fn confirmed(answer: &str) -> bool {
@@ -235,8 +391,12 @@ fn wait(connection: &mut Connection, mut status: Status) -> Result<Status> {
     let terminal = io::stderr().is_terminal();
     while status.state.busy() {
         if terminal {
-            match status.state {
-                State::Scanning => eprint!(
+            match (connection.mode, status.state) {
+                (Mode::Editions, State::Scanning) => eprint!("\rComparing albums…\x1b[K"),
+                (Mode::Editions, State::Trashing) if status.done == 0 => {
+                    eprint!("\rChecking the songs to keep…\x1b[K");
+                }
+                (_, State::Scanning) => eprint!(
                     "\rComparing files… {} of {}\x1b[K",
                     format_size(status.done),
                     format_size(status.total)
@@ -256,17 +416,27 @@ fn wait(connection: &mut Connection, mut status: Status) -> Result<Status> {
     Ok(status)
 }
 
-struct Connection(BufReader<TcpStream>);
+struct Connection {
+    reader: BufReader<TcpStream>,
+    mode: Mode,
+}
 
 impl Connection {
-    fn connect() -> Result<Self> {
+    fn connect(mode: Mode) -> Result<Self> {
         let host = env::var("MPD_HOST").unwrap_or_else(|_| "127.0.0.1".into());
         let port = env::var("MPD_PORT")
             .map_or(Ok(6600), |port| port.parse())
             .context("Invalid MPD_PORT")?;
-        let stream = TcpStream::connect((host.as_str(), port))
-            .with_context(|| format!("Could not connect to MPD at {host}:{port}"))?;
-        let mut connection = Self(BufReader::new(stream));
+        let stream = TcpStream::connect((host.as_str(), port)).with_context(|| {
+            format!(
+                "Could not connect to MPD at {}:{port}",
+                escape_controls(&host)
+            )
+        })?;
+        let mut connection = Self {
+            reader: BufReader::new(stream),
+            mode,
+        };
         ensure!(
             connection.read_line()?.starts_with("OK MPD "),
             "Invalid MPD greeting"
@@ -275,14 +445,14 @@ impl Connection {
     }
 
     fn send(&mut self, command: &str) -> io::Result<()> {
-        self.0
+        self.reader
             .get_mut()
             .write_all(format!("{command}\n").as_bytes())
     }
 
     fn read_line(&mut self) -> Result<String> {
         let mut line = String::new();
-        self.0.read_line(&mut line)?;
+        self.reader.read_line(&mut line)?;
         ensure!(line.pop() == Some('\n'), "MPD closed the connection");
         Ok(line)
     }
@@ -311,12 +481,12 @@ impl Connection {
     }
 
     fn status(&mut self) -> Result<Status> {
-        let lines = self.command("mcat_dupes")?;
-        Status::parse(lines.iter().map(String::as_str))
+        let lines = self.command(self.mode.prefix())?;
+        Status::parse(self.mode, lines.iter().map(String::as_str))
     }
 
     fn start_scan(&mut self) -> Result<bool> {
-        match self.command("mcat_dupes_scan") {
+        match self.command(&format!("{}_scan", self.mode.prefix())) {
             Ok(_) => Ok(true),
             Err(error) if error.downcast_ref::<Ack>().is_some_and(|ack| ack.code(56)) => Ok(false),
             Err(error) => Err(error),
@@ -327,11 +497,11 @@ impl Connection {
         self.send("idle mcat_dupes")?;
         if terminal {
             // Wait for readability so a timeout cannot consume part of a reply.
-            self.0
+            self.reader
                 .get_ref()
                 .set_read_timeout(Some(Duration::from_secs(1)))?;
-            let ready = self.0.fill_buf().map(|_| ());
-            self.0.get_ref().set_read_timeout(None)?;
+            let ready = self.reader.fill_buf().map(|_| ());
+            self.reader.get_ref().set_read_timeout(None)?;
             match ready {
                 Err(error)
                     if matches!(
@@ -367,15 +537,31 @@ impl Ack {
 
 impl fmt::Display for Ack {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.code(5) && self.command == "mcat_dupes" {
+        if self.code(5) && matches!(self.command.as_str(), "mcat_dupes" | "mcat_editions") {
+            let label = if self.command == "mcat_dupes" {
+                "duplicate"
+            } else {
+                "edition"
+            };
             writeln!(
                 f,
-                "This server does not support duplicate searches (mcat_dupes requires mcatd)."
+                "This server does not support {label} searches ({} requires mcatd).",
+                self.command
             )?;
-        } else if (self.code(4) || self.code(5)) && self.command == "mcat_dupes_trash" {
+        } else if (self.code(4) || self.code(5))
+            && matches!(
+                self.command.as_str(),
+                "mcat_dupes_trash" | "mcat_editions_trash"
+            )
+        {
+            let items = if self.command == "mcat_dupes_trash" {
+                "duplicates"
+            } else {
+                "editions"
+            };
             writeln!(
                 f,
-                "Moving duplicates to the trash requires a local mcatd connection."
+                "Moving {items} to the trash requires a local mcatd connection."
             )?;
         }
         f.write_str(&escape_controls(&self.line))
@@ -418,10 +604,76 @@ struct Group {
     songs: u64,
     bytes: u64,
     roots: Vec<String>,
+    artist: String,
+    title: String,
+    editions: Vec<Edition>,
+}
+
+impl Group {
+    fn edition_to_keep(&self, position: usize) -> Result<&Edition> {
+        position
+            .checked_sub(1)
+            .and_then(|index| self.editions.get(index))
+            .with_context(|| {
+                format!(
+                    "Choose an edition from 1 to {} with --keep.",
+                    self.editions.len()
+                )
+            })
+    }
+
+    fn parse_edition_field(&mut self, key: &str, value: &str) -> Result<()> {
+        match key {
+            "artist" => self.artist = value.into(),
+            "title" => self.title = value.into(),
+            "edition" => self.editions.push(Edition {
+                index: value.parse()?,
+                ..Edition::default()
+            }),
+            _ => {
+                if let Some(edition) = self.editions.last_mut() {
+                    match key {
+                        "album" => edition.album = value.into(),
+                        "songs" => edition.songs = value.parse()?,
+                        "lossless" => edition.lossless = value == "1",
+                        "bitrate" => edition.bitrate = value.parse()?,
+                        "folder" => edition.folders.push(value.into()),
+                        "frees" => edition.frees = value.parse()?,
+                        "stays" => edition.stays = value.parse()?,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Edition {
+    index: usize,
+    album: String,
+    songs: u64,
+    lossless: bool,
+    bitrate: u64,
+    folders: Vec<String>,
+    frees: u64,
+    stays: u64,
+}
+
+impl Edition {
+    fn stays_note(&self) -> String {
+        if self.stays == 0 {
+            String::new()
+        } else {
+            format!(", {} songs of other editions would stay", self.stays)
+        }
+    }
 }
 
 impl Status {
-    fn parse<'a>(lines: impl IntoIterator<Item = &'a str>) -> Result<Self> {
+    fn parse<'a>(mode: Mode, lines: impl IntoIterator<Item = &'a str>) -> Result<Self> {
+        let label = mode.label();
         let mut status = Self::default();
         let mut state = None;
         let mut skipped = None;
@@ -438,7 +690,7 @@ impl Status {
                         "done" => State::Done,
                         "cancelled" => State::Cancelled,
                         "failed" => State::Failed,
-                        _ => bail!("Unknown duplicate search state"),
+                        _ => bail!("Unknown {label} search state"),
                     })
                 }
                 "scan" => status.scan = Some(value.parse()?),
@@ -457,6 +709,10 @@ impl Status {
                 }),
                 _ => {
                     if let Some(group) = status.groups.last_mut() {
+                        if mode == Mode::Editions {
+                            group.parse_edition_field(key, value)?;
+                            continue;
+                        }
                         match key {
                             "songs" => group.songs = value.parse()?,
                             "bytes" => group.bytes = value.parse()?,
@@ -467,7 +723,7 @@ impl Status {
                 }
             }
         }
-        status.state = state.context("Missing duplicate search state")?;
+        status.state = state.with_context(|| format!("Missing {label} search state"))?;
         Ok(status)
     }
 }
@@ -484,7 +740,7 @@ mod tests {
             "group: 0\nsongs: 2\nbytes: 32\nroot: NAS/a: b\nroot: backup/a: b\n",
             "group: 3\nsongs: 1\nbytes: 4\nroot: c\nroot: backup/c",
         );
-        let status = Status::parse(reply.split('\n')).unwrap();
+        let status = Status::parse(Mode::Dupes, reply.split('\n')).unwrap();
         assert!(status.state == State::Done);
         assert_eq!(status.scan, Some(42));
         assert_eq!(status.moved, Some(3));
@@ -502,6 +758,37 @@ mod tests {
         assert_eq!(status.groups[0].songs, 2);
         assert_eq!(status.groups[0].bytes, 32);
         assert_eq!(display_path("NAS/Ça\tb\x1b"), "NAS/Ça\\tb\\u{1b}");
+    }
+
+    #[test]
+    fn parses_editions_and_maps_keep_positions() {
+        let reply = concat!(
+            "scan: 42\nstate: done\ngroup: 3\nartist: Led Zeppelin\ntitle: Coda\n",
+            "edition: 2\nalbum: Coda (USA)\nsongs: 12\nbytes: 600\nlossless: 0\n",
+            "bitrate: 320\nfolder: NAS/USA: Disc 1\nfolder: NAS/USA: Disc 2\nfrees: 480\nstays: 0\n",
+            "edition: 5\nalbum: Coda (Japan)\nsongs: 8\nbytes: 480\nlossless: 1\n",
+            "bitrate: 1200\nfolder: NAS/Japan\nfrees: 400\nstays: 4",
+        );
+        let status = Status::parse(Mode::Editions, reply.lines()).unwrap();
+        let group = &status.groups[0];
+        assert_eq!(group.index, 3);
+        assert_eq!(group.artist, "Led Zeppelin");
+        assert_eq!(group.title, "Coda");
+        let first = group.edition_to_keep(1).unwrap();
+        assert_eq!(first.index, 2);
+        assert_eq!(first.album, "Coda (USA)");
+        assert_eq!(first.songs, 12);
+        assert_eq!(first.bitrate, 320);
+        assert_eq!(first.folders, ["NAS/USA: Disc 1", "NAS/USA: Disc 2"]);
+        assert_eq!(first.frees, 480);
+        assert!(!first.lossless);
+        let second = group.edition_to_keep(2).unwrap();
+        assert_eq!(second.index, 5);
+        assert!(second.lossless);
+        assert_eq!(second.frees, 400);
+        assert_eq!(second.stays, 4);
+        assert!(group.edition_to_keep(0).is_err());
+        assert!(group.edition_to_keep(3).is_err());
     }
 
     #[test]
