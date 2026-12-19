@@ -134,7 +134,12 @@ incrementale. `mcat_dupes_cancel` richiede l'annullamento. Dopo lo spostamento,
 `mcat_dupes` riporta il conteggio delle copie spostate e i file saltati con la
 relativa causa. I risultati e gli indici dei gruppi restano in memoria fino
 alla ricerca successiva. I cambi di stato sono visibili ai client che indicano
-esplicitamente `mcat_dupes` in `idle`.
+esplicitamente `mcat_dupes` in `idle`. Poiché la porta MPD
+non ha autenticazione, `mcat_dupes_trash` è accettato solo da client sulla stessa
+macchina (indirizzo loopback o uguale a quello locale della connessione); agli altri
+risponde `permission denied` e non compare in `commands`. Il daemon chiude inoltre
+la connessione davanti a una richiesta HTTP, per evitare che una pagina web nel
+browser dell'utente invii comandi MPD nel corpo di un POST.
 
 ## Player
 

@@ -369,9 +369,13 @@ pub async fn serve_with_paths(
         let (socket, peer) = listener.accept().await?;
         let server = Arc::clone(&server);
         let events = server.events.subscribe();
+        let local = matches!(
+            (socket.peer_addr(), socket.local_addr()),
+            (Ok(peer), Ok(own)) if is_local(peer.ip(), own.ip())
+        );
         tokio::spawn(async move {
             let (read, write) = socket.into_split();
-            if let Err(error) = connection(read, write, &server, events).await {
+            if let Err(error) = connection(read, write, &server, events, local).await {
                 tracing::debug!(%peer, %error, "MPD connection closed");
             }
         });
@@ -457,11 +461,29 @@ fn create_server(
     }))
 }
 
+/// The MPD port has no authentication, so commands which change files are
+/// reserved to clients on this machine.
+fn is_local(peer: IpAddr, own: IpAddr) -> bool {
+    let peer = peer.to_canonical();
+    peer.is_loopback() || peer == own.to_canonical()
+}
+
+/// A browser can be made to POST MPD commands to this port. Like MPD, hang up
+/// on the request line so the body is never run.
+fn is_http_request(command: &str, args: &str) -> bool {
+    command.bytes().all(|byte| byte.is_ascii_uppercase())
+        && args
+            .rsplit(' ')
+            .next()
+            .is_some_and(|version| version.starts_with("HTTP/"))
+}
+
 async fn connection(
     read: impl AsyncRead + Unpin,
     mut write: impl AsyncWrite + Unpin,
     server: &Arc<Server>,
     mut events: broadcast::Receiver<&'static str>,
+    local: bool,
 ) -> io::Result<()> {
     let mut lines = BufReader::new(read).lines();
     let mut pending = BTreeSet::new();
@@ -472,6 +494,9 @@ async fn connection(
 
     'connection: while let Some(line) = lines.next_line().await? {
         let (command, args) = split_command(&line);
+        if is_http_request(command, args) {
+            break;
+        }
         let mut out = Vec::new();
         let mut ok = true;
         if let Some((_, commands)) = &mut list
@@ -486,7 +511,7 @@ async fn connection(
                 let result = match parse_args(command, args) {
                     Ok(args) => {
                         server
-                            .dispatch(command, args, &mut binary_limit, &mut out)
+                            .dispatch(command, args, local, &mut binary_limit, &mut out)
                             .await
                     }
                     Err(error) => Err(error),
@@ -532,7 +557,7 @@ async fn connection(
                 }
                 Ok(_) if command == "noidle" => continue,
                 Ok(args) => match server
-                    .dispatch(command, args, &mut binary_limit, &mut out)
+                    .dispatch(command, args, local, &mut binary_limit, &mut out)
                     .await
                 {
                     Ok(true) => break,
@@ -791,6 +816,7 @@ impl Server {
         self: &Arc<Self>,
         command: &str,
         args: Vec<String>,
+        local: bool,
         binary_limit: &mut usize,
         out: &mut Vec<u8>,
     ) -> Result<bool> {
@@ -801,6 +827,7 @@ impl Server {
             "mcat_dupes_cancel" => self.cancel_dupes(),
             "mcat_dupes_scan" => self.start_dupes()?,
             "mcat_dupes_songs" => self.list_dupe_songs(&args, out)?,
+            "mcat_dupes_trash" if !local => return Err(Error(4, "permission denied")),
             "mcat_dupes_trash" => self.trash_dupes(&args)?,
             "albumart" | "readpicture" => {
                 self.artwork(command, &args, *binary_limit, out).await?;
@@ -820,7 +847,7 @@ impl Server {
                 let root = command == "lsinfo"
                     && args.first().is_none_or(|uri| uri.is_empty() || uri == "/");
                 let mut text = String::new();
-                let result = self.command(command, &args, &mut text);
+                let result = self.command(command, &args, local, &mut text);
                 if root && result.is_ok() {
                     let server = Arc::clone(self);
                     text +=
@@ -837,7 +864,13 @@ impl Server {
         Ok(false)
     }
 
-    fn command(self: &Arc<Self>, command: &str, args: &[String], out: &mut String) -> Result<bool> {
+    fn command(
+        self: &Arc<Self>,
+        command: &str,
+        args: &[String],
+        local: bool,
+        out: &mut String,
+    ) -> Result<bool> {
         let _transition = self.transitions.lock().unwrap();
         let mut state = self.state.lock().unwrap();
         let uri = args.first().map_or("", String::as_str);
@@ -851,7 +884,7 @@ impl Server {
             "config" => return Err(Error(4, "permission denied")),
             "commands" => {
                 for &(name, _, _) in COMMANDS {
-                    if name != "config" {
+                    if name != "config" && (local || name != "mcat_dupes_trash") {
                         let _ = writeln!(out, "command: {name}");
                     }
                 }
@@ -1324,11 +1357,15 @@ mod tests {
     use tokio::io::DuplexStream;
 
     fn connect(server: &Arc<Server>) -> BufReader<DuplexStream> {
+        connect_as(server, true)
+    }
+
+    fn connect_as(server: &Arc<Server>, local: bool) -> BufReader<DuplexStream> {
         let (client, stream) = tokio::io::duplex(4096);
         let (read, write) = tokio::io::split(stream);
         let events = server.events.subscribe();
         let server = Arc::clone(server);
-        tokio::spawn(async move { connection(read, write, &server, events).await });
+        tokio::spawn(async move { connection(read, write, &server, events, local).await });
         BufReader::new(client)
     }
 
@@ -1476,6 +1513,85 @@ mod tests {
             Ok(())
         })
         .await?
+    }
+
+    #[tokio::test]
+    async fn dupes_trash_is_for_local_clients_and_http_requests_are_dropped() -> anyhow::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let db_path = temp.path().join("library.db");
+        let server = create_server(
+            Library::open(&db_path, temp.path())?,
+            ServerPaths {
+                db_path,
+                music_dir: temp.path().to_owned(),
+                playlist_dir: temp.path().join("playlists"),
+            },
+            Some(SystemTime::now()),
+            OutputConfig::Null.into(),
+            None,
+        )?;
+        let denied = "ACK [4@0] {mcat_dupes_trash} permission denied\n";
+        let mut remote = connect_as(&server, false);
+        let mut local = connect(&server);
+        for client in [&mut remote, &mut local] {
+            client.read_line(&mut String::new()).await?;
+        }
+        remote
+            .write_all(b"commands\nmcat_dupes_trash 1 0 0\n")
+            .await?;
+        let commands = read_response(&mut remote).await?;
+        assert!(commands.contains("command: mcat_dupes\n"));
+        assert!(!commands.contains("mcat_dupes_trash"));
+        assert_eq!(read_response(&mut remote).await?, denied);
+        remote
+            .write_all(b"command_list_begin\nmcat_dupes_trash 1 0 0\ncommand_list_end\n")
+            .await?;
+        assert_eq!(read_response(&mut remote).await?, denied);
+        local
+            .write_all(b"commands\nmcat_dupes_trash 1 0 0\n")
+            .await?;
+        assert!(
+            read_response(&mut local)
+                .await?
+                .contains("command: mcat_dupes_trash\n")
+        );
+        assert!(!read_response(&mut local).await?.starts_with("ACK [4@"));
+
+        let mut browser = connect(&server);
+        browser.read_line(&mut String::new()).await?;
+        browser.write_all(b"POST / HTTP/1.1\nping\n").await?;
+        assert_eq!(browser.read_line(&mut String::new()).await?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn local_clients_are_loopback_or_use_the_machine_own_address() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        for peer in ["127.0.0.1", "127.9.9.9", "::1", "::ffff:127.0.0.1"] {
+            assert!(is_local(ip(peer), ip("192.168.1.5")), "{peer}");
+        }
+        assert!(is_local(ip("192.168.1.5"), ip("192.168.1.5")));
+        assert!(is_local(ip("::ffff:192.168.1.5"), ip("192.168.1.5")));
+        assert!(!is_local(ip("192.168.1.9"), ip("192.168.1.5")));
+        assert!(!is_local(ip("fe80::1"), ip("192.168.1.5")));
+    }
+
+    #[test]
+    fn recognises_http_request_lines() {
+        for line in ["GET / HTTP/1.1", "POST /x?y=1 HTTP/1.0"] {
+            let (command, args) = split_command(line);
+            assert!(is_http_request(command, args), "{line}");
+        }
+        for line in [
+            "ping",
+            "find title \"HTTP/1\"",
+            "GET",
+            "mcat_dupes_trash 1 0 0",
+        ] {
+            let (command, args) = split_command(line);
+            assert!(!is_http_request(command, args), "{line}");
+        }
     }
 
     #[test]

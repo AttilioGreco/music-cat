@@ -685,7 +685,7 @@ mod tests {
         fn command(&self, command: &str, values: &[&str]) -> String {
             let mut out = String::new();
             self.server
-                .command(command, &args(values), &mut out)
+                .command(command, &args(values), true, &mut out)
                 .unwrap();
             out
         }
