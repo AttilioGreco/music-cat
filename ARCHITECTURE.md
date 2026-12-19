@@ -13,7 +13,7 @@ non tocca il resto.
 crates/
   mcat-core   # libreria (SQLite), tag, scansione, import/autotag
   mcatd       # daemon: player, coda, server protocollo MPD, server HTTP, output
-  mcat        # CLI: import/organizzazione alla beets + comandi alla mpc
+  mcat        # CLI: ricerca e gestione dei doppioni tramite il daemon MPD
   mcat-gui    # egui/eframe, client MPD puro (funziona anche con il vero mpd)
 deploy/       # config.toml.example, mcatd.service, mcat-gui.desktop
 justfile      # dev, gui, test, lint, fmt, install

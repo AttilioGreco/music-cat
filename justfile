@@ -50,7 +50,7 @@ install: build-release
     systemctl --user stop mcatd; or true
     mkdir -p ~/.local/bin ~/.local/share/applications ~/.config/music-cat ~/.config/systemd/user
     # install replaces the file instead of writing into it: works while the GUI is open
-    install -m755 target/release/mcatd target/release/mcat-gui ~/.local/bin/
+    install -m755 target/release/mcatd target/release/mcat-gui target/release/mcat ~/.local/bin/
     cp deploy/mcat-gui.desktop ~/.local/share/applications/
     test -e ~/.config/music-cat/config.toml; or cp -n deploy/config.toml.example ~/.config/music-cat/config.toml
     cp deploy/mcatd.service ~/.config/systemd/user/
