@@ -324,7 +324,7 @@ impl Server {
             .inspect_err(|error| tracing::warn!(%error, "Cannot open library for duplicate trash"))
             .ok();
         let mut directories = vec![HashSet::new(); group.roots.len()];
-        for song in &group.songs {
+        'songs: for song in &group.songs {
             if song
                 .paths
                 .iter()
@@ -335,7 +335,7 @@ impl Server {
                 continue;
             }
             if self.trash_cancelled() {
-                return;
+                break;
             }
             let kept_path = &song.paths[keep];
             let kept = (!removed.contains(kept_path))
@@ -354,7 +354,7 @@ impl Server {
                     continue;
                 }
                 if self.trash_cancelled() {
-                    return;
+                    break 'songs;
                 }
                 let result = match &kept {
                     Some(kept) if kept_path != copy && kept.unchanged() => {
@@ -385,9 +385,6 @@ impl Server {
         }
         let kept_root = root.join(&group.roots[keep]);
         for (copy_root, directories) in group.roots.iter().zip(directories) {
-            if self.trash_cancelled() {
-                return;
-            }
             self.move_companions(&root, &kept_root, &root.join(copy_root), directories, trash);
         }
     }
@@ -408,6 +405,9 @@ impl Server {
     ) -> std::result::Result<(), &'static str> {
         if copy.path == kept.path || !kept.unchanged() {
             return Err("kept file changed or unavailable");
+        }
+        if same_file(&copy.metadata, &kept.metadata) {
+            return Err("same file as the kept one");
         }
         if self.copy_in_use(copy.relative) {
             return Err("in use");
@@ -440,6 +440,7 @@ impl Server {
         if !copy.unchanged() {
             return Err("copy changed or unavailable");
         }
+        // ponytail: A stalled gio blocks playback control. Add a timeout on the child if needed.
         // Release both locks before propagating a trash worker panic.
         let result = panic::catch_unwind(AssertUnwindSafe(|| move_to_trash(&copy.path, trash)));
         drop(transition);
@@ -455,72 +456,109 @@ impl Server {
         directories: HashSet<PathBuf>,
         trash: &dyn Fn(&Path) -> io::Result<()>,
     ) {
-        if directories.is_empty() || !real_dir(copy_root) || !real_dir(kept_root) {
+        if directories.is_empty() || !real_dir(kept_root) {
             return;
         }
-        let mut pending: Vec<_> = directories.into_iter().collect();
-        let mut visited = HashSet::new();
+        let mut companions = HashSet::new();
         let mut cleanup = HashSet::new();
-        while let Some(dir) = pending.pop() {
-            if self.trash_cancelled() {
-                return;
-            }
-            if !dir.starts_with(copy_root)
+        for dir in directories {
+            if cleanup.contains(&dir)
                 || (kept_root.starts_with(copy_root) && dir.starts_with(kept_root))
-                || !real_dir(&dir)
-                || !visited.insert(dir.clone())
             {
                 continue;
             }
-            cleanup.extend(
-                dir.ancestors()
-                    .take_while(|dir| dir.starts_with(copy_root))
-                    .map(Path::to_owned),
-            );
-            let Ok(entries) = fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                if self.trash_cancelled() {
-                    return;
+            let ancestors = || dir.ancestors().take_while(|dir| dir.starts_with(copy_root));
+            let mut subtree = None;
+            for ancestor in ancestors() {
+                if kept_root.starts_with(ancestor) {
+                    break;
                 }
-                let Ok(kind) = entry.file_type() else {
-                    continue;
+                let Some(entries) = companion_tree(ancestor) else {
+                    break;
                 };
-                let path = entry.path();
-                if kind.is_dir() {
-                    pending.push(path);
-                } else if kind.is_file() && !dupes::is_audio(&path) {
-                    let kept = kept_root.join(path.strip_prefix(copy_root).unwrap());
-                    if identical_files(&path, &kept)
-                        && let Err(reason) = move_to_trash(&path, trash)
-                    {
-                        let relative = path.strip_prefix(root).unwrap_or(&path);
-                        self.dupes
-                            .lock()
-                            .unwrap()
-                            .as_mut()
-                            .unwrap()
-                            .report
-                            .as_mut()
-                            .unwrap()
-                            .skipped
-                            .push((relative.to_owned(), reason));
-                    }
-                }
+                subtree = Some(entries);
+            }
+            if let Some((dirs, files)) = subtree {
+                companions.extend(files);
+                cleanup.extend(dirs);
+                cleanup.extend(ancestors().map(Path::to_owned));
+            }
+        }
+        for path in companions {
+            let kept = kept_root.join(path.strip_prefix(copy_root).unwrap());
+            if identical_files(&path, &kept)
+                && let Err(reason) = move_to_trash(&path, trash)
+            {
+                let relative = path.strip_prefix(root).unwrap_or(&path);
+                self.dupes
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .unwrap()
+                    .report
+                    .as_mut()
+                    .unwrap()
+                    .skipped
+                    .push((relative.to_owned(), reason));
             }
         }
         let mut cleanup: Vec<_> = cleanup.into_iter().collect();
         cleanup.sort_unstable_by_key(|dir| std::cmp::Reverse(dir.components().count()));
         for dir in cleanup {
-            if self.trash_cancelled() {
-                return;
-            }
             if dir != root && !kept_root.starts_with(&dir) && real_dir(&dir) {
                 let _ = fs::remove_dir(dir);
             }
         }
     }
+}
+
+fn companion_tree(dir: &Path) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let mut dirs = vec![dir.to_owned()];
+    let mut files = Vec::new();
+    let mut next = 0;
+    while let Some(dir) = dirs.get(next) {
+        if !real_dir(dir) {
+            return None;
+        }
+        for entry in fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let kind = entry.file_type().ok()?;
+            let path = entry.path();
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if kind.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        [
+                            "jpg", "jpeg", "png", "gif", "webp", "bmp", "txt", "log", "cue", "m3u",
+                            "m3u8", "accurip", "ffp", "md5", "sfv", "nfo", "htm", "html", "ini",
+                            "pdf", "db",
+                        ]
+                        .iter()
+                        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+                    })
+            {
+                fs::File::open(&path).ok()?;
+                files.push(path);
+            } else {
+                return None;
+            }
+        }
+        next += 1;
+    }
+    Some((dirs, files))
+}
+
+fn same_file(_source: &Metadata, _target: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (_source.dev(), _source.ino()) == (_target.dev(), _target.ino())
+    }
+    #[cfg(not(unix))]
+    false
 }
 
 fn unchanged(path: &Path, before: &Metadata) -> bool {
@@ -556,6 +594,7 @@ fn identical_files(path: &Path, kept: &Path) -> bool {
         let target = dupes::file_metadata(kept).ok()??;
         Some(
             source.len() == target.len()
+                && !same_file(&source, &target)
                 && dupes::hash_file(path).ok()? == dupes::hash_file(kept).ok()?
                 && unchanged(kept, &target)
                 && unchanged(path, &source),
@@ -731,7 +770,12 @@ mod tests {
 
     #[tokio::test]
     async fn trash_nested_copies_and_companions_in_both_directions() {
-        for (keep, kept, copy) in [("0", "X", "X/X"), ("1", "X/X", "X")] {
+        for (keep, kept, copy, link) in [
+            ("0", "X", "X/X", false),
+            ("1", "X/X", "X", false),
+            #[cfg(unix)]
+            ("0", "X", "X/X", true),
+        ] {
             let fixture = Fixture::new(&[("X/one.wav", 16), ("X/X/one.wav", 16)]);
             let kept = fixture.music.join(kept);
             let copy = fixture.music.join(copy);
@@ -743,20 +787,16 @@ mod tests {
                 write(&kept.join("X/guard.log"), b"same");
             }
             #[cfg(unix)]
-            std::os::unix::fs::symlink(kept.join("art"), copy.join("link")).unwrap();
-
+            if link {
+                std::os::unix::fs::symlink(kept.join("art"), copy.join("link")).unwrap();
+            }
             fixture.run(keep).await;
 
             assert!(kept.join("one.wav").is_file());
             assert!(kept.join("art/deep/cover.jpg").is_file());
-            assert!(
-                fixture
-                    .trash
-                    .join(copy.strip_prefix(&fixture.music).unwrap())
-                    .join("art/deep/cover.jpg")
-                    .is_file()
-            );
-            assert!(!copy.join("art").exists());
+            let blocked = keep == "1" || link;
+            assert_eq!(copy.join("art/deep/cover.jpg").is_file(), blocked);
+            assert_eq!(copy.join("art").exists(), blocked);
             assert!(!copy.join("one.wav").exists());
             assert!(copy.join("notes/only-here.log").is_file());
             if keep == "1" {
@@ -765,6 +805,53 @@ mod tests {
             }
             assert_eq!(fixture.listing(), "scan: 1\nstate: done\nmoved: 1\n");
         }
+    }
+
+    #[tokio::test]
+    async fn trash_disc_companions_only_from_finished_subtrees() {
+        for wma in [false, true] {
+            let fixture = Fixture::new(&[
+                ("A/Disc 1/one.wav", 16),
+                ("B/Disc 1/one.wav", 16),
+                ("A/Disc 2/two.wav", 32),
+                ("B/Disc 2/two.wav", 32),
+            ]);
+            for album in ["A", "B"] {
+                for cover in ["Cover.JPG", "Disc 1/cover.jpg"] {
+                    write(&fixture.music.join(album).join(cover), b"same");
+                }
+                if wma {
+                    write(&fixture.music.join(album).join("Disc 1/other.wma"), b"same");
+                }
+            }
+
+            fixture.run("0").await;
+
+            assert!(!fixture.music.join("B/Disc 1/one.wav").exists());
+            assert!(!fixture.music.join("B/Disc 2").exists());
+            for cover in ["Cover.JPG", "Disc 1/cover.jpg"] {
+                assert_eq!(fixture.music.join("B").join(cover).is_file(), wma);
+                assert_eq!(fixture.trash.join("B").join(cover).is_file(), !wma);
+            }
+            assert_eq!(fixture.music.join("B/Disc 1/other.wma").is_file(), wma);
+            assert_eq!(fixture.music.join("B").exists(), wma);
+        }
+    }
+
+    #[tokio::test]
+    async fn trash_loose_song_preserves_sibling_folders() {
+        let fixture = Fixture::new(&[("one.wav", 16), ("A/one.wav", 16)]);
+        for folder in ["other", "A/other"] {
+            write(&fixture.music.join(folder).join("cover.jpg"), b"same");
+        }
+        fs::create_dir(fixture.music.join("empty")).unwrap();
+
+        fixture.run("1").await;
+
+        assert!(!fixture.music.join("one.wav").exists());
+        assert!(fixture.music.join("A/one.wav").is_file());
+        assert!(fixture.music.join("other/cover.jpg").is_file());
+        assert!(fixture.music.join("empty").is_dir());
     }
 
     #[tokio::test]
@@ -862,6 +949,8 @@ mod tests {
             ("B/two.wav", 32_000),
         ]);
         let list = fixture.playlists.join("mixed.m3u");
+        write(&fixture.music.join("A/cover.jpg"), b"same");
+        write(&fixture.music.join("B/cover.jpg"), b"same");
         let absolute = fixture.music.join("B/one.wav");
         write(
             &list,
@@ -870,6 +959,10 @@ mod tests {
                 absolute.display()
             ),
         );
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        #[cfg(unix)]
+        fs::set_permissions(&list, fs::Permissions::from_mode(0o664)).unwrap();
         let untouched = fixture.playlists.join("other.m3u");
         write(&untouched, "# B/one.wav\nA/one.wav");
         let unchanged = fs::metadata(&untouched).unwrap().modified().unwrap();
@@ -899,11 +992,16 @@ mod tests {
         );
         assert_eq!(version(), old_version + 1);
         assert_eq!(
-            fs::read_to_string(list).unwrap(),
+            fs::read_to_string(&list).unwrap(),
             format!(
                 "# B/one.wav\r\nA/one.wav\r\n\n{}\nB/two.wav\nother.wav\nA/one.wav",
                 fixture.music.join("A/one.wav").display(),
             )
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&list).unwrap().permissions().mode() & 0o777,
+            0o664
         );
         assert_eq!(
             fs::metadata(untouched).unwrap().modified().unwrap(),
@@ -915,6 +1013,7 @@ mod tests {
                 .contains("skipped: B/two.wav\nreason: in use\n")
         );
         assert!(fixture.music.join("B/two.wav").is_file());
+        assert!(fixture.music.join("B/cover.jpg").is_file());
         let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
         assert_eq!(
             events
@@ -960,13 +1059,18 @@ mod tests {
     #[tokio::test]
     async fn trash_rejects_bad_arguments_and_cancels_between_files() {
         let fixture = Fixture::new(&[
-            ("A/one.wav", 16),
-            ("B/one.wav", 16),
-            ("C/one.wav", 16),
-            ("A/two.wav", 32),
-            ("B/two.wav", 32),
-            ("C/two.wav", 32),
+            ("A/Disc 1/one.wav", 16),
+            ("B/Disc 1/one.wav", 16),
+            ("C/Disc 1/one.wav", 16),
+            ("A/Disc 2/two.wav", 32),
+            ("B/Disc 2/two.wav", 32),
+            ("C/Disc 2/two.wav", 32),
         ]);
+        for album in ["A", "B", "C"] {
+            for cover in ["Disc 1/cover.jpg", "Disc 2/cover.jpg"] {
+                write(&fixture.music.join(album).join(cover), b"same");
+            }
+        }
         let request = |values: &[&str]| {
             fixture
                 .server
@@ -1000,8 +1104,10 @@ mod tests {
         fixture
             .server
             .start_trash(&args(&["1", "0", "0"]), move |path| {
-                notify.notify_one();
-                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                if path.ends_with("one.wav") {
+                    notify.notify_one();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
                 rename(path)
             })
             .unwrap();
@@ -1027,8 +1133,12 @@ mod tests {
         );
         assert_eq!(
             fixture.songs("0"),
-            "size: 60\ncopy: A/one.wav\ncopy: C/one.wav\nsize: 76\ncopy: A/two.wav\ncopy: B/two.wav\ncopy: C/two.wav\n"
+            "size: 60\ncopy: A/Disc 1/one.wav\ncopy: C/Disc 1/one.wav\nsize: 76\ncopy: A/Disc 2/two.wav\ncopy: B/Disc 2/two.wav\ncopy: C/Disc 2/two.wav\n"
         );
+        assert!(!fixture.music.join("B/Disc 1").exists());
+        assert!(fixture.trash.join("B/Disc 1/cover.jpg").is_file());
+        assert!(fixture.music.join("B/Disc 2/cover.jpg").is_file());
+        assert!(fixture.music.join("C/Disc 1/cover.jpg").is_file());
     }
 
     #[tokio::test]

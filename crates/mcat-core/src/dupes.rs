@@ -81,8 +81,19 @@ pub fn find(root: &Path, paths: &[String], progress: &Progress) -> io::Result<Op
         {
             continue;
         }
-        match file_size(&root.join(relative)) {
-            Ok(Some(size)) if seen.insert(relative) => by_size.entry(size).or_default().push(path),
+        match file_metadata(&root.join(relative)) {
+            Ok(Some(metadata)) if metadata.len() != 0 => {
+                #[cfg(unix)]
+                let identity = {
+                    use std::os::unix::fs::MetadataExt;
+                    (metadata.dev(), metadata.ino())
+                };
+                #[cfg(not(unix))]
+                let identity = relative;
+                if seen.insert(identity) {
+                    by_size.entry(metadata.len()).or_default().push(path);
+                }
+            }
             Ok(_) => {}
             Err(error) => tracing::warn!(path, %error, "Skipping unavailable duplicate candidate"),
         }
@@ -191,11 +202,6 @@ fn file_size(path: &Path) -> io::Result<Option<u64>> {
     Ok(file_metadata(path)?
         .map(|metadata| metadata.len())
         .filter(|&size| size != 0))
-}
-
-/// Checks whether the library recognizes this path as audio.
-pub fn is_audio(path: &Path) -> bool {
-    crate::library::is_audio(path)
 }
 
 /// Returns metadata for a regular file with one link and a canonical path.

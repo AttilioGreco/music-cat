@@ -1,6 +1,6 @@
 use std::{
     fmt::Write as _,
-    fs::{self, File},
+    fs::{self, File, Metadata},
     io::{self, Read, Write as _},
     path::{Path, PathBuf},
     sync::Mutex,
@@ -8,7 +8,7 @@ use std::{
 };
 
 use mcat_core::{Library, Track};
-use tempfile::NamedTempFile;
+use tempfile::Builder;
 use tokio::sync::broadcast;
 
 use super::{Error, Result, Server, number, song, tracks_under, utc_timestamp};
@@ -75,7 +75,7 @@ impl Store {
     }
 
     fn write(&self, path: &Path, entries: &[String], create: bool) -> Result<()> {
-        self.write_atomic(path, create, |file| {
+        self.write_atomic(path, create, None, |file| {
             for entry in entries {
                 writeln!(file, "{entry}")?;
             }
@@ -87,13 +87,45 @@ impl Store {
         &self,
         path: &Path,
         create: bool,
+        expected: Option<&Metadata>,
         write: impl FnOnce(&mut File) -> io::Result<()>,
     ) -> Result<()> {
-        let mut temp = NamedTempFile::with_prefix_in(".playlist-", &self.dir).map_err(io_error)?;
+        let permissions = if create {
+            None
+        } else {
+            match fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.is_file() => Some(metadata.permissions()),
+                Ok(_) => None,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(io_error(error)),
+            }
+        };
+        let mut builder = Builder::new();
+        builder.prefix(".playlist-");
+        #[cfg(unix)]
+        if permissions.is_none() {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o666));
+        }
+        let mut temp = builder.tempfile_in(&self.dir).map_err(io_error)?;
         write(temp.as_file_mut()).map_err(io_error)?;
+        if let Some(permissions) = permissions {
+            temp.as_file()
+                .set_permissions(permissions)
+                .map_err(io_error)?;
+        }
         let result = if create {
             temp.persist_noclobber(path)
         } else {
+            if let Some(before) = expected {
+                let after = fs::symlink_metadata(path).map_err(io_error)?;
+                if !after.is_file()
+                    || before.len() != after.len()
+                    || before.modified().map_err(io_error)? != after.modified().map_err(io_error)?
+                {
+                    return Err(Error(52, "playlist changed during rewrite"));
+                }
+            }
             temp.persist(path)
         };
         result.map_err(|error| io_error(error.error))?;
@@ -121,7 +153,7 @@ impl Store {
                     continue;
                 }
                 let path = entry.path();
-                let Some(contents) = read_contents(&path)? else {
+                let Some((contents, before)) = read_contents(&path)? else {
                     continue;
                 };
                 let mut replaced = String::new();
@@ -146,7 +178,9 @@ impl Store {
                     }
                 }
                 if replaced != contents {
-                    self.write_atomic(&path, false, |file| file.write_all(replaced.as_bytes()))?;
+                    self.write_atomic(&path, false, Some(&before), |file| {
+                        file.write_all(replaced.as_bytes())
+                    })?;
                     changed = true;
                 }
             }
@@ -334,10 +368,10 @@ fn require_file(path: &Path) -> Result<()> {
 }
 
 fn read(path: &Path, music_dir: &Path) -> Result<Option<Vec<String>>> {
-    Ok(read_contents(path)?.map(|contents| parse(&contents, music_dir)))
+    Ok(read_contents(path)?.map(|(contents, _)| parse(&contents, music_dir)))
 }
 
-fn read_contents(path: &Path) -> Result<Option<String>> {
+fn read_contents(path: &Path) -> Result<Option<(String, Metadata)>> {
     match require_file(path) {
         Ok(()) => {}
         Err(Error(50, _)) => return Ok(None),
@@ -348,12 +382,13 @@ fn read_contents(path: &Path) -> Result<Option<String>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(io_error(error)),
     };
-    if !file.metadata().map_err(io_error)?.is_file() {
+    let metadata = file.metadata().map_err(io_error)?;
+    if !metadata.is_file() {
         return Ok(None);
     }
     let mut contents = String::new();
     file.read_to_string(&mut contents).map_err(io_error)?;
-    Ok(Some(contents))
+    Ok(Some((contents, metadata)))
 }
 
 #[cfg(unix)]
