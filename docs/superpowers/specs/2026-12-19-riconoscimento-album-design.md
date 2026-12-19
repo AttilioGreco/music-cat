@@ -61,7 +61,33 @@ Lettura dei tag del 19 dicembre, dopo la pulizia dei doppioni:
 
 L'import con beets del 16 dicembre non è un metro di giudizio: `plugins` nella
 configurazione elencava solo `fetchart` ed `embedart`, quindi MusicBrainz era
-spento. **Non sappiamo ancora quanto il metodo funzioni su questa musica.**
+spento.
+
+## Prova del 19 dicembre
+beets 2.15 con MusicBrainz acceso, in sola lettura, su 30 gruppi scelti a caso dentro
+ogni categoria (pochi i casi difficili, quindi non è una stima sull'intera libreria).
+Album giudicato da titolo ed elenco dei brani, senza ascoltare.
+
+| Esito | Gruppi |
+|---|---|
+| Prima proposta con l'album giusto | 24 (19 "forti", 4 "medie", 1 senza raccomandazione) |
+| Nessun album plausibile, e beets non ne consiglia uno | 1 |
+| Nessun nome di album nei tag, ricerca impossibile | 4 |
+| Server MusicBrainz sovraccarico anche al secondo tentativo | 1 |
+
+Nessuna proposta "forte" con l'album sbagliato. Cosa ne ricaviamo:
+- **Edizioni:** spesso 3-5 sono alla pari al 100%. Conferma il raggruppamento per album.
+- **503:** tre ricerche su 26 fallite al primo giro. beets le mostra come "nessun
+  risultato"; noi dobbiamo dire "server occupato, riprova" e attendere di più.
+- **Cinque proposte possono non bastare:** per *The Who Sell Out* (23 brani) e *Warren
+  Zevon* (26) non c'era un'edizione completa adatta. Trovato l'album, cercare fra le
+  sue edizioni quelle con un numero di brani vicino.
+- **Note nel titolo**, come `Coda (Swan Song 20P2-2030, Japan)`: se la ricerca non dà
+  risultati, riprovare senza la parentesi finale.
+- **Anno originale:** quello di MusicBrainz non è sempre migliore (*Honkin' on Bobo*
+  risulta 2003, l'edizione 2004). Va mostrato come ogni altra modifica.
+
+Non ancora provato: tag presenti ma sbagliati.
 
 # Parte 2: come lo implementerei
 
