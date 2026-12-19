@@ -1,6 +1,6 @@
 # Riconoscere gli album e sistemare i tag
 
-Stato: proposta, da approvare. Non c'è ancora codice.
+Stato: rivisto il 19 dicembre dopo una review di Astra. Non c'è ancora codice.
 
 ## Perché
 Una parte della libreria ha tag mancanti o sbagliati. beets risolve il problema
@@ -66,9 +66,12 @@ spento. **Non sappiamo ancora quanto il metodo funzioni su questa musica.**
 # Parte 2: come lo implementerei
 
 ## Obiettivi
-- Da un album: cercare, vedere le proposte con la percentuale, confrontare
-  vecchio e nuovo, confermare, e poter annullare.
+- Da un album o da una cartella: cercare, confrontare vecchio e nuovo, confermare, e
+  poter annullare.
 - Dalla GUI e da `mcat`.
+- Programma per chiunque, non solo per questa libreria: niente chiavi utente,
+  contatti o percorsi personali nel codice. Quello che cambia da utente a utente sta nella
+  configurazione.
 
 ## Cosa non fa
 - Non parte da solo e non accetta proposte da solo, nemmeno al 100%.
@@ -83,18 +86,74 @@ spento. **Non sappiamo ancora quanto il metodo funzioni su questa musica.**
    stessa divisione dei doppioni: logica in `mcat-core`, comandi nel daemon, GUI e
    CLI come client. Pesi e soglie di partenza sono quelli di beets, citato nel codice.
 
-## Pezzi
-**`mcat-core/src/tagger.rs`**, senza rete, quindi facile da provare:
-- confronto tra testi, distanza tra brani, abbinamento, punteggio;
-- da una cartella ai brani dell'album, unendo `Disc 1`, `CD 2` e simili solo se il
-  marcatore è una parola intera e il numero ha una o due cifre.
+## Quali file riconoscere
+La [GUI attuale](../../../crates/mcat-gui/src/mpd/library.rs#L307) raggruppa
+per artista, album e directory ed esclude i brani senza album. Una cartella può
+contenere più album (qui 14, con 169 brani) e un album può occupare più cartelle.
+In 198 cartelle nessun brano ha l'album. Per questo la ricerca
+parte da **un gruppo esplicito di file**.
 
-**`mcat-core/src/retag.rs`**: scrittura dei tag e annullamento.
+- Dalla pagina di un album si parte dai soli brani della pagina. La GUI non ha una
+  pagina delle cartelle: all'inizio quelle, e i file privi di tag, si trattano dalla CLI.
+- Se una cartella contiene più album, si sceglie quale gruppo cercare.
+- Si propone di unire le sottocartelle come `Disc 1` e `CD 2` solo se il marcatore
+  è una parola intera e il numero ha una o due cifre. Si mostra il gruppo prima
+  della ricerca, soprattutto se i tag indicano più album.
+- Il daemon verifica che i file appartengano alla libreria e fissa l'elenco per
+  tutta la ricerca. Cambiare selezione genera una nuova ricerca. I file aggiunti
+  alla cartella dopo l'anteprima restano esclusi.
 
-**`mcatd/src/tagger.rs`**: client MusicBrainz, una ricerca alla volta in background.
-- Almeno un secondo tra una richiesta e l'altra, per tutto il daemon; timeout;
-  attesa più lunga se il server risponde 503.
-- Le risposte restano in memoria: riaprire lo stesso album non rifà le richieste.
+## Ricerca e identificativi
+Il [modello Track](../../../crates/mcat-core/src/library.rs#L38) oggi non espone
+gli ID MusicBrainz. Per la prima versione si propone di leggerli dai file del
+gruppo insieme ai tag originali, distinguendo questi livelli.
+
+| ID MusicBrainz | Cosa identifica |
+|---|---|
+| Release Group | Album che raccoglie più edizioni |
+| Release | Edizione specifica da proporre |
+| Recording | Registrazione che può comparire in più edizioni |
+| Release Track | Traccia in una specifica edizione |
+| Artist | Artista, distinguendo i crediti del brano da quelli dell'album |
+
+1. Se gli ID Release presenti concordano, cercare prima quell'edizione. Se gli
+   ID sono discordanti o l'edizione è incompatibile, segnalarlo e proseguire.
+2. Cercare per artista e album prevalenti nei tag.
+3. Se mancano dati, suggerire artista e album dalle directory e titoli dai nomi
+   dei file. Mostrare la provenienza e chiedere conferma prima di inviare a
+   MusicBrainz valori ricavati dai percorsi. I titoli servono al confronto locale.
+4. Permettere sempre di correggere artista e album o indicare un Release ID.
+   Conservare la provenienza dei suggerimenti per poter aggiungere AcoustID.
+
+## Abbinamento e interpretazione del punteggio
+Usare l'algoritmo ungherese per minimizzare il costo totale delle coppie
+file-traccia, prevedendo anche file senza corrispondenza e tracce mancanti.
+I file senza corrispondenza restano invariati. GUI e CLI mostrano tre indicatori distinti.
+
+- **Somiglianza** calcolata come `100 × (1 − distanza)`. È una misura della
+  corrispondenza dei metadati, senza valore di probabilità.
+- **Completezza** con il numero di coppie, di file esclusi e di tracce mancanti.
+  Una proposta incompleta non riceve mai la raccomandazione forte.
+- **Ambiguità** fra album diversi, quando la seconda voce è vicina alla prima. Lo
+  scarto si calcola prima di arrotondare e la soglia si calibra sul campione.
+
+I dischi famosi hanno molte edizioni quasi identiche: un avviso per ognuna
+comparirebbe quasi sempre e non verrebbe più letto. Perciò le proposte si
+raggruppano per Release Group: **una voce per album**, con le edizioni dentro e la
+più somigliante già scelta. L'anno proposto è quello di uscita originale. Se
+l'edizione resta incerta lo si scrive accanto alla voce, senza allarme.
+
+## Moduli proposti
+- `mcat-core/src/tagger.rs`: raggruppamento, confronto, abbinamento e punteggio,
+  verificabili senza rete.
+- `mcat-core/src/retag.rs`: scrittura, registro e annullamento.
+- `mcatd/src/tagger.rs`: client MusicBrainz e una ricerca alla volta in background.
+  Almeno un secondo tra le richieste di tutto il daemon, timeout, attesa più lunga
+  dopo un 503. Le risposte restano in memoria fino al riavvio; gli abbinamenti si
+  ricalcolano sempre sui file correnti.
+
+Un file si divide in moduli solo quando cresce troppo. Una cache su disco si
+aggiunge solo se quella in memoria si rivela insufficiente.
 
 **Dipendenze nuove:** `ureq` per HTTPS, `deunicode` per gli accenti. `strsim` e
 `serde_json` sono già nel `Cargo.lock`. Per l'abbinamento, una libreria esistente
@@ -103,69 +162,152 @@ oppure una funzione piccola: si decide scrivendolo.
 ## Scrittura sicura
 È il punto più delicato: oggi il daemon non modifica mai i file musicali.
 
-1. Si scrivono solo i campi mostrati nell'anteprima: titolo, artista, album,
+1. Si scrivono solo i campi modificati e mostrati nell'anteprima: titolo, artista, album,
    artista dell'album, anno, traccia, disco e ID MusicBrainz. Il resto (genere,
    copertina, commenti) deve rimanere identico.
-2. Prima si salvano i valori vecchi in una tabella del database.
-3. Si lavora su una copia temporanea nella stessa cartella, la si rilegge, si
-   controlla che durata e altri tag siano intatti, poi sostituisce l'originale con
-   una rinomina atomica. Un file alla volta: serve poco spazio libero.
-4. File illeggibili, collegamenti, o file cambiati dopo la ricerca vengono saltati
-   e segnalati. Un errore non ferma gli altri.
-5. L'annullamento ripristina i valori vecchi, ma salta i file modificati nel
-   frattempo da altri programmi.
+2. Registrare nel database l'operazione e lo stato di ciascun file. Conservare
+   i valori originali, inclusi campi assenti e multipli. I soli valori mostrati
+   in anteprima possono perdere dettagli come la data completa o il totale
+   delle tracce. Niente backup integrale: un album FLAC occupa centinaia di MB.
+   L'annullamento ripristina quindi i tag, non il file byte per byte.
+3. Lavorare su una copia temporanea nella stessa cartella, un file alla volta.
+   Rileggerla, verificare i nuovi valori e la conservazione di audio, copertine
+   e altri tag. Se il formato non permette una verifica affidabile, saltare il file.
+4. Salvare gli hash dell'originale e della copia verificata prima della rinomina
+   atomica. Ricontrollare l'originale subito prima di sostituirlo. Saltare e
+   segnalare file illeggibili, collegamenti e file cambiati dalla ricerca.
+   Registrare l'esito di ciascun file e proseguire sugli altri.
+5. Per annullare, trattare solo i file effettivamente scritti il cui hash
+   coincide ancora con quello successivo alla modifica. Usare le stesse
+   precauzioni della scrittura e segnalare eventuali conflitti.
 
-Alla fine parte una sola scansione incrementale.
+### Registro e recupero dopo un'interruzione
+Schema minimo proposto nel database esistente.
+
+```text
+retag_operations(id, created_at, status, release_mbid, undo_of)
+retag_files(operation_id, path, original_tags, hash_before, hash_after, status)
+```
+
+La rinomina e l'aggiornamento del database sono due operazioni distinte. Al
+riavvio, per ogni file rimasto in preparazione, confrontare il contenuto con
+i due hash. Se coincide con l'originale, la scrittura non è avvenuta. Se coincide
+con la copia, registrarla come completata. Negli altri casi segnalare un
+conflitto senza sovrascrivere nulla.
+
+L'annullamento è una normale operazione al contrario (`undo_of`), con le sue righe e
+i suoi hash: usa lo stesso codice e lo stesso recupero.
+
+Dopo scrittura, annullamento o recupero, invalidare nel database la data dei soli
+file interessati e far partire una scansione incrementale, che così li rilegge. La [scansione incrementale](../../../crates/mcat-core/src/library.rs#L243)
+confronta i tempi di modifica al secondo e può saltare un annullamento immediato.
 
 ## Protocollo
-`mcat_tag_search CARTELLA`, `mcat_tag_cancel`, `mcat_tag` (stato e proposte),
-`mcat_tag_tracks RICERCA PROPOSTA` (vecchio e nuovo), `mcat_tag_apply RICERCA
-PROPOSTA`, `mcat_tag_undo MODIFICA`. Avvisi con `idle`.
-Il client non manda mai i tag da scrivere, solo il numero della proposta; una
-ricerca superata viene rifiutata. Ricerca, scrittura e annullamento sono accettati
-solo da client sulla stessa macchina, come per il cestino dei doppioni.
+Sintassi indicativa, con avvisi tramite `idle`.
+
+- `mcat_tag_search GRUPPO` restituisce un ID ricerca. Il gruppo identifica una
+  cartella o una selezione di file della libreria. Consentire come parametri
+  facoltativi artista e album oppure un Release ID.
+- `mcat_tag RICERCA` restituisce stato e proposte. `mcat_tag_cancel RICERCA`
+  interrompe solo la ricerca indicata, anche con GUI e CLI aperte insieme.
+- `mcat_tag_tracks RICERCA PROPOSTA` mostra tutti i valori vecchi e nuovi,
+  i file esclusi e le tracce mancanti.
+- `mcat_tag_apply RICERCA PROPOSTA` applica l'abbinamento mostrato e restituisce
+  l'ID modifica e gli esiti per file. `mcat_tag_undo MODIFICA` annulla quella modifica.
+
+Il daemon rifiuta riferimenti superati. Il client può correggere la query ma
+non inviare tag da scrivere. Ricerca, cancellazione della ricerca, scrittura e
+annullamento sono riservati ai client locali, come per il cestino dei doppioni.
 
 ## GUI
 Pulsante "Fix tags" nella pagina dell'album, visibile solo se il daemon annuncia i
-comandi.
+comandi. La selezione libera dei brani può arrivare dopo.
 
     Fix tags: Nevermind                                        [ Stop ]
-      (•) 97%  Nirvana - Nevermind   1991 · CD · US · 12 songs
-      ( ) 88%  Nirvana - Nevermind   2011 · CD · 2 discs · 1 song missing
+      (•) 97%  Nirvana - Nevermind   1991 · 12 of 12 songs
+               Edition: [ 1991 · CD · US  v ]   5 similar editions
+      ( ) 61%  Nirvana - Nevermind, It's an Interview   1992 · 4 of 12 songs
 
       #   Now                     New
       1   smells like teen spirt  Smells Like Teen Spirit
       2   In Bloom                In Bloom
                                                [ Write 12 songs ]
 
-Le differenze sono evidenziate. Sotto il 75% compare "Not sure". Se non si trova
-nulla si correggono a mano artista e album e si riprova.
+Evidenziare ogni campo modificato, compresi gli ID. Sotto il 75% compare
+"Not sure". Mostrare anche gli avvisi di incompletezza e ambiguità indipendentemente
+dalla percentuale. Consentire una nuova ricerca manuale e l'annullamento dalla
+schermata con il riepilogo della modifica.
 
 ## CLI
-`mcat tag CARTELLA` cerca ed elenca; `--apply N` mostra le differenze e chiede
-conferma; `mcat tag --undo` annulla l'ultima modifica.
+`mcat tag CARTELLA` cerca ed elenca le proposte con gli ID e gli avvisi.
+Prevedere anche la selezione di file e gli stessi parametri di ricerca della GUI.
+`mcat tag --apply RICERCA PROPOSTA` mostra le differenze e chiede conferma.
+`mcat tag --undo MODIFICA` identifica esplicitamente l'operazione da annullare.
 
-## Privacy
-A MusicBrainz arrivano artista e album, o l'ID; mai percorsi o audio. MusicBrainz
-chiede anche un contatto nell'intestazione del programma: **da decidere con
-l'utente** quale mettere, per esempio l'indirizzo di un repository pubblico. Non si
-usa la sua email senza un permesso esplicito.
+## Servizi esterni e configurazione
+
+| Servizio | Registrazione | Quando serve |
+|---|---|---|
+| MusicBrainz | Nessuna chiave per le ricerche; chiede un contatto nello User-Agent | Subito |
+| AcoustID, chiave applicazione | Una volta sola, dallo sviluppatore; viaggia col programma | Fase 7 |
+| AcoustID, chiave utente | Ogni utente, gratis; obbligatoria per le ricerche dal 1 gennaio 2027 | Fase 7 |
+
+Entrambi i servizi sono gratuiti solo per uso non commerciale. Regole verificate il
+19 dicembre 2026 su [AcoustID](https://acoustid.org/webservice) e
+[MusicBrainz](https://musicbrainz.org/doc/MusicBrainz_API).
+
+Sezione facoltativa nel `config.toml` del daemon:
+
+```toml
+[musicbrainz]
+url = "https://musicbrainz.org"      # o un proprio mirror
+contact = "https://example.org/me"   # URL o email, facoltativo
+
+[acoustid]
+user_key = "..."                      # senza chiave l'impronta audio è spenta
+```
+
+- Ogni utente mette i propri valori. Il repository non contiene chiavi degli utenti.
+- La chiave applicazione non è un segreto: AcoustID chiede di distribuirla col
+  programma. Chi pubblica una versione derivata deve registrare la propria.
+- Se `contact` manca, lo User-Agent porta l'indirizzo del progetto quando sarà
+  pubblico. La ricerca funziona anche senza configurazione.
+- Il limite di una richiesta al secondo non si può togliere per `musicbrainz.org`.
+- La chiave utente viaggia nell'header `Acoustid-User-Key`, mai nell'URL, e resta nel daemon: non compare nei log, nei messaggi di errore o nelle
+  risposte ai client. La GUI sa solo se è presente, e in caso spiega come averla.
+- Per ora la chiave si scrive nel file. Un campo nelle impostazioni della GUI verrà
+  insieme alla pagina delle impostazioni, accettato solo dalla stessa macchina.
+
+**Privacy:** a MusicBrainz arrivano artista e album, o l'ID; mai percorsi o audio. Ad
+AcoustID arriveranno solo impronta e durata.
 
 ## Ordine dei lavori
-0. **Prova con beets** su una decina di album, con configurazione e database
-   temporanei, senza scrivere nei file. Se i risultati sono scarsi si rivede il piano.
-1. Confronto e punteggio in `mcat-core`.
-2. Client MusicBrainz e comandi di ricerca: a questo punto è tutto in sola lettura.
-3. Pagina GUI con proposte e anteprima, ancora senza scrittura.
-4. Scrittura e annullamento, con revisione indipendente.
-5. CLI.
-6. Dopo, con un progetto a parte: impronta audio con `fpcalc` e AcoustID per album e
-   singoli dubbi. Serve una chiave gratuita. È il caso delle canzoni da YouTube.
+0. **Prova con beets su 30 album**, in sola lettura, con configurazione e database
+   temporanei: album ben taggati, raccolte, dischi multipli, tag incompleti, cartelle
+   miste. Si giudica soprattutto se è giusto l'album; l'edizione solo quando è nota.
+1. Modello dati, selezione, abbinamento e punteggio in `mcat-core`.
+2. Client MusicBrainz, configurazione e comandi di ricerca.
+3. CLI in sola lettura per ripetere la prova sullo stesso campione.
+4. Confrontare i risultati con beets e con le edizioni verificate. Contare
+   album corretti, edizioni corrette, casi ambigui e ricerche senza risultati.
+   **Esaminare soprattutto le proposte forti errate** e rivedere pesi e soglie
+   prima di abilitare la scrittura.
+5. GUI con selezione, proposte e anteprima, ancora in sola lettura.
+6. Scrittura, recupero e annullamento in GUI e CLI, con revisione indipendente.
+7. In un progetto successivo, impronta audio con `fpcalc` e AcoustID per album e
+   singoli dubbi, incluse le canzoni da YouTube. Serve la chiave dell'utente.
 
 ## Verifica
-- Punteggio: accenti, "feat.", file fuori ordine, brano mancante, raccolte, dischi
-  multipli, il caso `[SACD] (2012`. Confronto con le percentuali di beets del passo 0.
-- MusicBrainz: risposte salvate su file; i test non usano la rete.
-- Scrittura: copie usa e getta di FLAC, MP3 e M4A. Audio decodificato, copertina e altri
-  tag identici prima e dopo; annullamento; errore a metà; file cambiato.
+- Selezione e punteggio devono coprire accenti, "feat.", file fuori ordine,
+  tracce mancanti o in più, raccolte, dischi multipli, il caso `[SACD] (2012`,
+  edizioni quasi equivalenti, ID discordanti e file senza album.
+- Usare risposte MusicBrainz salvate su file, senza rete nei test. Verificare
+  correzione manuale, assenza della chiave dai log e rifiuto di comandi riferiti a
+  ricerche superate con GUI e CLI concorrenti.
+- Su copie usa e getta di FLAC, MP3 e M4A confrontare audio decodificato,
+  copertine, campi multipli e tag estranei prima e dopo. Provare anche spazio
+  esaurito, modifiche esterne, errore a metà album e riavvio immediatamente
+  prima e dopo la rinomina, sia in scrittura sia in annullamento.
+- Scrivere e annullare nello stesso secondo e verificare che database e file
+  concordino. Verificare che i file esclusi rimangano intatti.
 - Su `~/Music` scrive solo l'utente.
