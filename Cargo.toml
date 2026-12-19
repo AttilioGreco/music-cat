@@ -12,16 +12,19 @@ anyhow = "1.0.105"
 axum = "0.8.9"
 clap = { version = "4.6.10", features = ["derive"] }
 cpal = "0.18.2"
+deunicode = "1.6.2"
 directories = "6.0.0"
 fastrand = "2"
 getrandom = "0.4.4"
 lofty = "0.26.0"
 mcat-core = { path = "crates/mcat-core" }
 notify = "9.0.0"
+regex = "1.13.2"
 rtrb = "0.4.1"
 rusqlite = { version = "0.44.0", features = ["bundled", "functions"] }
 serde = { version = "1.0.230", features = ["derive"] }
 sha2 = "0.11.1"
+strsim = "0.11.1"
 subtle = "2.6.1"
 symphonia = { version = "0.6.1", features = ["all"] }
 tempfile = "3.27.0"

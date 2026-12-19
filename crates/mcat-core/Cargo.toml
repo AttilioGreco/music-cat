@@ -5,9 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+deunicode.workspace = true
 lofty.workspace = true
+regex.workspace = true
 rusqlite.workspace = true
 sha2.workspace = true
+strsim.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 walkdir.workspace = true
