@@ -39,14 +39,23 @@ enum SearchState {
 }
 
 #[derive(Default)]
-struct TrashReport {
-    moved: usize,
-    skipped: Vec<(PathBuf, &'static str)>,
+pub(super) struct TrashReport {
+    pub(super) moved: usize,
+    pub(super) skipped: Vec<(PathBuf, &'static str)>,
 }
 
-struct VerifiedFile<'a> {
+impl TrashReport {
+    pub(super) fn write_to(&self, out: &mut Vec<u8>) {
+        let _ = writeln!(out, "moved: {}", self.moved);
+        for (path, reason) in &self.skipped {
+            let _ = write!(out, "skipped: {}\nreason: {reason}\n", path.display());
+        }
+    }
+}
+
+pub(super) struct VerifiedFile<'a> {
     relative: &'a str,
-    path: PathBuf,
+    pub(super) path: PathBuf,
     metadata: Metadata,
 }
 
@@ -64,7 +73,20 @@ impl<'a> VerifiedFile<'a> {
         })
     }
 
-    fn unchanged(&self) -> bool {
+    pub(super) fn from_metadata(
+        root: &Path,
+        relative: &'a str,
+        metadata: &Metadata,
+    ) -> Option<Self> {
+        let path = root.join(relative);
+        unchanged(&path, metadata).then(|| Self {
+            relative,
+            path,
+            metadata: metadata.clone(),
+        })
+    }
+
+    pub(super) fn unchanged(&self) -> bool {
         unchanged(&self.path, &self.metadata)
     }
 }
@@ -93,7 +115,7 @@ impl Search {
             .ok_or(Error(50, "no such duplicate group"))
     }
 
-    fn busy(&self) -> Result<()> {
+    pub(super) fn busy(&self) -> Result<()> {
         match self.state {
             SearchState::Scanning(_) => Err(Error(56, "duplicate search already running")),
             SearchState::Trashing { .. } => Err(Error(56, "duplicate trash already running")),
@@ -110,6 +132,7 @@ impl Server {
             if let Some(search) = search.as_ref() {
                 search.busy()?;
             }
+            self.editions.lock().unwrap().busy()?;
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -189,10 +212,7 @@ impl Server {
                 };
                 let _ = writeln!(out, "state: {state}");
                 if let Some(report) = &search.report {
-                    let _ = writeln!(out, "moved: {}", report.moved);
-                    for (path, reason) in &report.skipped {
-                        let _ = write!(out, "skipped: {}\nreason: {reason}\n", path.display());
-                    }
+                    report.write_to(out);
                 }
                 for (index, group) in search.groups.iter().enumerate() {
                     let (mut songs, mut bytes) = (0, 0);
@@ -257,6 +277,7 @@ impl Server {
             if let Some(search) = search.as_ref() {
                 search.busy()?;
             }
+            self.editions.lock().unwrap().busy()?;
             let search = search
                 .as_mut()
                 .filter(|search| search.id == scan && matches!(search.state, SearchState::Done))
@@ -396,7 +417,7 @@ impl Server {
         state.player.uses_path(copy)
     }
 
-    fn move_song(
+    pub(super) fn move_song(
         &self,
         copy: &VerifiedFile<'_>,
         kept: &VerifiedFile<'_>,
@@ -512,7 +533,7 @@ impl Server {
     }
 }
 
-fn companion_tree(dir: &Path) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
+pub(super) fn companion_tree(dir: &Path) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
     let mut dirs = vec![dir.to_owned()];
     let mut files = Vec::new();
     let mut next = 0;
@@ -582,7 +603,7 @@ fn unchanged(path: &Path, before: &Metadata) -> bool {
         && matches!((before.modified(), after.modified()), (Ok(a), Ok(b)) if a == b)
 }
 
-fn real_dir(path: &Path) -> bool {
+pub(super) fn real_dir(path: &Path) -> bool {
     path.symlink_metadata()
         .is_ok_and(|metadata| metadata.is_dir())
         && path.canonicalize().is_ok_and(|canonical| canonical == path)
@@ -603,7 +624,7 @@ fn identical_files(path: &Path, kept: &Path) -> bool {
     path != kept && files() == Some(true)
 }
 
-fn gio_trash(path: &Path) -> io::Result<()> {
+pub(super) fn gio_trash(path: &Path) -> io::Result<()> {
     let output = Command::new("gio")
         .arg("trash")
         .arg("--")
@@ -620,7 +641,7 @@ fn gio_trash(path: &Path) -> io::Result<()> {
     }
 }
 
-fn move_to_trash(
+pub(super) fn move_to_trash(
     path: &Path,
     trash: &dyn Fn(&Path) -> io::Result<()>,
 ) -> std::result::Result<(), &'static str> {
@@ -635,27 +656,27 @@ fn move_to_trash(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::mpd::{OutputConfig, ServerPaths, create_server};
     use std::{sync::mpsc, time::Duration};
     use tempfile::TempDir;
 
-    struct Fixture {
-        server: Arc<Server>,
-        music: PathBuf,
-        playlists: PathBuf,
-        trash: PathBuf,
+    pub(in crate::mpd) struct Fixture {
+        pub(in crate::mpd) server: Arc<Server>,
+        pub(in crate::mpd) music: PathBuf,
+        pub(in crate::mpd) playlists: PathBuf,
+        pub(in crate::mpd) trash: PathBuf,
         _temp: TempDir,
     }
 
-    fn write(path: &Path, contents: impl AsRef<[u8]>) {
+    pub(in crate::mpd) fn write(path: &Path, contents: impl AsRef<[u8]>) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, contents).unwrap();
     }
 
     impl Fixture {
-        fn new(songs: &[(&str, u32)]) -> Self {
+        pub(in crate::mpd) fn new(songs: &[(&str, u32)]) -> Self {
             let temp = tempfile::tempdir().unwrap();
             let music = temp.path().canonicalize().unwrap().join("music");
             let trash = temp.path().join("trash");
@@ -697,7 +718,7 @@ mod tests {
             }
         }
 
-        fn rename_to_trash(&self) -> impl Fn(&Path) -> io::Result<()> + use<> {
+        pub(in crate::mpd) fn rename_to_trash(&self) -> impl Fn(&Path) -> io::Result<()> + use<> {
             let root = self.music.clone();
             let trash = self.trash.clone();
             move |path| {
@@ -721,7 +742,7 @@ mod tests {
             String::from_utf8(out).unwrap()
         }
 
-        fn command(&self, command: &str, values: &[&str]) -> String {
+        pub(in crate::mpd) fn command(&self, command: &str, values: &[&str]) -> String {
             let mut out = String::new();
             self.server
                 .command(command, &args(values), true, &mut out)
@@ -764,7 +785,7 @@ mod tests {
         }
     }
 
-    fn args(values: &[&str]) -> Vec<String> {
+    pub(in crate::mpd) fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
     }
 

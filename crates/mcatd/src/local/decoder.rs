@@ -16,10 +16,13 @@ use symphonia::{
     core::{
         codecs::{
             CodecParameters,
-            audio::{AudioDecoder, well_known::CODEC_ID_AAC},
+            audio::{
+                AudioCodecParameters, AudioDecoder, AudioDecoderOptions,
+                well_known::{CODEC_ID_AAC, CODEC_ID_FLAC},
+            },
         },
         errors::Error as DecodeError,
-        formats::{FormatReader, SeekMode, SeekTo, TrackType, probe::Hint},
+        formats::{FormatReader, SeekMode, SeekTo, Track, TrackType, probe::Hint},
         io::MediaSourceStream,
         meta::RawValue,
         units::{Time, TimeBase, Timestamp},
@@ -51,21 +54,69 @@ pub(super) struct Decoder {
     eof: bool,
 }
 
+fn audio_reader(path: &Path) -> Result<Box<dyn FormatReader>> {
+    let source = MediaSourceStream::new(Box::new(File::open(path)?), Default::default());
+    let mut hint = Hint::new();
+    if let Some(extension) = path.extension().and_then(|ext| ext.to_str()) {
+        hint.with_extension(extension);
+    }
+    Ok(get_probe().probe(&hint, source, Default::default(), Default::default())?)
+}
+
+fn audio_track(reader: &dyn FormatReader) -> Result<(&Track, &AudioCodecParameters)> {
+    let track = reader
+        .default_track(TrackType::Audio)
+        .context("no audio track")?;
+    let Some(CodecParameters::Audio(params)) = &track.codec_params else {
+        bail!("missing audio codec parameters");
+    };
+    Ok((track, params))
+}
+
+pub(crate) fn verify_audio(path: &Path, duration: Duration) -> Result<()> {
+    let mut reader = audio_reader(path)?;
+    let (track, params) = audio_track(&*reader)?;
+    let (track_id, expected_frames) = (track.id, track.num_frames);
+    let flac = params.codec == CODEC_ID_FLAC;
+    let native_flac = flac && reader.format_info().short_name == "flac";
+    let mut codec =
+        get_codecs().make_audio_decoder(params, &AudioDecoderOptions::default().verify(flac))?;
+    let mut decoded = 0.0;
+    let mut frames = 0_u64;
+    while let Some(packet) = reader.next_packet()? {
+        if packet.track_id != track_id {
+            continue;
+        }
+        // The native demuxer can resynchronize past a bad FLAC frame.
+        ensure!(
+            !native_flac || u64::try_from(packet.pts.get()) == Ok(frames),
+            "missing FLAC frames"
+        );
+        // Unlike playback, refuse any error: this copy may become the only one.
+        let audio = codec.decode(&packet)?;
+        let rate = audio.spec().rate();
+        ensure!(rate > 0, "missing sample rate");
+        frames += audio.frames() as u64;
+        decoded += audio.frames() as f64 / f64::from(rate);
+    }
+    ensure!(frames > 0, "no decoded audio");
+    if flac {
+        let verified = codec.finalize().verify_ok;
+        ensure!(verified != Some(false), "FLAC verification failed");
+        ensure!(
+            expected_frames.map_or(verified.is_some(), |expected| frames == expected),
+            "incomplete FLAC audio"
+        );
+    } else {
+        ensure!(decoded + 0.5 >= duration.as_secs_f64(), "incomplete audio");
+    }
+    Ok(())
+}
+
 impl Decoder {
     pub(super) fn open(path: &Path, position: Duration) -> Result<Self> {
-        let source = MediaSourceStream::new(Box::new(File::open(path)?), Default::default());
-        let mut hint = Hint::new();
-        if let Some(extension) = path.extension().and_then(|ext| ext.to_str()) {
-            hint.with_extension(extension);
-        }
-        let mut reader =
-            get_probe().probe(&hint, source, Default::default(), Default::default())?;
-        let track = reader
-            .default_track(TrackType::Audio)
-            .context("no audio track")?;
-        let Some(CodecParameters::Audio(params)) = &track.codec_params else {
-            bail!("missing audio codec parameters");
-        };
+        let mut reader = audio_reader(path)?;
+        let (track, params) = audio_track(&*reader)?;
         let track_id = track.id;
         let time_base = track.time_base;
         let mut codec = get_codecs().make_audio_decoder(params, &Default::default())?;

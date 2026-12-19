@@ -37,6 +37,8 @@ use crate::{
 mod art;
 #[path = "dupes.rs"]
 mod dupes;
+#[path = "editions.rs"]
+mod editions;
 #[path = "playlists.rs"]
 mod playlists;
 
@@ -82,6 +84,11 @@ const COMMANDS: &[(&str, usize, usize)] = &[
     ("mcat_dupes_scan", 0, 0),
     ("mcat_dupes_songs", 2, 2),
     ("mcat_dupes_trash", 3, 3),
+    ("mcat_editions", 0, 0),
+    ("mcat_editions_cancel", 0, 0),
+    ("mcat_editions_scan", 0, 0),
+    ("mcat_editions_songs", 3, 3),
+    ("mcat_editions_trash", 3, 3),
     ("move", 2, 2),
     ("moveid", 2, 2),
     ("next", 0, 0),
@@ -184,6 +191,7 @@ type TestProbe = Box<dyn Fn() -> Vec<sonos::Speaker> + Send + Sync>;
 pub(crate) struct Server {
     state: Mutex<State>,
     dupes: Mutex<Option<dupes::Search>>,
+    editions: Mutex<editions::Search>,
     // Duplicate searches must not wake bare idle, even if the standard event queue lags.
     dupes_events: watch::Sender<()>,
     transitions: Arc<Mutex<()>>,
@@ -449,6 +457,7 @@ fn create_server(
             pending_scan: None,
         }),
         dupes: Mutex::default(),
+        editions: Mutex::default(),
         dupes_events: watch::Sender::new(()),
         transitions,
         local,
@@ -463,6 +472,10 @@ fn create_server(
 
 /// The MPD port has no authentication, so commands which change files are
 /// reserved to clients on this machine.
+fn local_only(command: &str) -> bool {
+    matches!(command, "mcat_dupes_trash" | "mcat_editions_trash")
+}
+
 fn is_local(peer: IpAddr, own: IpAddr) -> bool {
     let peer = peer.to_canonical();
     peer.is_loopback() || peer == own.to_canonical()
@@ -820,6 +833,9 @@ impl Server {
         binary_limit: &mut usize,
         out: &mut Vec<u8>,
     ) -> Result<bool> {
+        if !local && local_only(command) {
+            return Err(Error(4, "permission denied"));
+        }
         match command {
             "binarylimit" => art::set_limit(binary_limit, &args[0])?,
             "mcat_discover" => self.discover_sonos().await,
@@ -827,8 +843,12 @@ impl Server {
             "mcat_dupes_cancel" => self.cancel_dupes(),
             "mcat_dupes_scan" => self.start_dupes()?,
             "mcat_dupes_songs" => self.list_dupe_songs(&args, out)?,
-            "mcat_dupes_trash" if !local => return Err(Error(4, "permission denied")),
             "mcat_dupes_trash" => self.trash_dupes(&args)?,
+            "mcat_editions" => self.list_editions(out),
+            "mcat_editions_cancel" => self.cancel_editions(),
+            "mcat_editions_scan" => self.start_editions()?,
+            "mcat_editions_songs" => self.list_edition_songs(&args, out)?,
+            "mcat_editions_trash" => self.trash_editions(&args)?,
             "albumart" | "readpicture" => {
                 self.artwork(command, &args, *binary_limit, out).await?;
             }
@@ -884,7 +904,7 @@ impl Server {
             "config" => return Err(Error(4, "permission denied")),
             "commands" => {
                 for &(name, _, _) in COMMANDS {
-                    if name != "config" && (local || name != "mcat_dupes_trash") {
+                    if name != "config" && (local || !local_only(name)) {
                         let _ = writeln!(out, "command: {name}");
                     }
                 }

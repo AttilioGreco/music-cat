@@ -238,6 +238,11 @@ impl Library {
                     tracing::warn!(path = %relative.display(), "Skipping non-UTF-8 path");
                     continue;
                 };
+                // A line break would split the protocol's replies, as in MPD.
+                if path.contains(['\n', '\r']) {
+                    tracing::warn!(path = ?path, "Skipping path with a line break");
+                    continue;
+                }
                 let path = path.replace(std::path::MAIN_SEPARATOR, "/");
                 let modified = entry.metadata()?.modified()?;
                 let mtime = match modified.duration_since(UNIX_EPOCH) {

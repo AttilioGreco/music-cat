@@ -1,4 +1,5 @@
 mod decoder;
+pub(crate) use decoder::verify_audio;
 mod stream;
 
 use std::{
