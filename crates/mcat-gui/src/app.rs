@@ -22,6 +22,7 @@ mod albums;
 mod artists;
 mod covers;
 mod duplicates;
+mod editions;
 mod playlists;
 mod queue;
 mod search;
@@ -67,6 +68,9 @@ struct Model {
     can_list_duplicates: bool,
     can_trash_duplicates: bool,
     duplicates: Option<crate::mpd::Duplicates>,
+    can_list_editions: bool,
+    can_trash_editions: bool,
+    editions: Option<crate::mpd::Editions>,
     albums: Option<Arc<Vec<Album>>>,
     artists: Option<Result<Arc<Vec<Artist>>, String>>,
     playlist: Option<PlaylistData>,
@@ -87,6 +91,8 @@ pub struct App {
     search: search::State,
     artists: artists::State,
     duplicates: duplicates::State,
+    editions: editions::State,
+    show_editions: bool,
     covers: covers::Covers,
     model: Model,
     discovering: bool,
@@ -125,7 +131,7 @@ impl App {
             View::Albums
         } else if startup == "artists" {
             View::Artists
-        } else if startup == "duplicates" {
+        } else if matches!(startup.as_str(), "duplicates" | "editions") {
             View::Duplicates
         } else {
             View::Home
@@ -143,6 +149,8 @@ impl App {
             search: search::State::new(startup_search),
             artists: artists::State::default(),
             duplicates: duplicates::State::default(),
+            editions: editions::State::default(),
+            show_editions: startup == "editions",
             covers: covers::Covers::default(),
             model: Model::default(),
             discovering: false,
@@ -166,7 +174,8 @@ impl App {
         self.startup_album = None;
         if self.view != view {
             self.artists.invalidate();
-            self.duplicates.close_dialog();
+            self.duplicates.job.dialog = None;
+            self.editions.job.dialog = None;
             self.search.focus = view == View::Search;
             self.history.push(std::mem::replace(&mut self.view, view));
         }
@@ -176,7 +185,8 @@ impl App {
         self.startup_album = None;
         if let Some(view) = self.history.pop() {
             self.artists.invalidate();
-            self.duplicates.close_dialog();
+            self.duplicates.job.dialog = None;
+            self.editions.job.dialog = None;
             self.search.focus = view == View::Search;
             self.view = view;
         }
@@ -229,7 +239,7 @@ impl App {
                 self.navigate(view);
             }
         }
-        if self.model.can_list_duplicates
+        if (self.model.can_list_duplicates || self.model.can_list_editions)
             && nav_item(ui, icon::COPY, "Duplicates", self.view == View::Duplicates)
         {
             self.navigate(View::Duplicates);
@@ -661,8 +671,10 @@ impl App {
     }
 
     fn draw(&mut self, ui: &mut Ui) {
+        let trash_dialog =
+            self.duplicates.job.dialog.is_some() || self.editions.job.dialog.is_some();
         if self.dialog.is_none()
-            && !self.duplicates.has_dialog()
+            && !trash_dialog
             && !self.history.is_empty()
             && ui.input_mut(|input| {
                 input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft)
@@ -671,7 +683,7 @@ impl App {
         {
             self.back();
         }
-        if !self.duplicates.has_dialog()
+        if !trash_dialog
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::F))
         {
             self.navigate(View::Search);
@@ -750,6 +762,7 @@ impl App {
             });
         self.dialog(ui.ctx());
         self.duplicates_dialog(ui.ctx());
+        self.editions_dialog(ui.ctx());
         self.show_toast(ui.ctx());
     }
 }
@@ -762,10 +775,14 @@ impl eframe::App for App {
                     can_discover,
                     can_list_duplicates,
                     can_trash_duplicates,
+                    can_list_editions,
+                    can_trash_editions,
                 } => {
                     self.model.can_discover = can_discover;
                     self.model.can_list_duplicates = can_list_duplicates;
                     self.model.can_trash_duplicates = can_trash_duplicates;
+                    self.model.can_list_editions = can_list_editions;
+                    self.model.can_trash_editions = can_trash_editions;
                     self.model.connected = true;
                     self.toast = None;
                 }
@@ -779,6 +796,10 @@ impl eframe::App for App {
                     self.model.can_trash_duplicates = false;
                     self.model.duplicates = None;
                     self.duplicates = duplicates::State::default();
+                    self.model.can_list_editions = false;
+                    self.model.can_trash_editions = false;
+                    self.model.editions = None;
+                    self.editions.disconnect();
                     self.discovering = false;
                     self.seek = None;
                     self.volume_due = None;
@@ -837,18 +858,29 @@ impl eframe::App for App {
                 Event::Artist(revision, details) => self.artists.receive(revision, details),
                 Event::Search(revision, results) => self.search.receive(revision, results),
                 Event::DiscoveryFinished => self.discovering = false,
-                Event::Duplicates(status) => {
-                    self.duplicates
-                        .receive(self.model.duplicates.as_ref(), &status);
-                    self.model.duplicates = Some(status);
+                Event::DuplicateJobs(duplicates, editions) => {
+                    if let Some(status) = &duplicates {
+                        self.duplicates
+                            .receive(self.model.duplicates.as_ref(), status);
+                    }
+                    if let Some(status) = &editions {
+                        self.editions.receive(self.model.editions.as_ref(), status);
+                    }
+                    self.model.duplicates = duplicates;
+                    self.model.editions = editions;
                 }
                 Event::DuplicateSongs(scan, group, songs) => {
                     self.duplicates.receive_songs(scan, group, songs);
                 }
+                Event::EditionSongs(group, keep, revision, songs) => {
+                    self.editions.receive_songs(group, keep, revision, songs);
+                }
                 Event::Error(error) => self.toast = Some((error, Instant::now() + TOAST_DURATION)),
             }
         }
-        if self.duplicates.poll(ctx) {
+        let poll_duplicates = self.duplicates.job.poll(ctx);
+        let poll_editions = self.editions.job.poll(ctx);
+        if poll_duplicates || poll_editions {
             self.dispatch(Action::LoadDuplicates);
         }
         if std::mem::take(&mut self.state_dirty) {
@@ -878,8 +910,8 @@ impl eframe::App for App {
             && (self.view != View::Search || self.search.loaded())
             && (self.view != View::Artists || self.model.artists.is_some())
             && (self.view != View::Duplicates
-                || !self.model.can_list_duplicates
-                || self.model.duplicates.is_some())
+                || ((!self.model.can_list_duplicates || self.model.duplicates.is_some())
+                    && (!self.model.can_list_editions || self.model.editions.is_some())))
             && (!matches!(self.view, View::Artist(_)) || self.artists.loaded())
             && self.covers.pending.is_empty();
         if self

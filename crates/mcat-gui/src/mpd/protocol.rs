@@ -148,19 +148,25 @@ impl DupeState {
     }
 }
 
+pub type Duplicates = JobStatus<DupeGroup>;
+pub type Editions = JobStatus<EditionGroup>;
+
 #[derive(PartialEq, Eq)]
-pub struct Duplicates {
+pub struct JobStatus<G> {
     pub scan: Option<u64>,
     pub state: DupeState,
     pub done: u64,
     pub total: u64,
     pub moved: Option<u64>,
     pub skipped: Vec<(String, String)>,
-    pub groups: Vec<DupeGroup>,
+    pub groups: Vec<G>,
 }
 
-impl Duplicates {
-    pub(super) fn from_fields(fields: Fields) -> Result<Self> {
+impl<G> JobStatus<G> {
+    fn parse(
+        fields: Fields,
+        mut parse_group: impl FnMut(&mut Vec<G>, &str, String) -> Result<()>,
+    ) -> Result<Self> {
         let state = match fields.values("state").next() {
             Some("idle") => DupeState::Idle,
             Some("scanning") => DupeState::Scanning,
@@ -192,26 +198,128 @@ impl Duplicates {
                         status.skipped.push((path, value));
                     }
                 }
-                "group" => status.groups.push(DupeGroup {
-                    index: dupe_number(&value)?,
-                    songs: 0,
-                    bytes: 0,
-                    roots: Vec::new(),
-                }),
-                key => {
-                    if let Some(group) = status.groups.last_mut() {
-                        match key {
-                            "songs" => group.songs = dupe_number(&value)?,
-                            "bytes" => group.bytes = dupe_number(&value)?,
-                            "root" => group.roots.push(value),
-                            _ => {}
-                        }
-                    }
-                }
+                key => parse_group(&mut status.groups, key, value)?,
             }
         }
         Ok(status)
     }
+}
+
+impl Duplicates {
+    pub(super) fn from_fields(fields: Fields) -> Result<Self> {
+        Self::parse(fields, |groups, key, value| {
+            if key == "group" {
+                groups.push(DupeGroup {
+                    index: dupe_number(&value)?,
+                    songs: 0,
+                    bytes: 0,
+                    roots: Vec::new(),
+                });
+            } else if let Some(group) = groups.last_mut() {
+                match key {
+                    "songs" => group.songs = dupe_number(&value)?,
+                    "bytes" => group.bytes = dupe_number(&value)?,
+                    "root" => group.roots.push(value),
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+impl Editions {
+    pub(super) fn from_fields(fields: Fields) -> Result<Self> {
+        Self::parse(fields, |groups, key, value| {
+            if key == "group" {
+                groups.push(EditionGroup {
+                    index: dupe_number(&value)?,
+                    ..EditionGroup::default()
+                });
+            } else if let Some(group) = groups.last_mut() {
+                match key {
+                    "artist" => group.artist = value,
+                    "title" => group.title = value,
+                    "edition" => group.editions.push(Edition {
+                        index: dupe_number(&value)?,
+                        ..Edition::default()
+                    }),
+                    key => {
+                        if let Some(edition) = group.editions.last_mut() {
+                            match key {
+                                "album" => edition.album = value,
+                                "songs" => edition.songs = dupe_number(&value)?,
+                                "bytes" => edition.bytes = dupe_number(&value)?,
+                                "lossless" => edition.lossless = dupe_number::<u8>(&value)? != 0,
+                                "bitrate" => edition.bitrate = dupe_number(&value)?,
+                                "folder" => edition.folders.push(value),
+                                "frees" => edition.frees = dupe_number(&value)?,
+                                "stays" => edition.stays = dupe_number(&value)?,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct EditionGroup {
+    pub index: usize,
+    pub artist: String,
+    pub title: String,
+    pub editions: Vec<Edition>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Edition {
+    pub index: usize,
+    pub album: String,
+    pub songs: u64,
+    pub bytes: u64,
+    pub lossless: bool,
+    pub bitrate: u64,
+    pub folders: Vec<String>,
+    pub frees: u64,
+    pub stays: u64,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct EditionSong {
+    pub edition: usize,
+    pub path: String,
+    pub title: String,
+    pub time: u64,
+    pub kept: Option<String>,
+}
+
+pub(super) fn edition_songs(fields: Fields) -> Result<Vec<EditionSong>> {
+    let mut edition = 0;
+    let mut songs = Vec::<EditionSong>::new();
+    for (key, value) in fields.0 {
+        match key.as_str() {
+            "edition" => edition = dupe_number(&value)?,
+            "song" => songs.push(EditionSong {
+                edition,
+                path: value,
+                ..EditionSong::default()
+            }),
+            key => {
+                if let Some(song) = songs.last_mut() {
+                    match key {
+                        "title" => song.title = value,
+                        "time" => song.time = dupe_number(&value)?,
+                        "kept" => song.kept = Some(value),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    Ok(songs)
 }
 
 #[derive(PartialEq, Eq)]
@@ -254,7 +362,7 @@ fn dupe_number<T: std::str::FromStr>(value: &str) -> Result<T> {
 fn invalid_duplicates() -> Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        "invalid MPD duplicates response",
+        "invalid MPD duplicate or edition response",
     )
     .into()
 }
@@ -485,6 +593,100 @@ fn read_line(reader: &mut impl BufRead, running: Option<&AtomicBool>) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edition_status_parses_groups_and_trash_report() {
+        let reply = b"scan: 42\nstate: done\nmoved: 3\n\
+            skipped: B/one.wav\nreason: kept file does not play to the end\n\
+            group: 4\nartist: The Band\ntitle: An Album\n\
+            edition: 0\nalbum: An Album (Remaster)\nsongs: 12\nbytes: 4000\nlossless: 1\nbitrate: 1100\n\
+            folder: A/CD 1\nfolder: A/CD 2\nfrees: 1200\nstays: 0\n\
+            edition: 2\nalbum: An Album\nsongs: 10\nbytes: 1200\nlossless: 0\nbitrate: 320\n\
+            folder: B\nfrees: 3500\nstays: 2\n\
+            group: 8\nartist: Another Band\ntitle: Another Album\n\
+            edition: 1\nalbum: Another Album\nsongs: 2\nbytes: 10\nlossless: 0\nbitrate: 0\nfrees: 0\nstays: 0\nOK\n";
+        let fields = read_response(&mut reply.as_slice(), None).unwrap();
+        let status = Editions::from_fields(fields).unwrap();
+        assert_eq!(
+            (status.scan, status.state, status.moved),
+            (Some(42), DupeState::Done, Some(3))
+        );
+        assert_eq!(
+            status.skipped,
+            [(
+                "B/one.wav".into(),
+                "kept file does not play to the end".into()
+            )]
+        );
+        assert_eq!(status.groups.len(), 2);
+        let group = &status.groups[0];
+        assert_eq!(group.index, 4);
+        assert_eq!(group.artist, "The Band");
+        assert_eq!(group.title, "An Album");
+        assert_eq!(
+            group.editions,
+            [
+                Edition {
+                    index: 0,
+                    album: "An Album (Remaster)".into(),
+                    songs: 12,
+                    bytes: 4000,
+                    lossless: true,
+                    bitrate: 1_100,
+                    folders: vec!["A/CD 1".into(), "A/CD 2".into()],
+                    frees: 1200,
+                    stays: 0,
+                },
+                Edition {
+                    index: 2,
+                    album: "An Album".into(),
+                    songs: 10,
+                    bytes: 1200,
+                    lossless: false,
+                    bitrate: 320,
+                    folders: vec!["B".into()],
+                    frees: 3500,
+                    stays: 2,
+                },
+            ]
+        );
+        assert_eq!(status.groups[1].index, 8);
+        assert_eq!(status.groups[1].editions[0].index, 1);
+    }
+
+    #[test]
+    fn edition_song_reply_parses_matches_and_unmatched_tracks() {
+        let reply = b"edition: 0\nsong: Original/one.flac\ntitle: One\ntime: 95\n\
+            edition: 3\nsong: Remaster/one.wav\ntitle: One\ntime: 96\nkept: Original/one.flac\n\
+            edition: 3\nsong: Remaster/bonus.wav\ntitle: Bonus\ntime: 120\nOK\n";
+        let fields = read_response(&mut reply.as_slice(), None).unwrap();
+        assert_eq!(
+            edition_songs(fields).unwrap(),
+            [
+                EditionSong {
+                    edition: 0,
+                    path: "Original/one.flac".into(),
+                    title: "One".into(),
+                    time: 95,
+                    kept: None
+                },
+                EditionSong {
+                    edition: 3,
+                    path: "Remaster/one.wav".into(),
+                    title: "One".into(),
+                    time: 96,
+                    kept: Some("Original/one.flac".into())
+                },
+                EditionSong {
+                    edition: 3,
+                    path: "Remaster/bonus.wav".into(),
+                    title: "Bonus".into(),
+                    time: 120,
+                    kept: None
+                },
+            ]
+        );
+    }
 
     #[test]
     fn duplicate_states_and_progress() {

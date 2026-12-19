@@ -1,6 +1,6 @@
 # Edizioni ripetute: tenere un solo album
 
-Stato: approvata. Passi 1 e 2 fatti e revisionati, manca il passo 3.
+Stato: fatta. Manca solo la pulizia della libreria reale, che lancia l'utente.
 
 ## Perché
 Dopo la pulizia delle copie identiche restano gli stessi album in stampe diverse

@@ -6,41 +6,52 @@ use std::{
 
 use super::{App, albums::page_title};
 use crate::{
-    mpd::{Action, DupeGroup, DupeSong, DupeState, Duplicates},
+    mpd::{Action, DupeGroup, DupeSong, DupeState, Duplicates, JobStatus},
     theme,
 };
 use eframe::egui::{self, Align, Button, Frame, Label, Layout, RichText, ScrollArea, Ui};
 
 #[derive(Default)]
 pub(super) struct State {
-    keep: HashMap<usize, usize>,
-    songs: HashMap<(u64, usize), Songs>,
-    dialog: Option<Confirmation>,
-    poll_due: Option<Instant>,
-    pending: bool,
+    pub job: Job,
+    songs: HashMap<(u64, usize), Songs<DupeSong>>,
 }
 
-enum Songs {
+pub(super) enum Songs<T> {
     Loading,
-    Loaded(Vec<DupeSong>),
+    Loaded(Vec<T>),
     Failed,
 }
 
-struct Confirmation {
-    scan: u64,
-    group: usize,
-    keep: usize,
-    focus_cancel: bool,
+pub(super) struct Confirmation {
+    pub scan: u64,
+    pub group: usize,
+    pub keep: usize,
+    pub focus_cancel: bool,
 }
 
-impl State {
-    pub(super) fn receive(&mut self, previous: Option<&Duplicates>, status: &Duplicates) {
-        if previous.is_none_or(|old| old.scan != status.scan) {
+#[derive(Default)]
+pub(super) struct Job {
+    scan: Option<u64>,
+    pub keep: HashMap<usize, usize>,
+    pub dialog: Option<Confirmation>,
+    poll_due: Option<Instant>,
+    pub pending: bool,
+}
+
+impl Job {
+    pub(super) fn receive<G: PartialEq>(
+        &mut self,
+        previous: Option<&JobStatus<G>>,
+        status: &JobStatus<G>,
+    ) -> bool {
+        if status.scan.is_some() && self.scan != status.scan {
+            self.scan = status.scan;
             self.keep.clear();
         }
-        if previous != Some(status) {
-            self.songs.clear();
-            self.close_dialog();
+        let changed = previous != Some(status);
+        if changed {
+            self.dialog = None;
         }
         self.pending = false;
         if status.state.busy() {
@@ -49,12 +60,17 @@ impl State {
         } else {
             self.poll_due = None;
         }
+        changed
     }
 
-    pub(super) fn receive_songs(&mut self, scan: u64, group: usize, songs: Option<Vec<DupeSong>>) {
-        if let Some(slot) = self.songs.get_mut(&(scan, group)) {
-            *slot = songs.map_or(Songs::Failed, Songs::Loaded);
-        }
+    pub(super) fn disconnect(&mut self) {
+        self.dialog = None;
+        self.pending = false;
+        self.poll_due = None;
+    }
+
+    pub(super) fn busy<G>(&self, status: Option<&JobStatus<G>>) -> bool {
+        self.pending || status.is_some_and(|status| status.state.busy())
     }
 
     pub(super) fn poll(&mut self, ctx: &egui::Context) -> bool {
@@ -70,38 +86,30 @@ impl State {
             false
         }
     }
+}
 
-    pub(super) fn has_dialog(&self) -> bool {
-        self.dialog.is_some()
+impl State {
+    pub(super) fn receive(&mut self, previous: Option<&Duplicates>, status: &Duplicates) {
+        if self.job.receive(previous, status) {
+            self.songs.clear();
+        }
     }
 
-    pub(super) fn close_dialog(&mut self) {
-        self.dialog = None;
+    pub(super) fn receive_songs(&mut self, scan: u64, group: usize, songs: Option<Vec<DupeSong>>) {
+        if let Some(slot) = self.songs.get_mut(&(scan, group)) {
+            *slot = songs.map_or(Songs::Failed, Songs::Loaded);
+        }
     }
 
     fn songs(&mut self, ui: &mut Ui, key: (u64, usize)) -> Option<Action> {
-        match self.songs.get(&key) {
-            Some(Songs::Loaded(songs)) => {
-                song_rows(ui, songs.len(), |ui, row| {
-                    let song = &songs[row];
-                    let name = song.copies.first().map_or("", |path| file_name(path));
-                    detail_row(ui, name, &format_size(song.size));
-                });
-                None
-            }
-            Some(Songs::Loading) => {
-                ui.label("Loading songs…");
-                None
-            }
-            Some(Songs::Failed) => {
-                ui.label("Could not load songs.");
-                ui.button("Retry").clicked().then(|| self.load_songs(key))
-            }
-            None => {
-                ui.label("Loading songs…");
-                Some(self.load_songs(key))
-            }
-        }
+        song_panel(ui, self.songs.get(&key), |ui, songs| {
+            song_rows(ui, songs.len(), |ui, row| {
+                let song = &songs[row];
+                let name = song.copies.first().map_or("", |path| file_name(path));
+                detail_row(ui, name, &format_size(song.size), None);
+            });
+        })
+        .then(|| self.load_songs(key))
     }
 
     fn load_songs(&mut self, (scan, group): (u64, usize)) -> Action {
@@ -112,26 +120,68 @@ impl State {
 
 impl App {
     pub(super) fn duplicates_page(&mut self, ui: &mut Ui) {
+        let mut scan = None;
         ui.horizontal_wrapped(|ui| {
             page_title(ui, "Duplicates");
+            if self.model.can_list_duplicates && self.model.can_list_editions {
+                ui.add_space(theme::PLAYER_GAP);
+                for (editions, label) in [(false, "Identical copies"), (true, "Other editions")] {
+                    if ui
+                        .add(Button::selectable(self.show_editions == editions, label))
+                        .clicked()
+                    {
+                        self.show_editions = editions;
+                    }
+                }
+            }
             ui.add_space(theme::PLAYER_GAP);
-            if let Some(status) = &self.model.duplicates
-                && !status.state.busy()
-                && ui
-                    .add_enabled(
-                        !self.duplicates.pending,
-                        Button::new(if status.state == DupeState::Idle {
-                            "Find duplicates"
-                        } else {
-                            "Search again"
-                        }),
+            if self.shows_editions() {
+                if let Some(status) = &self.model.editions
+                    && search_button(
+                        ui,
+                        status.state,
+                        self.editions.job.pending || self.duplicates_busy(),
+                        "Find editions",
                     )
-                    .clicked()
+                {
+                    self.editions.job.pending = true;
+                    scan = Some(Action::ScanEditions);
+                }
+            } else if let Some(status) = &self.model.duplicates
+                && search_button(
+                    ui,
+                    status.state,
+                    self.duplicates.job.pending || self.editions_busy(),
+                    "Find duplicates",
+                )
             {
-                self.duplicates.pending = true;
-                self.dispatch(Action::ScanDuplicates);
+                self.duplicates.job.pending = true;
+                scan = Some(Action::ScanDuplicates);
             }
         });
+        if let Some(scan) = scan {
+            self.dispatch(scan);
+        }
+        if self.shows_editions() {
+            self.editions_tab(ui);
+        } else {
+            self.identical_copies_tab(ui);
+        }
+    }
+
+    fn shows_editions(&self) -> bool {
+        self.model.can_list_editions && (self.show_editions || !self.model.can_list_duplicates)
+    }
+
+    pub(super) fn duplicates_busy(&self) -> bool {
+        self.duplicates.job.busy(self.model.duplicates.as_ref())
+    }
+
+    fn editions_busy(&self) -> bool {
+        self.editions.job.busy(self.model.editions.as_ref())
+    }
+
+    fn identical_copies_tab(&mut self, ui: &mut Ui) {
         if !self.model.can_list_duplicates {
             if self.model.connected {
                 ui.label("This server does not support duplicate searches.");
@@ -146,9 +196,24 @@ impl App {
             return;
         };
         let mut actions = Vec::new();
+        let editions_busy = self.editions_busy();
         if status.state.busy() {
-            if progress(ui, status, !self.duplicates.pending) {
-                self.duplicates.pending = true;
+            let text = if status.state == DupeState::Scanning {
+                format!(
+                    "Comparing files… {:.1} of {:.1} GB",
+                    gb(status.done),
+                    gb(status.total)
+                )
+            } else {
+                moving_text(status.done, status.total)
+            };
+            if progress(
+                ui,
+                &text,
+                Some((status.done, status.total)),
+                !self.duplicates.job.pending,
+            ) {
+                self.duplicates.job.pending = true;
                 actions.push(Action::CancelDuplicates);
             }
         } else {
@@ -165,7 +230,7 @@ impl App {
                 .id_salt("duplicate-groups")
                 .show(ui, |ui| {
                     if let Some(moved) = status.moved {
-                        trash_result(ui, moved, &status.skipped);
+                        trash_result(ui, moved, &status.skipped, None);
                     }
                     let empty = match status.state {
                         DupeState::Idle => "The search only reads files and takes about a minute.",
@@ -182,44 +247,39 @@ impl App {
                             let key = (scan, group.index);
                             let can_trash = self.model.can_trash_duplicates
                                 && status.state == DupeState::Done
-                                && !self.duplicates.pending;
+                                && !self.duplicates.job.pending
+                                && !editions_busy;
                             ui.push_id(key, |ui| {
-                                Frame::new()
-                                    .fill(theme::SURFACE)
-                                    .corner_radius(theme::CARD)
-                                    .inner_margin(theme::NOTICE_MARGIN)
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        let keep =
-                                            self.duplicates.keep.entry(group.index).or_default();
-                                        if group_controls(
-                                            ui,
-                                            group,
-                                            keep,
-                                            self.model.can_trash_duplicates,
-                                            can_trash,
-                                        ) {
-                                            self.duplicates.dialog = Some(Confirmation {
-                                                scan,
-                                                group: group.index,
-                                                keep: *keep,
-                                                focus_cancel: true,
-                                            });
-                                            if !self.duplicates.songs.contains_key(&key) {
-                                                actions.push(self.duplicates.load_songs(key));
-                                            }
+                                group_card(ui, |ui| {
+                                    let keep =
+                                        self.duplicates.job.keep.entry(group.index).or_default();
+                                    if group_controls(
+                                        ui,
+                                        group,
+                                        keep,
+                                        self.model.can_trash_duplicates,
+                                        can_trash,
+                                    ) {
+                                        self.duplicates.job.dialog = Some(Confirmation {
+                                            scan,
+                                            group: group.index,
+                                            keep: *keep,
+                                            focus_cancel: true,
+                                        });
+                                        if !self.duplicates.songs.contains_key(&key) {
+                                            actions.push(self.duplicates.load_songs(key));
                                         }
-                                        if status.state == DupeState::Done
-                                            && let Some(Some(action)) =
-                                                egui::CollapsingHeader::new("Songs")
-                                                    .show(ui, |ui| self.duplicates.songs(ui, key))
-                                                    .body_returned
-                                        {
-                                            actions.push(action);
-                                        }
-                                    });
+                                    }
+                                    if status.state == DupeState::Done
+                                        && let Some(Some(action)) =
+                                            egui::CollapsingHeader::new("Songs")
+                                                .show(ui, |ui| self.duplicates.songs(ui, key))
+                                                .body_returned
+                                    {
+                                        actions.push(action);
+                                    }
+                                });
                             });
-                            ui.add_space(theme::PLAYER_GAP);
                         }
                     }
                 });
@@ -230,7 +290,8 @@ impl App {
     }
 
     pub(super) fn duplicates_dialog(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = &mut self.duplicates.dialog else {
+        let can_trash = self.model.can_trash_duplicates && !self.editions_busy();
+        let Some(dialog) = &mut self.duplicates.job.dialog else {
             return;
         };
         let Some(group) = self.model.duplicates.as_ref().and_then(|status| {
@@ -243,11 +304,11 @@ impl App {
                 })
                 .flatten()
         }) else {
-            self.duplicates.close_dialog();
+            self.duplicates.job.dialog = None;
             return;
         };
         let Some(kept) = group.roots.get(dialog.keep) else {
-            self.duplicates.close_dialog();
+            self.duplicates.job.dialog = None;
             return;
         };
         let key = (dialog.scan, dialog.group);
@@ -291,33 +352,23 @@ impl App {
                         }
                     }
                 });
-            ui.label("You can restore them from the trash. Disk space is freed when you empty it.");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let accepted = ui
-                    .add_enabled(
-                        matches!(songs, Some(Songs::Loaded(_))),
-                        Button::new(RichText::new("Move to trash").color(theme::ERROR)),
-                    )
-                    .clicked();
-                let cancel = ui.button("Cancel");
-                if std::mem::take(&mut dialog.focus_cancel) {
-                    cancel.request_focus();
-                }
-                (accepted, cancel.clicked())
-            })
-            .inner
+            confirmation_buttons(
+                ui,
+                dialog,
+                can_trash && matches!(songs, Some(Songs::Loaded(_))),
+            )
         });
         let (accepted, cancelled) = response.inner;
         if cancelled || response.should_close() {
-            self.duplicates.close_dialog();
+            self.duplicates.job.dialog = None;
         } else if accepted {
             let action = Action::TrashDuplicates {
                 scan: dialog.scan,
                 group: dialog.group,
                 keep: dialog.keep,
             };
-            self.duplicates.close_dialog();
-            self.duplicates.pending = true;
+            self.duplicates.job.dialog = None;
+            self.duplicates.job.pending = true;
             self.dispatch(action);
         } else if retry {
             let action = self.duplicates.load_songs(key);
@@ -346,9 +397,7 @@ fn group_controls(
             .weak(),
         );
     });
-    ui.scope(|ui| {
-        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-        ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0, theme::SECONDARY);
+    radio_style(ui, |ui| {
         for (index, root) in group.roots.iter().enumerate() {
             let response = ui
                 .radio(*keep == index, root_label(root))
@@ -371,46 +420,133 @@ fn group_controls(
             .clicked()
 }
 
-fn progress(ui: &mut Ui, status: &Duplicates, can_stop: bool) -> bool {
-    let fraction = if status.total == 0 {
-        0.0
-    } else {
-        status.done as f32 / status.total as f32
-    };
-    let text = if status.state == DupeState::Scanning {
-        format!(
-            "Comparing files… {:.1} of {:.1} GB",
-            gb(status.done),
-            gb(status.total)
-        )
-    } else {
-        format!("Moving to trash… {} of {}", status.done, status.total)
-    };
-    ui.label(text);
+fn search_button(ui: &mut Ui, state: DupeState, blocked: bool, idle_label: &str) -> bool {
+    !state.busy()
+        && ui
+            .add_enabled(
+                !blocked,
+                Button::new(if state == DupeState::Idle {
+                    idle_label
+                } else {
+                    "Search again"
+                }),
+            )
+            .clicked()
+}
+
+pub(super) fn group_card(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(theme::SURFACE)
+        .corner_radius(theme::CARD)
+        .inner_margin(theme::NOTICE_MARGIN)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            contents(ui);
+        });
+    ui.add_space(theme::PLAYER_GAP);
+}
+
+pub(super) fn radio_style(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
     ui.scope(|ui| {
-        // The default track has the page color.
-        ui.visuals_mut().extreme_bg_color = theme::SURFACE;
-        ui.add(egui::ProgressBar::new(fraction).desired_height(theme::PLAYER_GAP));
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+        ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0, theme::SECONDARY);
+        contents(ui);
     });
+}
+
+pub(super) fn confirmation_buttons(
+    ui: &mut Ui,
+    dialog: &mut Confirmation,
+    can_trash: bool,
+) -> (bool, bool) {
+    ui.label("You can restore them from the trash. Disk space is freed when you empty it.");
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let accepted = ui
+            .add_enabled(
+                can_trash,
+                Button::new(RichText::new("Move to trash").color(theme::ERROR)),
+            )
+            .clicked();
+        let cancel = ui.button("Cancel");
+        if std::mem::take(&mut dialog.focus_cancel) {
+            cancel.request_focus();
+        }
+        (accepted, cancel.clicked())
+    })
+    .inner
+}
+
+pub(super) fn moving_text(done: u64, total: u64) -> String {
+    format!("Moving to trash… {done} of {total}")
+}
+
+pub(super) fn progress(
+    ui: &mut Ui,
+    text: &str,
+    counts: Option<(u64, u64)>,
+    can_stop: bool,
+) -> bool {
+    ui.label(text);
+    if let Some((done, total)) = counts {
+        let fraction = if total == 0 {
+            0.0
+        } else {
+            done as f32 / total as f32
+        };
+        ui.scope(|ui| {
+            // The default track has the page color.
+            ui.visuals_mut().extreme_bg_color = theme::SURFACE;
+            ui.add(egui::ProgressBar::new(fraction).desired_height(theme::PLAYER_GAP));
+        });
+    }
     ui.add_enabled(can_stop, Button::new("Stop")).clicked()
 }
 
-fn trash_result(ui: &mut Ui, moved: u64, skipped: &[(String, String)]) {
+pub(super) fn trash_result(
+    ui: &mut Ui,
+    moved: u64,
+    skipped: &[(String, String)],
+    note: Option<&str>,
+) {
     ui.label(format!("Moved {moved} songs to the trash."));
+    if let Some(note) = note {
+        ui.label(note);
+    }
     if !skipped.is_empty() {
         egui::CollapsingHeader::new(format!("{} skipped", skipped.len()))
             .id_salt("duplicate-skips")
             .show(ui, |ui| {
                 song_rows(ui, skipped.len(), |ui, row| {
                     let (path, reason) = &skipped[row];
-                    detail_row(ui, path, reason);
+                    detail_row(ui, path, reason, None);
                 });
             });
     }
     ui.add_space(theme::PLAYER_GAP);
 }
 
-fn song_rows(ui: &mut Ui, len: usize, mut row: impl FnMut(&mut Ui, usize)) {
+pub(super) fn song_panel<T>(
+    ui: &mut Ui,
+    songs: Option<&Songs<T>>,
+    contents: impl FnOnce(&mut Ui, &[T]),
+) -> bool {
+    match songs {
+        Some(Songs::Loaded(songs)) => {
+            contents(ui, songs);
+            false
+        }
+        Some(Songs::Failed) => {
+            ui.label("Could not load songs.");
+            ui.button("Retry").clicked()
+        }
+        _ => {
+            ui.label("Loading songs…");
+            songs.is_none()
+        }
+    }
+}
+
+pub(super) fn song_rows(ui: &mut Ui, len: usize, mut row: impl FnMut(&mut Ui, usize)) {
     ScrollArea::vertical()
         .max_height(theme::MENU_MAX_HEIGHT)
         .show_rows(ui, theme::CONTROL_SIZE, len, |ui, rows| {
@@ -420,28 +556,30 @@ fn song_rows(ui: &mut Ui, len: usize, mut row: impl FnMut(&mut Ui, usize)) {
         });
 }
 
-fn detail_row(ui: &mut Ui, name: &str, detail: &str) {
+pub(super) fn detail_row(ui: &mut Ui, name: &str, detail: &str, hover: Option<&str>) {
     ui.allocate_ui_with_layout(
         egui::vec2(ui.available_width(), theme::CONTROL_SIZE),
         Layout::right_to_left(Align::Center),
         |ui| {
             ui.set_min_height(theme::CONTROL_SIZE);
             ui.add(Label::new(RichText::new(detail).weak()).truncate());
-            ui.add(Label::new(name).truncate());
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(Label::new(name).truncate());
+            });
         },
     )
     .response
-    .on_hover_text(format!("{name}\n{detail}"));
+    .on_hover_text(hover.map_or_else(|| format!("{name}\n{detail}"), str::to_owned));
 }
 
-fn file_name(path: &str) -> &str {
+pub(super) fn file_name(path: &str) -> &str {
     Path::new(path)
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(path)
 }
 
-fn root_label(root: &str) -> &str {
+pub(super) fn root_label(root: &str) -> &str {
     if root.is_empty() {
         "Music library"
     } else {
@@ -457,11 +595,11 @@ fn gb(bytes: u64) -> f64 {
     bytes as f64 / 1_000_000_000.0
 }
 
-fn format_gb(bytes: u64) -> String {
+pub(super) fn format_gb(bytes: u64) -> String {
     format!("{:.1} GB", gb(bytes))
 }
 
-fn format_size(bytes: u64) -> String {
+pub(super) fn format_size(bytes: u64) -> String {
     match bytes {
         0..1_000 => format!("{bytes} B"),
         1_000..1_000_000 => format!("{:.1} KB", bytes as f64 / 1_000.0),

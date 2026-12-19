@@ -21,8 +21,11 @@ use library::ArtistTag;
 pub use library::{
     Album, AlbumKey, Artist, ArtistDetails, PlaylistTrack, QueueSong, SearchResults, Track,
 };
-use protocol::{Connection, Error, Fields, Result, dupe_songs, outputs, quote};
-pub use protocol::{DupeGroup, DupeSong, DupeState, Duplicates, Output, Playback, Song, Status};
+use protocol::{Connection, Error, Fields, Result, dupe_songs, edition_songs, outputs, quote};
+pub use protocol::{
+    DupeGroup, DupeSong, DupeState, Duplicates, Edition, EditionGroup, EditionSong, Editions,
+    JobStatus, Output, Playback, Song, Status,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -36,6 +39,8 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const DISCOVER_COMMAND: &str = "mcat_discover";
 const DUPES_COMMAND: &str = "mcat_dupes";
 const DUPES_TRASH_COMMAND: &str = "mcat_dupes_trash";
+const EDITIONS_COMMAND: &str = "mcat_editions";
+const EDITIONS_TRASH_COMMAND: &str = "mcat_editions_trash";
 // The daemon abandons a stuck cover read after 10 s; waiting less would drop the connection.
 const COVER_TIMEOUT: Duration = Duration::from_secs(12);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -138,6 +143,19 @@ pub enum Action {
     LoadDuplicates,
     ScanDuplicates,
     CancelDuplicates,
+    ScanEditions,
+    CancelEditions,
+    LoadEditionSongs {
+        scan: u64,
+        group: usize,
+        keep: usize,
+        revision: u64,
+    },
+    TrashEditions {
+        scan: u64,
+        group: usize,
+        keep: usize,
+    },
     LoadDuplicateSongs {
         scan: u64,
         group: usize,
@@ -233,6 +251,8 @@ pub enum Event {
         can_discover: bool,
         can_list_duplicates: bool,
         can_trash_duplicates: bool,
+        can_list_editions: bool,
+        can_trash_editions: bool,
     },
     Disconnected,
     Playback(Status, Song, Instant),
@@ -254,7 +274,8 @@ pub enum Event {
     Search(u64, std::result::Result<Arc<SearchResults>, String>),
     Cover(CoverKey, Option<Cover>),
     DiscoveryFinished,
-    Duplicates(Duplicates),
+    DuplicateJobs(Option<Duplicates>, Option<Editions>),
+    EditionSongs(usize, usize, u64, Option<Vec<EditionSong>>),
     DuplicateSongs(u64, usize, Option<Vec<DupeSong>>),
     Error(String),
 }
@@ -269,6 +290,7 @@ struct Library {
     albums: Arc<Vec<Album>>,
     artist_tag: ArtistTag,
     can_list_duplicates: bool,
+    can_list_editions: bool,
 }
 
 #[derive(Default)]
@@ -348,10 +370,16 @@ impl Refresh {
         watched: Option<&str>,
         publish: &impl Fn(Event),
     ) -> Result<()> {
-        if self.duplicates && library.can_list_duplicates {
-            publish(Event::Duplicates(Duplicates::from_fields(
-                conn.command(DUPES_COMMAND)?,
-            )?));
+        if self.duplicates {
+            let duplicates = library
+                .can_list_duplicates
+                .then(|| Duplicates::from_fields(conn.command(DUPES_COMMAND)?))
+                .transpose()?;
+            let editions = library
+                .can_list_editions
+                .then(|| Editions::from_fields(conn.command(EDITIONS_COMMAND)?))
+                .transpose()?;
+            publish(Event::DuplicateJobs(duplicates, editions));
         }
         if self.playback {
             let status = Status::from_fields(&conn.command("status")?);
@@ -422,6 +450,7 @@ fn command_loop(
             let mut library = Library::default();
             let mut can_discover = false;
             let mut can_trash_duplicates = false;
+            let mut can_trash_editions = false;
             report_ack(
                 conn.command("commands").map(|fields| {
                     can_discover = fields
@@ -432,6 +461,12 @@ fn command_loop(
                     can_trash_duplicates = fields
                         .values("command")
                         .any(|name| name == DUPES_TRASH_COMMAND);
+                    library.can_list_editions = fields
+                        .values("command")
+                        .any(|name| name == EDITIONS_COMMAND);
+                    can_trash_editions = fields
+                        .values("command")
+                        .any(|name| name == EDITIONS_TRASH_COMMAND);
                 }),
                 &publish,
             )?;
@@ -445,6 +480,8 @@ fn command_loop(
                 can_discover,
                 can_list_duplicates: library.can_list_duplicates,
                 can_trash_duplicates,
+                can_list_editions: library.can_list_editions,
+                can_trash_editions,
             });
             report_ack(
                 Refresh::ALL.run(&mut conn, &mut library, watched.as_deref(), &publish),
@@ -516,6 +553,22 @@ fn command_loop(
     }
 }
 
+fn publish_song_reply<T>(
+    result: Result<Vec<T>>,
+    publish: impl FnOnce(Option<Vec<T>>),
+) -> Result<()> {
+    match result {
+        Ok(songs) => {
+            publish(Some(songs));
+            Ok(())
+        }
+        Err(error) => {
+            publish(None);
+            Err(error)
+        }
+    }
+}
+
 fn report_ack(result: Result<()>, publish: &impl Fn(Event)) -> Result<()> {
     match result {
         Err(Error::Ack(ack)) => {
@@ -531,7 +584,10 @@ fn report_ack(result: Result<()>, publish: &impl Fn(Event)) -> Result<()> {
 }
 
 fn idle_command(commands: &Fields) -> &'static str {
-    if commands.values("command").any(|name| name == DUPES_COMMAND) {
+    if commands
+        .values("command")
+        .any(|name| matches!(name, DUPES_COMMAND | EDITIONS_COMMAND))
+    {
         "idle player mixer options playlist stored_playlist output database update mcat_dupes"
     } else {
         "idle"
@@ -586,10 +642,14 @@ impl Action {
             | Self::WatchPlaylist(_)
             | Self::Search { .. }
             | Self::LoadDuplicateSongs { .. }
+            | Self::LoadEditionSongs { .. }
             | Self::LoadArtist { .. } => Refresh::default(),
             Self::LoadDuplicates
             | Self::ScanDuplicates
             | Self::CancelDuplicates
+            | Self::ScanEditions
+            | Self::CancelEditions
+            | Self::TrashEditions { .. }
             | Self::TrashDuplicates { .. } => Refresh {
                 duplicates: true,
                 ..Refresh::default()
@@ -630,6 +690,24 @@ impl Action {
             Self::LoadDuplicates => return Ok(()),
             Self::ScanDuplicates => "mcat_dupes_scan".into(),
             Self::CancelDuplicates => "mcat_dupes_cancel".into(),
+            Self::ScanEditions => "mcat_editions_scan".into(),
+            Self::CancelEditions => "mcat_editions_cancel".into(),
+            Self::TrashEditions { scan, group, keep } => {
+                format!("{EDITIONS_TRASH_COMMAND} {scan} {group} {keep}")
+            }
+            Self::LoadEditionSongs {
+                scan,
+                group,
+                keep,
+                revision,
+            } => {
+                let result = conn
+                    .command(&format!("mcat_editions_songs {scan} {group} {keep}"))
+                    .and_then(edition_songs);
+                return publish_song_reply(result, |songs| {
+                    publish(Event::EditionSongs(group, keep, revision, songs));
+                });
+            }
             Self::TrashDuplicates { scan, group, keep } => {
                 conn.command(&format!("{DUPES_TRASH_COMMAND} {scan} {group} {keep}"))?;
                 return Ok(());
@@ -638,16 +716,9 @@ impl Action {
                 let result = conn
                     .command(&format!("mcat_dupes_songs {scan} {group}"))
                     .and_then(dupe_songs);
-                return match result {
-                    Ok(songs) => {
-                        publish(Event::DuplicateSongs(scan, group, Some(songs)));
-                        Ok(())
-                    }
-                    Err(error) => {
-                        publish(Event::DuplicateSongs(scan, group, None));
-                        Err(error)
-                    }
-                };
+                return publish_song_reply(result, |songs| {
+                    publish(Event::DuplicateSongs(scan, group, songs));
+                });
             }
             Self::PlayPause(state) => match state {
                 Playback::Playing => "pause 1",
@@ -989,11 +1060,14 @@ mod tests {
     fn duplicate_idle_subscription_requires_advertised_support() {
         let mut commands = Fields(vec![("command".into(), "idle".into())]);
         assert_eq!(idle_command(&commands), "idle");
-        commands.0.push(("command".into(), "mcat_dupes".into()));
-        assert_eq!(
-            idle_command(&commands),
-            "idle player mixer options playlist stored_playlist output database update mcat_dupes"
-        );
+        for command in [DUPES_COMMAND, EDITIONS_COMMAND] {
+            commands.0.push(("command".into(), command.into()));
+            assert_eq!(
+                idle_command(&commands),
+                "idle player mixer options playlist stored_playlist output database update mcat_dupes"
+            );
+            commands.0.pop();
+        }
         let changes = Fields(vec![("changed".into(), "mcat_dupes".into())]);
         assert!(Refresh::changes(&changes).duplicates);
     }
