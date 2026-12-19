@@ -102,7 +102,8 @@ Non ancora provato: tag presenti ma sbagliati.
 ## Cosa non fa
 - Non parte da solo e non accetta proposte da solo, nemmeno al 100%.
 - Non lavora su tutta la libreria con un clic: un album alla volta.
-- Non rinomina, non sposta e non cancella file. Non cambia le copertine.
+- Correggere i tag non rinomina, non sposta e non cancella file, e non cambia le
+  copertine. Riordinare i file è un'azione a parte, vedi "Riordino dei file".
 
 ## Strade considerate
 1. Lanciare beets dal daemon: pronto, ma richiede Python, un secondo database e
@@ -275,8 +276,8 @@ Prevedere anche la selezione di file e gli stessi parametri di ricerca della GUI
 | Servizio | Registrazione | Quando serve |
 |---|---|---|
 | MusicBrainz | Nessuna chiave per le ricerche; chiede un contatto nello User-Agent | Subito |
-| AcoustID, chiave applicazione | Una volta sola, dallo sviluppatore; viaggia col programma | Fase 7 |
-| AcoustID, chiave utente | Ogni utente, gratis; obbligatoria per le ricerche dal 1 gennaio 2027 | Fase 7 |
+| AcoustID, chiave applicazione | Una volta sola, dallo sviluppatore; viaggia col programma | Fase 8 |
+| AcoustID, chiave utente | Ogni utente, gratis; obbligatoria per le ricerche dal 1 gennaio 2027 | Fase 8 |
 
 Entrambi i servizi sono gratuiti solo per uso non commerciale. Regole verificate il
 19 dicembre 2026 su [AcoustID](https://acoustid.org/webservice) e
@@ -295,7 +296,7 @@ user_key = "..."                      # senza chiave l'impronta audio è spenta
 
 - Ogni utente mette i propri valori. Il repository non contiene chiavi degli utenti.
 - Chiave applicazione di music-cat, già registrata: `3Uwj89O5pI`. Va in una costante
-  del codice nella fase 7. Non è un segreto: AcoustID chiede di distribuirla col
+  del codice nella fase 8. Non è un segreto: AcoustID chiede di distribuirla col
   programma. Chi pubblica una versione derivata deve registrare la propria.
 - Se `contact` manca, lo User-Agent porta l'indirizzo del progetto quando sarà
   pubblico. La ricerca funziona anche senza configurazione.
@@ -321,8 +322,25 @@ AcoustID arriveranno solo impronta e durata.
    prima di abilitare la scrittura.
 5. GUI con selezione, proposte e anteprima, ancora in sola lettura.
 6. Scrittura, recupero e annullamento in GUI e CLI, con revisione indipendente.
-7. In un progetto successivo, impronta audio con `fpcalc` e AcoustID per album e
+7. Riordino dei file su richiesta, con un progetto suo.
+8. In un progetto successivo, impronta audio con `fpcalc` e AcoustID per album e
    singoli dubbi, incluse le canzoni da YouTube. Serve la chiave dell'utente.
+
+## Riordino dei file
+Richiesto dall'utente il 19 dicembre: mettere i file in ordine come fa beets, **solo
+su richiesta esplicita**. Avrà un progetto suo prima del codice; punti fermi:
+
+- È un comando separato ("Organize files", `mcat organize`). Scrivere i tag non lo fa
+  mai partire, e non esiste un'opzione per renderlo automatico.
+- Si vede prima l'elenco completo "da → a", poi si conferma.
+- Lo schema dei percorsi sta nella configurazione, con voci separate per album, raccolte
+  e brani singoli. Proposta iniziale: `$albumartist/$year - $album/$disc-$track - $title`.
+- Solo rinomine dentro la cartella della musica, senza copie. Mai sovrascrivere: se la
+  destinazione esiste, il file resta dov'è e viene segnalato.
+- I brani senza i tag necessari restano dove sono.
+- Copertine e altri file seguono l'album solo se tutta la cartella si sposta insieme.
+- Playlist e coda vengono aggiornate, come per i doppioni.
+- Registro e annullamento, come per i tag.
 
 ## Verifica
 - Selezione e punteggio devono coprire accenti, "feat.", file fuori ordine,
