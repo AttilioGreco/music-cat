@@ -294,7 +294,8 @@ user_key = "..."                      # senza chiave l'impronta audio è spenta
 ```
 
 - Ogni utente mette i propri valori. Il repository non contiene chiavi degli utenti.
-- La chiave applicazione non è un segreto: AcoustID chiede di distribuirla col
+- Chiave applicazione di music-cat, già registrata: `3Uwj89O5pI`. Va in una costante
+  del codice nella fase 7. Non è un segreto: AcoustID chiede di distribuirla col
   programma. Chi pubblica una versione derivata deve registrare la propria.
 - Se `contact` manca, lo User-Agent porta l'indirizzo del progetto quando sarà
   pubblico. La ricerca funziona anche senza configurazione.
