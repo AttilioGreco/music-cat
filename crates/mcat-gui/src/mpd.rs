@@ -21,8 +21,8 @@ use library::ArtistTag;
 pub use library::{
     Album, AlbumKey, Artist, ArtistDetails, PlaylistTrack, QueueSong, SearchResults, Track,
 };
-use protocol::{Connection, Error, Fields, Result, outputs, quote};
-pub use protocol::{Output, Playback, Song, Status};
+use protocol::{Connection, Error, Fields, Result, dupe_songs, outputs, quote};
+pub use protocol::{DupeGroup, DupeSong, DupeState, Duplicates, Output, Playback, Song, Status};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -34,6 +34,8 @@ pub enum CoverKey {
 const TIMEOUT: Duration = Duration::from_secs(2);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const DISCOVER_COMMAND: &str = "mcat_discover";
+const DUPES_COMMAND: &str = "mcat_dupes";
+const DUPES_TRASH_COMMAND: &str = "mcat_dupes_trash";
 // The daemon abandons a stuck cover read after 10 s; waiting less would drop the connection.
 const COVER_TIMEOUT: Duration = Duration::from_secs(12);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -133,6 +135,18 @@ pub enum Action {
     Output(u32),
     Discover,
     UpdateLibrary,
+    LoadDuplicates,
+    ScanDuplicates,
+    CancelDuplicates,
+    LoadDuplicateSongs {
+        scan: u64,
+        group: usize,
+    },
+    TrashDuplicates {
+        scan: u64,
+        group: usize,
+        keep: usize,
+    },
     Search {
         revision: u64,
         query: String,
@@ -217,6 +231,8 @@ pub enum AlbumQueue {
 pub enum Event {
     Connected {
         can_discover: bool,
+        can_list_duplicates: bool,
+        can_trash_duplicates: bool,
     },
     Disconnected,
     Playback(Status, Song, Instant),
@@ -238,6 +254,8 @@ pub enum Event {
     Search(u64, std::result::Result<Arc<SearchResults>, String>),
     Cover(CoverKey, Option<Cover>),
     DiscoveryFinished,
+    Duplicates(Duplicates),
+    DuplicateSongs(u64, usize, Option<Vec<DupeSong>>),
     Error(String),
 }
 
@@ -250,6 +268,7 @@ enum Request {
 struct Library {
     albums: Arc<Vec<Album>>,
     artist_tag: ArtistTag,
+    can_list_duplicates: bool,
 }
 
 #[derive(Default)]
@@ -260,6 +279,7 @@ struct Refresh {
     queue: bool,
     outputs: bool,
     database: bool,
+    duplicates: bool,
 }
 
 impl Refresh {
@@ -270,9 +290,11 @@ impl Refresh {
         queue: true,
         outputs: true,
         database: false,
+        duplicates: false,
     };
     const ALL: Self = Self {
         database: true,
+        duplicates: true,
         ..Self::STATUS
     };
     const PLAYLISTS: Self = Self {
@@ -282,6 +304,7 @@ impl Refresh {
         queue: false,
         outputs: false,
         database: false,
+        duplicates: false,
     };
     const QUEUE: Self = Self {
         playback: true,
@@ -290,6 +313,7 @@ impl Refresh {
         queue: true,
         outputs: false,
         database: false,
+        duplicates: false,
     };
 
     fn changes(fields: &Fields) -> Self {
@@ -310,6 +334,7 @@ impl Refresh {
                     refresh.outputs = true;
                     refresh.playback = true;
                 }
+                DUPES_COMMAND => refresh.duplicates = true,
                 _ => {}
             }
         }
@@ -323,6 +348,11 @@ impl Refresh {
         watched: Option<&str>,
         publish: &impl Fn(Event),
     ) -> Result<()> {
+        if self.duplicates && library.can_list_duplicates {
+            publish(Event::Duplicates(Duplicates::from_fields(
+                conn.command(DUPES_COMMAND)?,
+            )?));
+        }
         if self.playback {
             let status = Status::from_fields(&conn.command("status")?);
             let received = Instant::now();
@@ -391,11 +421,17 @@ fn command_loop(
             let mut conn = config.connect()?;
             let mut library = Library::default();
             let mut can_discover = false;
+            let mut can_trash_duplicates = false;
             report_ack(
                 conn.command("commands").map(|fields| {
                     can_discover = fields
                         .values("command")
                         .any(|name| name == DISCOVER_COMMAND);
+                    library.can_list_duplicates =
+                        fields.values("command").any(|name| name == DUPES_COMMAND);
+                    can_trash_duplicates = fields
+                        .values("command")
+                        .any(|name| name == DUPES_TRASH_COMMAND);
                 }),
                 &publish,
             )?;
@@ -405,7 +441,11 @@ fn command_loop(
             {
                 return Err(error);
             }
-            publish(Event::Connected { can_discover });
+            publish(Event::Connected {
+                can_discover,
+                can_list_duplicates: library.can_list_duplicates,
+                can_trash_duplicates,
+            });
             report_ack(
                 Refresh::ALL.run(&mut conn, &mut library, watched.as_deref(), &publish),
                 &publish,
@@ -490,17 +530,28 @@ fn report_ack(result: Result<()>, publish: &impl Fn(Event)) -> Result<()> {
     }
 }
 
+fn idle_command(commands: &Fields) -> &'static str {
+    if commands.values("command").any(|name| name == DUPES_COMMAND) {
+        "idle player mixer options playlist stored_playlist output database update mcat_dupes"
+    } else {
+        "idle"
+    }
+}
+
 fn idle_loop(config: &Config, requests: &Sender<Request>, running: &AtomicBool) {
     let mut delay = FIRST_RETRY;
     while running.load(Ordering::Relaxed) {
         let mut subscribed = false;
         let mut session = || -> Result<()> {
             let mut conn = config.connect()?;
+            let command = match conn.command("commands") {
+                Ok(commands) => idle_command(&commands),
+                Err(Error::Ack(_)) => idle_command(&Fields::default()),
+                Err(error) => return Err(error),
+            };
             conn.set_read_timeout(IDLE_TIMEOUT)?;
             while running.load(Ordering::Relaxed) {
-                conn.write_command(
-                    "idle player mixer options playlist stored_playlist output database update",
-                )?;
+                conn.write_command(command)?;
                 if !subscribed {
                     // A scan can finish before this idle connection exists.
                     requests
@@ -534,7 +585,15 @@ impl Action {
             Self::FetchCover(_)
             | Self::WatchPlaylist(_)
             | Self::Search { .. }
+            | Self::LoadDuplicateSongs { .. }
             | Self::LoadArtist { .. } => Refresh::default(),
+            Self::LoadDuplicates
+            | Self::ScanDuplicates
+            | Self::CancelDuplicates
+            | Self::TrashDuplicates { .. } => Refresh {
+                duplicates: true,
+                ..Refresh::default()
+            },
             Self::CreatePlaylist { .. }
             | Self::RenamePlaylist { .. }
             | Self::DeletePlaylist(_)
@@ -568,6 +627,28 @@ impl Action {
     fn run(self, conn: &mut Connection, library: &Library, publish: &impl Fn(Event)) -> Result<()> {
         let albums = &library.albums;
         let command = match self {
+            Self::LoadDuplicates => return Ok(()),
+            Self::ScanDuplicates => "mcat_dupes_scan".into(),
+            Self::CancelDuplicates => "mcat_dupes_cancel".into(),
+            Self::TrashDuplicates { scan, group, keep } => {
+                conn.command(&format!("{DUPES_TRASH_COMMAND} {scan} {group} {keep}"))?;
+                return Ok(());
+            }
+            Self::LoadDuplicateSongs { scan, group } => {
+                let result = conn
+                    .command(&format!("mcat_dupes_songs {scan} {group}"))
+                    .and_then(dupe_songs);
+                return match result {
+                    Ok(songs) => {
+                        publish(Event::DuplicateSongs(scan, group, Some(songs)));
+                        Ok(())
+                    }
+                    Err(error) => {
+                        publish(Event::DuplicateSongs(scan, group, None));
+                        Err(error)
+                    }
+                };
+            }
             Self::PlayPause(state) => match state {
                 Playback::Playing => "pause 1",
                 Playback::Paused => "pause 0",
@@ -903,6 +984,19 @@ pub(crate) fn test_library(response: &str) -> Vec<Album> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_idle_subscription_requires_advertised_support() {
+        let mut commands = Fields(vec![("command".into(), "idle".into())]);
+        assert_eq!(idle_command(&commands), "idle");
+        commands.0.push(("command".into(), "mcat_dupes".into()));
+        assert_eq!(
+            idle_command(&commands),
+            "idle player mixer options playlist stored_playlist output database update mcat_dupes"
+        );
+        let changes = Fields(vec![("changed".into(), "mcat_dupes".into())]);
+        assert!(Refresh::changes(&changes).duplicates);
+    }
 
     #[test]
     fn update_idle_change_refreshes_status() {

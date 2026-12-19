@@ -132,6 +132,133 @@ pub(super) fn outputs(fields: &Fields) -> Vec<Output> {
     outputs
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DupeState {
+    Idle,
+    Scanning,
+    Trashing,
+    Done,
+    Cancelled,
+    Failed,
+}
+
+impl DupeState {
+    pub fn busy(self) -> bool {
+        matches!(self, Self::Scanning | Self::Trashing)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub struct Duplicates {
+    pub scan: Option<u64>,
+    pub state: DupeState,
+    pub done: u64,
+    pub total: u64,
+    pub moved: Option<u64>,
+    pub skipped: Vec<(String, String)>,
+    pub groups: Vec<DupeGroup>,
+}
+
+impl Duplicates {
+    pub(super) fn from_fields(fields: Fields) -> Result<Self> {
+        let state = match fields.values("state").next() {
+            Some("idle") => DupeState::Idle,
+            Some("scanning") => DupeState::Scanning,
+            Some("trashing") => DupeState::Trashing,
+            Some("done") => DupeState::Done,
+            Some("cancelled") => DupeState::Cancelled,
+            Some("failed") => DupeState::Failed,
+            _ => return Err(invalid_duplicates()),
+        };
+        let mut status = Self {
+            scan: None,
+            state,
+            done: 0,
+            total: 0,
+            moved: None,
+            skipped: Vec::new(),
+            groups: Vec::new(),
+        };
+        let mut skipped = None;
+        for (key, value) in fields.0 {
+            match key.as_str() {
+                "scan" => status.scan = Some(dupe_number(&value)?),
+                "done" => status.done = dupe_number(&value)?,
+                "total" => status.total = dupe_number(&value)?,
+                "moved" => status.moved = Some(dupe_number(&value)?),
+                "skipped" => skipped = Some(value),
+                "reason" => {
+                    if let Some(path) = skipped.take() {
+                        status.skipped.push((path, value));
+                    }
+                }
+                "group" => status.groups.push(DupeGroup {
+                    index: dupe_number(&value)?,
+                    songs: 0,
+                    bytes: 0,
+                    roots: Vec::new(),
+                }),
+                key => {
+                    if let Some(group) = status.groups.last_mut() {
+                        match key {
+                            "songs" => group.songs = dupe_number(&value)?,
+                            "bytes" => group.bytes = dupe_number(&value)?,
+                            "root" => group.roots.push(value),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        Ok(status)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub struct DupeGroup {
+    pub index: usize,
+    pub songs: u64,
+    pub bytes: u64,
+    pub roots: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct DupeSong {
+    pub size: u64,
+    pub copies: Vec<String>,
+}
+
+pub(super) fn dupe_songs(fields: Fields) -> Result<Vec<DupeSong>> {
+    let mut songs = Vec::<DupeSong>::new();
+    for (key, value) in fields.0 {
+        match key.as_str() {
+            "size" => songs.push(DupeSong {
+                size: dupe_number(&value)?,
+                copies: Vec::new(),
+            }),
+            "copy" => songs
+                .last_mut()
+                .ok_or_else(invalid_duplicates)?
+                .copies
+                .push(value),
+            _ => {}
+        }
+    }
+    Ok(songs)
+}
+
+fn dupe_number<T: std::str::FromStr>(value: &str) -> Result<T> {
+    value.parse().map_err(|_| invalid_duplicates())
+}
+
+fn invalid_duplicates() -> Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid MPD duplicates response",
+    )
+    .into()
+}
+
 #[derive(Default)]
 pub(super) struct Fields(pub(super) Vec<(String, String)>);
 
@@ -358,6 +485,78 @@ fn read_line(reader: &mut impl BufRead, running: Option<&AtomicBool>) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_states_and_progress() {
+        for (wire, expected, busy) in [
+            ("idle", DupeState::Idle, false),
+            ("scanning", DupeState::Scanning, true),
+            ("trashing", DupeState::Trashing, true),
+            ("done", DupeState::Done, false),
+            ("cancelled", DupeState::Cancelled, false),
+            ("failed", DupeState::Failed, false),
+        ] {
+            let reply = if wire == "idle" {
+                "state: idle\nOK\n".to_owned()
+            } else if busy {
+                format!("scan: 42\nstate: {wire}\ndone: 12\ntotal: 373\nOK\n")
+            } else {
+                format!("scan: 42\nstate: {wire}\nOK\n")
+            };
+            let fields = read_response(&mut reply.as_bytes(), None).unwrap();
+            let status = Duplicates::from_fields(fields).unwrap();
+            assert_eq!(status.state, expected);
+            assert_eq!(status.state.busy(), busy);
+            assert_eq!(status.scan, (wire != "idle").then_some(42));
+            assert_eq!(
+                (status.done, status.total),
+                if busy { (12, 373) } else { (0, 0) }
+            );
+            assert_eq!(status.moved, None);
+        }
+    }
+
+    #[test]
+    fn duplicate_groups_and_trash_report() {
+        let reply = b"scan: 42\nstate: done\nmoved: 3\n\
+            skipped: B/one.wav\nreason: in use\n\
+            skipped: C/two.wav\nreason: trash failed\n\
+            group: 0\nsongs: 2\nbytes: 10\nroot: A: Demo\nroot: B\n\
+            group: 4\nsongs: 1\nbytes: 8\nroot: C\nroot: D\nOK\n";
+        let fields = read_response(&mut reply.as_slice(), None).unwrap();
+        let status = Duplicates::from_fields(fields).unwrap();
+        assert_eq!(status.moved, Some(3));
+        assert_eq!(
+            status.skipped,
+            [
+                ("B/one.wav".into(), "in use".into()),
+                ("C/two.wav".into(), "trash failed".into()),
+            ]
+        );
+        assert_eq!(status.groups.len(), 2);
+        let first = &status.groups[0];
+        assert_eq!((first.index, first.songs, first.bytes), (0, 2, 10));
+        assert_eq!(first.roots, ["A: Demo", "B"]);
+        let second = &status.groups[1];
+        assert_eq!((second.index, second.songs, second.bytes), (4, 1, 8));
+        assert_eq!(second.roots, ["C", "D"]);
+    }
+
+    #[test]
+    fn duplicate_song_sizes_and_copies() {
+        let reply = b"size: 5\ncopy: A: Demo/one.wav\ncopy: B/one.wav\n\
+            size: 8\ncopy: A: Demo/two.wav\ncopy: B/two.wav\ncopy: C/two.wav\nOK\n";
+        let fields = read_response(&mut reply.as_slice(), None).unwrap();
+        let songs = dupe_songs(fields).unwrap();
+        assert_eq!(songs.len(), 2);
+        assert_eq!(songs[0].size, 5);
+        assert_eq!(songs[0].copies, ["A: Demo/one.wav", "B/one.wav"]);
+        assert_eq!(songs[1].size, 8);
+        assert_eq!(
+            songs[1].copies,
+            ["A: Demo/two.wav", "B/two.wav", "C/two.wav"]
+        );
+    }
 
     #[test]
     fn status_parses_optional_updating_db() {

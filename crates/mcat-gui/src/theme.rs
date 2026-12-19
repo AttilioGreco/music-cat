@@ -104,6 +104,7 @@ const ICON_FAMILY: &str = "Lucide";
 /// Codepoints from lucide-static's `font/info.json`.
 pub mod icons {
     pub const CHECK: &str = "\u{e06c}";
+    pub const COPY: &str = "\u{e09e}";
     pub const ELLIPSIS: &str = "\u{e0b6}";
     pub const PENCIL: &str = "\u{e1f9}";
     pub const TRASH: &str = "\u{e18e}";
