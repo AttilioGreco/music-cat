@@ -21,6 +21,7 @@ notify = "9.0.0"
 rtrb = "0.4.1"
 rusqlite = { version = "0.44.0", features = ["bundled", "functions"] }
 serde = { version = "1.0.230", features = ["derive"] }
+sha2 = "0.11.1"
 subtle = "2.6.1"
 symphonia = { version = "0.6.1", features = ["all"] }
 tempfile = "3.27.0"

@@ -412,7 +412,7 @@ fn append_filters(sql: &mut String, filters: &[(Tag, String)], substring: bool) 
     }
 }
 
-fn is_audio(path: &Path) -> bool {
+pub(crate) fn is_audio(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
