@@ -1,0 +1,117 @@
+# Coda di lavoro e operazioni su tutto
+
+## Perché
+Con una raccolta reale l'utente vuole fare le cose in blocco: togliere tutti i doppioni,
+correggere i tag di tutti gli album. Oggi si procede un gruppo o un album alla volta, con
+una conferma per ciascuno, e sulla raccolta di `~/Music` diventa impraticabile.
+MusicBrainz accetta circa una richiesta al secondo, quindi correggere migliaia di album
+richiede ore: serve una coda che lavori in sottofondo, sopravviva ai riavvii e rispetti il sito.
+
+## Obiettivi
+- Duplicati: "Cestina tutte le copie" in un clic, dalla GUI e da `mcat dupes`.
+- Tag: selezionare più album (o tutti) e correggerli in un clic, senza dialogo di conferma.
+- Una coda nel daemon, salvata nel database, con avanzamento, Ferma e Riprendi.
+- Un intero lotto di tag si annulla con un clic.
+
+## Cosa non fa
+- Non scrive tag sugli album incerti: li mette in "da controllare a mano".
+- Non svuota il cestino e non cancella definitivamente.
+- Non usa altri servizi oltre a MusicBrainz. AcoustID (fase 8) userà la stessa coda più avanti.
+- Non tocca le "Other editions": il pulsante su tutto vale per le copie identiche.
+  Si aggiunge dopo, se serve.
+
+## Cosa cambia rispetto ai progetti precedenti
+- `2026-12-19-doppioni-design.md` diceva "non agisce su tutti i gruppi con un solo clic".
+  Decisione dell'utente del 2026-12-21: l'azione su tutto si fa, senza conferma.
+- `2026-12-19-riconoscimento-album-design.md` voleva anteprima e conferma per ogni scrittura.
+  Per i lotti la sicurezza la danno la regola sugli incerti e l'annullamento del lotto, non il dialogo.
+  La scrittura di un singolo album dalla sua pagina resta com'è, con anteprima e conferma.
+
+## Strade considerate
+1. Ciclo nel client (GUI o CLI) che chiama i comandi esistenti un album alla volta.
+   Semplice, ma si ferma se chiudi la finestra e non riprende dopo un riavvio.
+2. Ricerche parallele nel daemon. Più veloce, ma viola il limite di MusicBrainz.
+3. **Scelta: una coda nel daemon, salvata in SQLite, con un solo lavoratore.**
+   Sopravvive a chiusure e riavvii, rispetta il limite del sito e riusa ricerca, scrittura,
+   giornale e ripristino della fase 6. Costo: due tabelle nuove e qualche comando nuovo.
+
+## Duplicati: cestina tutto
+- Nuovo comando `mcat_dupes_trash_all <scan> <group>:<keep>...`. Il client manda, per ogni
+  gruppo incluso, la cartella da tenere: quella selezionata nella GUI, di partenza la prima.
+- Il daemon usa lo stesso spostamento di `mcat_dupes_trash`, un gruppo dopo l'altro, con le
+  stesse verifiche: ricontrollo del contenuto, almeno una copia resta, niente hardlink e link.
+  Un solo stato `trashing` con avanzamento complessivo e un solo resoconto alla fine.
+- GUI: pulsante "Move all other copies to trash" sopra i gruppi, attivo quando la ricerca è
+  `done`. Nessun dialogo. Ogni gruppo ha una casella "Include", attiva di partenza.
+- CLI: `mcat dupes --trash-all [--keep K]`. K vale per tutti i gruppi, di partenza 1.
+- Ferma interrompe tra un file e l'altro, come oggi.
+
+## Coda dei tag
+### Tabelle
+- `tag_batches(id, created_at, label, status)`: un lotto è un clic, cioè "questi album".
+  `status`: `active`, `stopped`, `done`.
+- `tag_jobs(id, batch_id, position, directory, artist, album, status, reason, operation_id)`.
+  `directory`, `artist` e `album` identificano l'album come la pagina "Fix tags" di oggi.
+  `status`: `queued`, `running`, `written`, `unchanged`, `review`, `failed`, `skipped`.
+- `retag_operations` riceve la colonna `batch_id`, che può essere nulla, per annullare il lotto.
+- `mb_cache(url PRIMARY KEY, body, fetched_at)`: risposte di MusicBrainz salvate su disco
+  per 30 giorni, così una seconda passata non rifà le stesse richieste.
+
+### Lavoratore
+- Un solo compito nel daemon prende il lavoro `queued` più vecchio del lotto attivo e lo porta a
+  termine prima del successivo. Al massimo una richiesta al secondo verso MusicBrainz:
+  il client attuale già le mette in fila.
+- Per ogni album: cerca le proposte con la stessa funzione di "Fix tags", poi decide.
+  - **Scrive** se la confidenza è `strong` e la proposta non è `ambiguous`
+    (scarto con la seconda ≥ `AMBIGUOUS_GAP`). Usa la stessa scrittura della fase 6, con giornale,
+    verifiche e salto dei brani in riproduzione. Stato `written`, con `operation_id`.
+  - Se non c'è niente da cambiare lo stato è `unchanged`.
+  - Altrimenti lo stato è `review`, e `reason` dice il perché: "two releases are close",
+    "track count differs", "no match", "medium confidence".
+  - Errori di file o di rete: `failed`, con il motivo. Si riprova a mano.
+- Se MusicBrainz risponde ancora "busy" dopo i tentativi del client, il lavoro torna `queued`
+  e il lavoratore aspetta 5 minuti.
+- Le ricerche che l'utente apre a mano dalla pagina "Fix tags" hanno la precedenza:
+  il lavoratore aspetta che finiscano.
+- Al riavvio un lavoro rimasto `running` torna `queued`. I file sono già protetti dal ripristino
+  della fase 6.
+- Ferma e Riprendi cambiano lo stato del lotto e restano salvati.
+- Il ritmo di lettura dei file resta umano, come per le scansioni: un album alla volta,
+  senza letture parallele.
+
+### Annullare un lotto
+- `mcat_tag_undo_batch <batch>` annulla le operazioni del lotto in ordine inverso.
+  Usa l'annullamento della fase 6 per ciascuna, quindi i file modificati dopo restano e
+  vengono segnalati.
+- Gli annullamenti formano un nuovo lotto, visibile nella stessa pagina.
+
+### Comandi
+- `mcat_tag_queue <directory> <artist> <album> [...]`: crea un lotto con questi album.
+  `mcat_tag_queue_all` mette in coda tutti gli album della libreria.
+- `mcat_tag_jobs [batch]`: stato dei lotti, contatori per stato, album in corso, elenco `review` e `failed`.
+- `mcat_tag_jobs_stop`, `mcat_tag_jobs_resume`, `mcat_tag_jobs_retry <job>`.
+
+### GUI
+- Pagina Albums: una casella su ogni copertina, più "Select all" e "Fix tags of selected"
+  (o "Fix all tags" se non c'è selezione). Parte subito e porta alla pagina dei lavori.
+- Nuova voce "Jobs" nella barra laterale: contatori (in coda, scritti, invariati,
+  da controllare, errori), album in corso, tempo stimato, Ferma o Riprendi, "Undo this batch".
+- L'elenco "Needs review" apre la pagina "Fix tags" di quell'album, dove si sceglie a mano.
+
+### CLI
+- `mcat tag --all`, `mcat tag DIR... --queue`, `mcat jobs` con `--stop`, `--resume`,
+  `--retry ID`, e `mcat tag --undo-batch ID`.
+
+## Interfaccia
+Le schermate nuove (Albums con selezione, Jobs, Duplicates con "cestina tutto") si disegnano
+prima in FigCraft, in `design/music-cat.figcraft`, insieme alle schermate attuali.
+Il server FigCraft va prima collegato a questo progetto.
+
+## Ordine di lavoro
+1. Duplicati: cestina tutto. Piccolo e indipendente, nessuna tabella nuova.
+2. Coda dei tag: tabelle, lavoratore, comandi, CLI.
+3. GUI di selezione e Jobs, dopo i disegni in FigCraft.
+
+## Lasciato a chi costruisce
+- Come stimare il tempo rimanente.
+- L'aspetto delle caselle e dei contatori, entro i disegni approvati.
