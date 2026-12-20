@@ -44,7 +44,8 @@ minimum-system-version = "11.0"
 
 [package.metadata.packager.deb]
 package-name = "music-cat"
-depends = ["libasound2"]
+# Ubuntu 24.04 renamed the library, and for the old name apt picks an incompatible stand-in.
+depends = ["libasound2t64 | libasound2"]
 section = "sound"
 
 [package.metadata.packager.nsis]

@@ -41,6 +41,7 @@ jobs:
       # The only place where the service commands really run: they would replace a
       # developer's own daemon.
       - name: Install, query and remove the service
+        if: always()
         shell: bash
         run: |
           set -x

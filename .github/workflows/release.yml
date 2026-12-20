@@ -58,7 +58,7 @@ jobs:
           cp deploy/mcat-gui.desktop deploy/config.toml.example music-cat/
           cp crates/mcat-gui/icons/128x128@2x.png music-cat/mcat-gui.png
           tar -czf out/music-cat-linux-${{ matrix.arch }}.tar.gz music-cat
-          cp target/release/*.deb out/
+          cp target/release/*.deb out/music-cat-linux-${{ matrix.arch }}.deb
           target/release/mcatd --version
       - uses: actions/upload-artifact@v4
         with:

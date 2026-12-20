@@ -10,7 +10,8 @@ use anyhow::{Context, bail};
 
 #[cfg(any(target_os = "linux", test))]
 mod linux;
-#[cfg(any(target_os = "macos", test))]
+// Its tests use Unix paths.
+#[cfg(any(target_os = "macos", all(test, unix)))]
 mod macos;
 #[cfg(any(windows, test))]
 mod windows;
