@@ -1,0 +1,33 @@
+{
+  "releases": [
+    {
+      "id": "02fb1dd7-4256-40a8-a0a8-551314a0b5d4",
+      "title": "Abbey Road",
+      "media": [
+        {
+          "position": 1,
+          "format": "CD",
+          "track-count": 17
+        }
+      ]
+    },
+    {
+      "id": "53e9fb0d-b10a-4317-8702-47eb9b727dee",
+      "title": "Abbey Road (2CD Anniversary Edition)",
+      "media": [
+        {
+          "position": 1,
+          "format": "CD",
+          "track-count": 17
+        },
+        {
+          "position": 2,
+          "format": "CD",
+          "track-count": 16
+        }
+      ]
+    }
+  ],
+  "release-offset": 0,
+  "release-count": 75
+}

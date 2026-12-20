@@ -1,0 +1,95 @@
+{
+  "id": "96e230f3-7f79-4a84-9902-b6d8de499d6e",
+  "title": "Abbey Road",
+  "date": "1987",
+  "country": "CA",
+  "release-group": {
+    "id": "9162580e-5df4-32de-80cc-f45a8d8a9b1d",
+    "title": "Abbey Road",
+    "first-release-date": "1969-09-26"
+  },
+  "artist-credit": [
+    {
+      "name": "The Beatles",
+      "joinphrase": "",
+      "artist": {
+        "id": "b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d"
+      }
+    }
+  ],
+  "media": [
+    {
+      "position": 1,
+      "format": "CD",
+      "track-count": 17,
+      "tracks": [
+        {
+          "id": "0ac8c02b-3c7b-43d4-8eb9-29fe839de8b3",
+          "title": "Come Together",
+          "position": 1,
+          "number": "1",
+          "length": 261000,
+          "recording": {
+            "id": "485bbe7f-d0f7-4ffe-8adb-0f1093dd2dbf",
+            "title": "Come Together",
+            "length": 259360,
+            "video": false
+          },
+          "artist-credit": [
+            {
+              "name": "The Beatles",
+              "joinphrase": "",
+              "artist": {
+                "id": "b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d"
+              }
+            }
+          ]
+        },
+        {
+          "id": "533f11ad-1ef1-417a-8a0b-42deedcdc443",
+          "title": "Something",
+          "position": 2,
+          "number": "2",
+          "length": 183000,
+          "recording": {
+            "id": "b849acd4-0638-49ea-8e40-7391613d4890",
+            "title": "Something",
+            "length": 183000,
+            "video": false
+          },
+          "artist-credit": [
+            {
+              "name": "The Beatles",
+              "joinphrase": "",
+              "artist": {
+                "id": "b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d"
+              }
+            }
+          ]
+        },
+        {
+          "id": "110756d7-682c-45cc-ae5d-a25c072f57c4",
+          "title": "Maxwell’s Silver Hammer",
+          "position": 3,
+          "number": "3",
+          "length": 207000,
+          "recording": {
+            "id": "a92380e6-f10d-4407-aceb-5825b17fed5a",
+            "title": "Maxwell’s Silver Hammer",
+            "length": 207000,
+            "video": false
+          },
+          "artist-credit": [
+            {
+              "name": "The Beatles",
+              "joinphrase": "",
+              "artist": {
+                "id": "b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

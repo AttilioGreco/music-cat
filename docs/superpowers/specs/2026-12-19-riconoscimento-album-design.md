@@ -1,6 +1,6 @@
 # Riconoscere gli album e sistemare i tag
 
-Stato: rivisto il 19 dicembre dopo una review di Astra. Non c'è ancora codice.
+Stato: fatti abbinamento, lettura dei tag e client MusicBrainz. Prossimi: i comandi di ricerca (fase 2).
 
 ## Perché
 Una parte della libreria ha tag mancanti o sbagliati. beets risolve il problema

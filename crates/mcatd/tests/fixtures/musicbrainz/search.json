@@ -1,0 +1,23 @@
+{
+  "created": "2026-12-20T09:08:33.221Z",
+  "count": 1173,
+  "offset": 0,
+  "releases": [
+    {
+      "id": "5cad988d-c2c1-4caf-985b-e13c703b8ab1",
+      "title": "Abbey Road",
+      "track-count": 40,
+      "release-group": {
+        "id": "9162580e-5df4-32de-80cc-f45a8d8a9b1d"
+      }
+    },
+    {
+      "id": "31765b9f-e969-4257-855f-c7ea1f657b2a",
+      "title": "Abbey Road",
+      "track-count": 17,
+      "release-group": {
+        "id": "9162580e-5df4-32de-80cc-f45a8d8a9b1d"
+      }
+    }
+  ]
+}

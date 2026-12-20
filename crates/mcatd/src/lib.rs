@@ -1,6 +1,7 @@
 mod http;
 mod local;
 mod mpd;
+pub mod musicbrainz;
 pub mod output;
 mod player;
 mod sonos;

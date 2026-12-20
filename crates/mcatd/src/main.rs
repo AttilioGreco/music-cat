@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use directories::ProjectDirs;
 use mcat_core::Library;
-use mcatd::{Media, OutputConfig, OutputsConfig, ServerPaths};
+use mcatd::{Media, OutputConfig, OutputsConfig, ServerPaths, musicbrainz};
 use serde::Deserialize;
 use tokio::net::TcpListener;
 
@@ -31,6 +31,8 @@ struct Config {
     #[serde(default)]
     output: OutputConfig,
     sonos: Option<Vec<IpAddr>>,
+    #[serde(default)]
+    musicbrainz: musicbrainz::Config,
 }
 
 fn default_bind() -> SocketAddr {
@@ -76,6 +78,8 @@ async fn main() -> Result<()> {
         .with_context(|| format!("reading {}", config_path.display()))?;
     let config: Config =
         toml::from_str(&contents).with_context(|| format!("parsing {}", config_path.display()))?;
+    let _musicbrainz = musicbrainz::Client::new(&config.musicbrainz)
+        .context("invalid [musicbrainz] configuration")?;
     let music_dir = expand_home(&config.music_dir)?;
     let db_path = config
         .db_path

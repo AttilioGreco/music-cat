@@ -25,11 +25,21 @@ use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
     hash::Hash,
+    path::Path,
     sync::LazyLock,
     time::{Duration, SystemTime},
 };
 
+use lofty::{
+    file::AudioFile,
+    tag::{Accessor, ItemKey},
+};
 use regex::Regex;
+
+use crate::{
+    Result,
+    library::{audio_tag, read_audio, tag_date},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Song {
@@ -44,6 +54,42 @@ pub struct Song {
     pub release_id: Option<String>,
     pub recording_id: Option<String>,
     pub release_track_id: Option<String>,
+}
+
+pub fn read_song(path: &Path) -> Result<Song> {
+    let audio = read_audio(path)?;
+    let tag = audio_tag(&audio);
+    let text = |key| tag.and_then(|tag| tag.get_string(key));
+    let id = |key| {
+        text(key)
+            .map(str::trim)
+            .and_then(nonempty)
+            .map(str::to_owned)
+    };
+    Ok(Song {
+        title: tag
+            .and_then(Accessor::title)
+            .unwrap_or_default()
+            .into_owned(),
+        artist: tag
+            .and_then(Accessor::artist)
+            .unwrap_or_default()
+            .into_owned(),
+        album: tag
+            .and_then(Accessor::album)
+            .unwrap_or_default()
+            .into_owned(),
+        album_artist: text(ItemKey::AlbumArtist).unwrap_or_default().to_owned(),
+        year: tag
+            .and_then(tag_date)
+            .and_then(|date| date.trim().split('-').next()?.parse().ok()),
+        track: tag.and_then(Accessor::track),
+        disc: tag.and_then(Accessor::disk),
+        duration: audio.properties().duration(),
+        release_id: id(ItemKey::MusicBrainzReleaseId),
+        recording_id: id(ItemKey::MusicBrainzRecordingId),
+        release_track_id: id(ItemKey::MusicBrainzTrackId),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

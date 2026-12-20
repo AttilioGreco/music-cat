@@ -8,7 +8,8 @@ use std::{
 
 use lofty::{
     config::{ParseOptions, ParsingMode},
-    file::{AudioFile, TaggedFileExt},
+    error::FileParseError,
+    file::{AudioFile, TaggedFile, TaggedFileExt},
     probe::Probe,
     tag::{Accessor, ItemKey},
 };
@@ -24,6 +25,8 @@ pub enum Error {
     Database(#[from] rusqlite::Error),
     #[error(transparent)]
     Io(#[from] io::Error),
+    #[error(transparent)]
+    Audio(#[from] FileParseError),
     #[error(transparent)]
     Walk(#[from] walkdir::Error),
     #[error("not a music directory: {0}")]
@@ -257,25 +260,15 @@ impl Library {
                 if !force && previous == Some(mtime) {
                     continue;
                 }
-                // Old rips often carry slightly broken tags that MPD (ffmpeg)
-                // still reads; strict parsing would drop the whole file.
-                let audio = match Probe::open(entry.path()).and_then(|probe| {
-                    probe
-                        .options(ParseOptions::new().parsing_mode(ParsingMode::Relaxed))
-                        .read()
-                }) {
+                let audio = match read_audio(entry.path()) {
                     Ok(audio) => audio,
                     Err(error) => {
                         tracing::warn!(path, %error, "Skipping unreadable audio");
                         continue;
                     }
                 };
-                let tag = audio.primary_tag().or_else(|| audio.first_tag());
-                let date = tag.and_then(|tag| {
-                    tag.get_string(ItemKey::RecordingDate)
-                        .or_else(|| tag.get_string(ItemKey::ReleaseDate))
-                        .or_else(|| tag.get_string(ItemKey::Year))
-                });
+                let tag = audio_tag(&audio);
+                let date = tag.and_then(tag_date);
                 save.execute(params![
                     path,
                     mtime,
@@ -417,6 +410,23 @@ fn append_filters(sql: &mut String, filters: &[(Tag, String)], substring: bool) 
     }
 }
 
+pub(crate) fn read_audio(path: &Path) -> Result<TaggedFile> {
+    // Older rips can have slightly broken tags that MPD still reads.
+    Ok(Probe::open(path)?
+        .options(ParseOptions::new().parsing_mode(ParsingMode::Relaxed))
+        .read()?)
+}
+
+pub(crate) fn audio_tag(audio: &TaggedFile) -> Option<&lofty::tag::Tag> {
+    audio.primary_tag().or_else(|| audio.first_tag())
+}
+
+pub(crate) fn tag_date(tag: &lofty::tag::Tag) -> Option<&str> {
+    tag.get_string(ItemKey::RecordingDate)
+        .or_else(|| tag.get_string(ItemKey::ReleaseDate))
+        .or_else(|| tag.get_string(ItemKey::Year))
+}
+
 pub(crate) fn is_audio(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
@@ -452,6 +462,66 @@ mod tests {
 
     fn paths(tracks: &[Track]) -> Vec<&str> {
         tracks.iter().map(|track| track.path.as_str()).collect()
+    }
+
+    #[test]
+    fn read_song_from_wav() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use lofty::tag::{TagExt, TagType};
+
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("song.wav");
+        write_wav(&path, 8_000)?;
+        let song = crate::tagger::read_song(&path)?;
+        assert_eq!(song.title, "");
+        assert_eq!(song.track, None);
+        assert_eq!(song.release_id, None);
+
+        let mut tag = lofty::tag::Tag::new(TagType::Id3v2);
+        tag.set_title("Come Together".into());
+        tag.set_artist("The Beatles".into());
+        tag.set_album("Abbey Road".into());
+        tag.set_track(1);
+        tag.set_disk(2);
+        for (key, value) in [
+            (ItemKey::AlbumArtist, "The Beatles"),
+            (ItemKey::RecordingDate, "1969-09-26"),
+            (
+                ItemKey::MusicBrainzReleaseId,
+                "96e230f3-7f79-4a84-9902-b6d8de499d6e",
+            ),
+            (
+                ItemKey::MusicBrainzRecordingId,
+                "485bbe7f-d0f7-4ffe-8adb-0f1093dd2dbf",
+            ),
+            (
+                ItemKey::MusicBrainzTrackId,
+                "0ac8c02b-3c7b-43d4-8eb9-29fe839de8b3",
+            ),
+        ] {
+            assert!(tag.insert_text(key, value.into()));
+        }
+        tag.save_to_path(&path, lofty::config::WriteOptions::default())?;
+        let song = crate::tagger::read_song(&path)?;
+        assert_eq!(
+            song,
+            crate::tagger::Song {
+                title: "Come Together".into(),
+                artist: "The Beatles".into(),
+                album: "Abbey Road".into(),
+                album_artist: "The Beatles".into(),
+                year: Some(1969),
+                track: Some(1),
+                disc: Some(2),
+                duration: Duration::from_secs(1),
+                release_id: Some("96e230f3-7f79-4a84-9902-b6d8de499d6e".into()),
+                recording_id: Some("485bbe7f-d0f7-4ffe-8adb-0f1093dd2dbf".into()),
+                release_track_id: Some("0ac8c02b-3c7b-43d4-8eb9-29fe839de8b3".into()),
+            }
+        );
+        assert!(tag.insert_text(ItemKey::MusicBrainzReleaseId, "  ".into()));
+        tag.save_to_path(&path, lofty::config::WriteOptions::default())?;
+        assert_eq!(crate::tagger::read_song(&path)?.release_id, None);
+        Ok(())
     }
 
     #[test]
