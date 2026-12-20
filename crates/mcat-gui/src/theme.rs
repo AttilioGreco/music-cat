@@ -84,6 +84,7 @@ pub const TRACK_NUMBER_WIDTH: f32 = 40.0;
 pub const TRACK_DURATION_WIDTH: f32 = 70.0;
 pub const TABLE_ROW_GAP: f32 = 2.0;
 pub const TAG_PREVIEW_ROW_HEIGHT: f32 = 44.0;
+pub const TAG_UNDO_DETAILS_HEIGHT: f32 = 220.0;
 pub const TAG_PREVIEW_NOW_SHARE: f32 = 0.4;
 pub const DIVIDER: Stroke = Stroke {
     width: 1.0,

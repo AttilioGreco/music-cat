@@ -9,8 +9,8 @@ use super::{
 };
 use crate::{
     mpd::{
-        Action, AlbumKey, TagAlbum, TagChange, TagMutation, TagProposal, TagQuery, TagSearch,
-        TagSong, TagState, TagTracks,
+        Action, Album, AlbumKey, TagAlbum, TagChange, TagChangeFile, TagMutation, TagProposal,
+        TagQuery, TagSearch, TagSong, TagState, TagTracks, TagValues,
     },
     theme,
 };
@@ -58,6 +58,7 @@ struct Confirmation {
     album: String,
     edition: String,
     counts: String,
+    undo_detail: Option<Result<TagChange, String>>,
     focus_cancel: bool,
 }
 
@@ -177,7 +178,7 @@ impl State {
         self.start = Some(Start::InFlight);
         Some(Action::SearchTags {
             uri: key.directory.clone(),
-            only: self.journal.search_title(key).map(str::to_owned),
+            only: self.journal.search_title(model, key).map(str::to_owned),
             query,
         })
     }
@@ -275,13 +276,6 @@ impl State {
                 .tag_changes
                 .as_ref()
                 .is_some_and(|changes| changes.iter().all(|change| !change.running))
-            && model
-                .tag_change
-                .as_ref()
-                .is_none_or(|change| !change.running)
-            && self.journal.result.as_ref().is_none_or(|(id, _)| {
-                change_detail(model, *id).is_some_and(|change| !change.running)
-            })
     }
 
     fn apply_mutation(&self, model: &Model) -> Option<TagMutation> {
@@ -313,7 +307,19 @@ impl State {
                     && matches!(self.tracks.get(&proposal), Some(Tracks::Loaded(tracks))
                         if Preview::count(tracks).writable())
             }
-            TagMutation::Undo(id) => find_change(model, id).is_some_and(|change| change.can_undo),
+            TagMutation::Undo { id, undoable } => {
+                find_change(model, id)
+                    .is_some_and(|change| change.can_undo && change.undoable() == undoable)
+                    && dialog
+                        .undo_detail
+                        .as_ref()
+                        .and_then(|result| result.as_ref().ok())
+                        .is_none_or(|detail| {
+                            detail.undoable() == undoable
+                                && detail.files.iter().filter(|file| file.can_undo()).count()
+                                    == undoable
+                        })
+            }
         }
     }
 
@@ -326,7 +332,10 @@ impl State {
 
     fn confirm(&mut self, model: &Model) -> Option<Action> {
         let dialog = self.journal.dialog.take()?;
-        if !self.confirmation_valid(model, &dialog) {
+        if !self.confirmation_valid(model, &dialog)
+            || (matches!(dialog.mutation, TagMutation::Undo { .. })
+                && !matches!(dialog.undo_detail, Some(Ok(_))))
+        {
             return None;
         }
         self.journal.serial = self.journal.serial.wrapping_add(1);
@@ -370,13 +379,13 @@ impl State {
                 .iter()
                 .find(|file| {
                     file.status == "written"
-                        && file.old_album.as_deref() == Some(&page.before)
+                        && file.old.album == page.before
                         && file
                             .path
                             .strip_prefix(&page.key.directory)
                             .is_some_and(|path| path.starts_with('/'))
                 })
-                .map(|file| file.new_album.clone().unwrap_or_default());
+                .map(|file| file.new.album.clone());
         }
         if let Some(title) = &page.after {
             self.journal.titles.insert(page.key.clone(), title.clone());
@@ -387,14 +396,26 @@ impl State {
             }
         }
     }
+
+    pub(super) fn receive_undo_detail(&mut self, id: u64, result: Result<TagChange, String>) {
+        if let Some(dialog) = &mut self.journal.dialog
+            && matches!(dialog.mutation, TagMutation::Undo { id: expected, .. } if id == expected)
+            && dialog.undo_detail.is_none()
+        {
+            dialog.undo_detail = Some(result);
+        }
+    }
 }
 
 impl Journal {
-    fn title<'a>(&'a self, key: &'a AlbumKey) -> &'a str {
-        self.search_title(key).unwrap_or(&key.title)
+    fn title<'a>(&'a self, model: &Model, key: &'a AlbumKey) -> &'a str {
+        self.search_title(model, key).unwrap_or(&key.title)
     }
 
-    fn search_title<'a>(&'a self, key: &'a AlbumKey) -> Option<&'a str> {
+    fn search_title<'a>(&'a self, model: &Model, key: &'a AlbumKey) -> Option<&'a str> {
+        if library_album(model, key).is_some() {
+            return Some(&key.title);
+        }
         match self.titles.get(key) {
             Some(title) => (!title.is_empty()).then_some(title),
             None => Some(&key.title),
@@ -424,7 +445,14 @@ fn find_change(model: &Model, id: u64) -> Option<&TagChange> {
         .tag_changes
         .as_ref()
         .and_then(|changes| changes.iter().find(|change| change.id == id))
-        .or_else(|| model.tag_change.as_ref().filter(|change| change.id == id))
+}
+
+fn library_album<'a>(model: &'a Model, key: &AlbumKey) -> Option<&'a Album> {
+    model
+        .albums
+        .as_ref()?
+        .iter()
+        .find(|album| &album.key == key)
 }
 
 impl App {
@@ -457,24 +485,18 @@ impl App {
         let tags = &mut self.tags;
         let search = tags.search(model);
         let songs = search.map_or_else(
-            || {
-                self.model
-                    .albums
-                    .as_ref()
-                    .and_then(|albums| albums.iter().find(|album| &album.key == key))
-                    .map_or(0, |album| album.tracks.len())
-            },
+            || library_album(model, key).map_or(0, |album| album.tracks.len()),
             |search| search.songs,
         );
         let mut stop = None;
-        egui::ScrollArea::vertical()
+        let undo = egui::ScrollArea::vertical()
             .id_salt(("fix-tags", key))
             .show(ui, |ui| {
                 ui.label(
                     RichText::new(format!(
                         "{} – {} · {}",
                         key.artist,
-                        tags.journal.title(key),
+                        tags.journal.title(model, key),
                         song_count(songs)
                     ))
                     .weak(),
@@ -487,15 +509,20 @@ impl App {
                 {
                     ui.label(RichText::new(error).color(theme::ERROR));
                 }
-                if let Some((id, _)) = tags.result_page() {
-                    tags.change_card(ui, model, key, id);
+                let result_undo = if let Some((id, _)) = tags.result_page() {
+                    tags.change_card(ui, model, key, id)
                 } else {
                     stop = tags.search_card(ui, model, key);
-                }
-                tags.recent_changes(ui, model, key);
-            });
+                    None
+                };
+                tags.recent_changes(ui, model, key).or(result_undo)
+            })
+            .inner;
         if let Some(id) = stop {
             self.dispatch(Action::CancelTags(id));
+        }
+        if let Some(action) = undo {
+            self.dispatch(action);
         }
     }
 
@@ -510,7 +537,7 @@ impl App {
         // egui remembers a modal's size by ID, and the two dialogs differ in height.
         let id = match dialog.mutation {
             TagMutation::Apply { .. } => "tag-write-dialog",
-            TagMutation::Undo(_) => "tag-undo-dialog",
+            TagMutation::Undo { .. } => "tag-undo-dialog",
         };
         let response = egui::Modal::new(egui::Id::unique(id)).show(ctx, |ui| {
             ui.set_width(theme::DIALOG_WIDTH);
@@ -520,21 +547,46 @@ impl App {
                 ui.label(&dialog.edition);
             }
             if !dialog.counts.is_empty() {
-                ui.label(&dialog.counts);
+                ui.add(Label::new(&dialog.counts).wrap());
+            }
+            if matches!(dialog.mutation, TagMutation::Undo { .. }) {
+                match &dialog.undo_detail {
+                    None => {
+                        ui.label("Loading…");
+                    }
+                    Some(Err(error)) => {
+                        ui.label(RichText::new(error).color(theme::ERROR));
+                    }
+                    Some(Ok(detail)) => {
+                        egui::ScrollArea::vertical()
+                            .max_height(theme::TAG_UNDO_DETAILS_HEIGHT)
+                            .show(ui, |ui| {
+                                for file in detail.files.iter().filter(|file| file.can_undo()) {
+                                    ui.add(Label::new(theme::bold(&file.path)).wrap());
+                                    for change in undo_changes(file) {
+                                        ui.add(Label::new(change).wrap());
+                                    }
+                                    ui.add_space(theme::TABLE_ROW_GAP);
+                                }
+                            });
+                    }
+                }
             }
             ui.label(match dialog.mutation {
                 TagMutation::Apply { .. } => {
                     "Audio, covers and other tags stay as they are. You can undo this later."
                 }
-                TagMutation::Undo(_) => "Audio, covers and other tags stay as they are.",
+                TagMutation::Undo { .. } => "Audio, covers and other tags stay as they are.",
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let accepted = ui
-                    .button(match dialog.mutation {
-                        TagMutation::Apply { .. } => "Write tags",
-                        TagMutation::Undo(_) => "Undo",
-                    })
-                    .clicked();
+                let accepted = match dialog.mutation {
+                    TagMutation::Apply { .. } => ui.button("Write tags"),
+                    TagMutation::Undo { .. } => ui.add_enabled(
+                        matches!(dialog.undo_detail, Some(Ok(_))),
+                        Button::new("Undo"),
+                    ),
+                }
+                .clicked();
                 let cancel = ui.button("Cancel");
                 if std::mem::take(&mut dialog.focus_cancel) {
                     cancel.request_focus();
@@ -642,6 +694,9 @@ impl State {
         let counts = Preview::count(tracks);
         let mutation = self.apply_mutation(model);
         preview(ui, tracks, counts, model.can_write_tags, |ui| {
+            if let Some(notice) = other_album_notice(model, key, tracks) {
+                ui.label(notice);
+            }
             if !model.can_write_tags || self.latest_change != latest_change(model) {
                 return;
             }
@@ -691,31 +746,44 @@ impl State {
         if !tags.year.is_empty() {
             label.push_str(&format!(" ({})", tags.year));
         }
+        let mut summary = counts.summary();
+        if let Some(notice) = other_album_notice(model, key, tracks) {
+            summary.push('\n');
+            summary.push_str(&notice);
+        }
         Some(Confirmation {
             mutation,
             preview: self.preview_key(model),
             page: ChangePage {
                 key: key.clone(),
-                before: self.journal.title(key).to_owned(),
+                before: self.journal.title(model, key).to_owned(),
                 after: Some(tags.album.clone()),
                 show: true,
             },
             heading: format!("Write tags to {}?", song_count(counts.reported)),
             album: label,
             edition: edition_label(proposal),
-            counts: counts.summary(),
+            counts: summary,
+            undo_detail: None,
             focus_cancel: true,
         })
     }
 
-    fn change_card(&mut self, ui: &mut Ui, model: &Model, key: &AlbumKey, id: u64) {
+    fn change_card(
+        &mut self,
+        ui: &mut Ui,
+        model: &Model,
+        key: &AlbumKey,
+        id: u64,
+    ) -> Option<Action> {
         let change = change_detail(model, id);
+        let mut undo = None;
         group_card(ui, |ui| {
-            let Some(change) = change else {
+            if model.tag_changes.is_none() {
                 ui.label("Waiting for tag change details…");
                 return;
-            };
-            if change.running {
+            }
+            if let Some(change) = find_change(model, id).filter(|change| change.running) {
                 ui.label(format!("Writing tags… {} of {}", change.done, change.total));
                 let fraction = change.done as f32 / change.total.max(1) as f32;
                 ui.scope(|ui| {
@@ -724,6 +792,17 @@ impl State {
                 });
                 return;
             }
+            let can_change = self.can_change(model);
+            let Some(change) = change else {
+                if search_again(
+                    ui,
+                    Some("The details of this change are no longer available."),
+                    can_change && model.can_fix_tags,
+                ) {
+                    self.request(TagQuery::FromTags);
+                }
+                return;
+            };
             ui.label(format!("Wrote {}.", song_count(change.written)));
             if change.skipped > 0 || change.conflict > 0 {
                 ui.label(format!(
@@ -741,10 +820,9 @@ impl State {
                     ui.add(Label::new(format!("{} · {reason}", file.path)).wrap());
                 }
             }
-            let can_change = self.can_change(model);
             ui.horizontal(|ui| {
                 if let Some(change) = find_change(model, id) {
-                    self.undo_button(ui, model, key, change, can_change);
+                    undo = self.undo_button(ui, model, key, change, can_change);
                 }
                 if ui
                     .add_enabled(
@@ -757,16 +835,15 @@ impl State {
                 }
             });
         });
+        undo
     }
 
-    fn recent_changes(&mut self, ui: &mut Ui, model: &Model, key: &AlbumKey) {
-        let Some(changes) = model
+    fn recent_changes(&mut self, ui: &mut Ui, model: &Model, key: &AlbumKey) -> Option<Action> {
+        let changes = model
             .tag_changes
             .as_ref()
-            .filter(|changes| !changes.is_empty())
-        else {
-            return;
-        };
+            .filter(|changes| !changes.is_empty())?;
+        let mut undo = None;
         ui.add_space(theme::PLAYER_GAP);
         group_card(ui, |ui| {
             ui.label(theme::bold("Recent changes"));
@@ -793,10 +870,15 @@ impl State {
                     } else if !change.can_undo && change.written > 0 {
                         ui.label("undone");
                     }
-                    self.undo_button(ui, model, key, change, self.can_change(model));
+                    if let Some(action) =
+                        self.undo_button(ui, model, key, change, self.can_change(model))
+                    {
+                        undo = Some(action);
+                    }
                 });
             }
         });
+        undo
     }
 
     fn undo_button(
@@ -806,14 +888,18 @@ impl State {
         key: &AlbumKey,
         change: &TagChange,
         enabled: bool,
-    ) {
-        if !change.can_undo || !ui.add_enabled(enabled, Button::new("Undo")).clicked() {
-            return;
+    ) -> Option<Action> {
+        if !change.can_undo
+            || change.undoable() == 0
+            || !ui.add_enabled(enabled, Button::new("Undo")).clicked()
+        {
+            return None;
         }
-        self.open_undo(model, key, change);
+        Some(self.open_undo(model, key, change))
     }
 
-    fn open_undo(&mut self, model: &Model, key: &AlbumKey, change: &TagChange) {
+    fn open_undo(&mut self, model: &Model, key: &AlbumKey, change: &TagChange) -> Action {
+        let undoable = change.undoable();
         let after = self
             .journal
             .result
@@ -821,20 +907,25 @@ impl State {
             .filter(|(id, page)| *id == change.id && page.key.directory == key.directory)
             .map(|(_, page)| page.before.clone());
         self.journal.dialog = Some(Confirmation {
-            mutation: TagMutation::Undo(change.id),
+            mutation: TagMutation::Undo {
+                id: change.id,
+                undoable,
+            },
             preview: self.preview_key(model),
             page: ChangePage {
                 key: key.clone(),
-                before: self.journal.title(key).to_owned(),
+                before: self.journal.title(model, key).to_owned(),
                 after,
                 show: true,
             },
-            heading: format!("Put the old tags back on {}?", song_count(change.written)),
+            heading: format!("Put the old tags back on {}?", song_count(undoable)),
             album: change.label.clone(),
             edition: String::new(),
             counts: String::new(),
+            undo_detail: None,
             focus_cancel: true,
         });
+        Action::LoadTagChange(change.id)
     }
 }
 
@@ -1006,6 +1097,20 @@ fn song_count(n: usize) -> String {
     }
 }
 
+fn other_album_notice(model: &Model, key: &AlbumKey, tracks: &TagTracks) -> Option<String> {
+    let album = library_album(model, key)?;
+    let count = tracks
+        .songs
+        .iter()
+        .filter(|song| {
+            song.refused.is_empty()
+                && song.changes.is_some_and(|count| count > 0)
+                && !album.tracks.iter().any(|track| track.file == song.file)
+        })
+        .count();
+    (count > 0).then(|| format!("Includes {} shown under another album.", song_count(count)))
+}
+
 const SHARED_FIELDS: usize = 9;
 const FIRST_ID: usize = 5;
 
@@ -1031,7 +1136,12 @@ impl Change<'_> {
                 .trim()
                 .parse::<u32>()
         };
-        a == b || number(a).is_ok_and(|a| number(b) == Ok(a))
+        !a.contains("; ") && (a == b || number(a).is_ok_and(|a| number(b) == Ok(a)))
+    }
+
+    /// Unlike `equal`, keeps apart values that lose different details, such as two dates.
+    fn same_text(self, a: &str, b: &str) -> bool {
+        a == b || (self.equal(a, b) && a.parse::<u32>().is_ok() && b.parse::<u32>().is_ok())
     }
 
     fn differs(self) -> bool {
@@ -1050,12 +1160,16 @@ impl Change<'_> {
         } else {
             self.old
         };
-        format!("{}: {old} → {}", self.field, self.new)
+        let new = if self.new.is_empty() {
+            "(empty)"
+        } else {
+            self.new
+        };
+        format!("{}: {old} → {new}", self.field)
     }
 }
 
-fn changes(song: &TagSong) -> [Change<'_>; SHARED_FIELDS + 1] {
-    let (old, new) = (&song.old, &song.new);
+fn changes<'a>(old: &'a TagValues, new: &'a TagValues) -> [Change<'a>; SHARED_FIELDS + 1] {
     [
         ("Album", &old.album, &new.album),
         ("Album artist", &old.album_artist, &new.album_artist),
@@ -1079,6 +1193,30 @@ fn changes(song: &TagSong) -> [Change<'_>; SHARED_FIELDS + 1] {
     .map(|(field, old, new)| Change { field, old, new })
 }
 
+fn undo_changes(file: &TagChangeFile) -> Vec<String> {
+    let (old, new) = (&file.old, &file.new);
+    let mut ids = false;
+    let mut labels = Vec::new();
+    let title = Change {
+        field: "Title",
+        old: &new.title,
+        new: &old.title,
+    };
+    for change in std::iter::once(title).chain(changes(new, old)) {
+        if change.old != change.new {
+            if change.field.starts_with("MusicBrainz ") {
+                ids = true;
+            } else {
+                labels.push(change.label());
+            }
+        }
+    }
+    if ids {
+        labels.push("MusicBrainz IDs will be restored.".into());
+    }
+    labels
+}
+
 fn shared_changes(songs: &[TagSong]) -> [Option<Change<'_>>; SHARED_FIELDS] {
     let mut shared = [None; SHARED_FIELDS];
     let mut songs = songs.iter().filter(|song| song.refused.is_empty());
@@ -1086,16 +1224,17 @@ fn shared_changes(songs: &[TagSong]) -> [Option<Change<'_>>; SHARED_FIELDS] {
         if first.changes == Some(0) {
             return shared;
         }
-        for (slot, change) in shared.iter_mut().zip(changes(first)) {
+        for (slot, change) in shared.iter_mut().zip(changes(&first.old, &first.new)) {
             *slot = change.visible().then_some(change);
         }
         for song in songs {
             if song.changes == Some(0) {
                 return [None; SHARED_FIELDS];
             }
-            for (slot, change) in shared.iter_mut().zip(changes(song)) {
+            for (slot, change) in shared.iter_mut().zip(changes(&song.old, &song.new)) {
                 if slot.is_some_and(|common| {
-                    !change.equal(change.old, common.old) || !change.equal(change.new, common.new)
+                    !change.same_text(change.old, common.old)
+                        || !change.equal(change.new, common.new)
                 }) {
                     *slot = None;
                 }
@@ -1106,7 +1245,7 @@ fn shared_changes(songs: &[TagSong]) -> [Option<Change<'_>>; SHARED_FIELDS] {
 }
 
 fn song_changes(song: &TagSong, shared: &[Option<Change<'_>>; SHARED_FIELDS]) -> String {
-    changes(song)
+    changes(&song.old, &song.new)
         .into_iter()
         .enumerate()
         .filter(|(index, change)| {
@@ -1138,7 +1277,7 @@ impl Preview {
                 counts.refused += 1;
                 continue;
             }
-            let changes = changes(song);
+            let changes = changes(&song.old, &song.new);
             let shown = changes.iter().filter(|change| change.differs()).count()
                 + usize::from(title_changes(song));
             let count = song.changes.unwrap_or(shown);
@@ -1442,6 +1581,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preview_does_not_share_different_dates_of_one_year() {
+        let mut songs = [TagSong::default(), TagSong::default()];
+        for (song, date) in songs.iter_mut().zip(["1999-12-31", "1999-01-01"]) {
+            song.old.year = date.into();
+            song.new.year = "2000".into();
+        }
+        assert!(shared_changes(&songs).iter().all(Option::is_none));
+    }
+
+    #[test]
     fn preview_splits_shared_and_per_song_changes() {
         let mut songs = [TagSong::default(), TagSong::default()];
         for song in &mut songs {
@@ -1681,6 +1830,11 @@ mod tests {
             total: 2,
             ..TagChange::default()
         });
+        model.tag_changes = Some(vec![TagChange {
+            id: 10,
+            running: true,
+            ..TagChange::default()
+        }]);
         assert!(change_detail(&model, 10).unwrap().running);
         assert!(!state.can_change(&model));
 
@@ -1724,12 +1878,31 @@ mod tests {
             if uri == "records" && only.as_deref() == Some("Renamed"))
         );
 
-        state.open_undo(&model, &key, find_change(&model, 10).unwrap());
+        assert!(matches!(
+            state.open_undo(&model, &key, find_change(&model, 10).unwrap()),
+            Action::LoadTagChange(10)
+        ));
+        state.receive_undo_detail(
+            10,
+            Ok(TagChange {
+                id: 10,
+                written: 1,
+                can_undo: true,
+                files: vec![TagChangeFile {
+                    status: "written".into(),
+                    ..Default::default()
+                }],
+                ..TagChange::default()
+            }),
+        );
         assert!(matches!(
             state.confirm(&model),
             Some(Action::ChangeTags {
                 request: 2,
-                mutation: TagMutation::Undo(10),
+                mutation: TagMutation::Undo {
+                    id: 10,
+                    undoable: 1
+                },
             })
         ));
         state.change_started(2, Ok(12));
@@ -1771,6 +1944,195 @@ mod tests {
                 .is_none()
         );
         assert!(state.search(&model).is_some());
+    }
+
+    #[test]
+    fn preview_shows_full_old_number_text() {
+        let mut song = TagSong::default();
+        song.old.year = "1999-12-31".into();
+        song.new.year = "2000".into();
+        assert_eq!(
+            song_changes(&song, &[None; SHARED_FIELDS]),
+            "Year: 1999-12-31 → 2000"
+        );
+        song.old.year = "2001-09-24; 1997".into();
+        song.new.year = "2001".into();
+        song.old.track = "1/9; 2".into();
+        song.new.track = "1".into();
+        song.old.disc = "1/2; 3".into();
+        song.new.disc = "1".into();
+        assert_eq!(
+            song_changes(&song, &[None; SHARED_FIELDS]),
+            "Year: 2001-09-24; 1997 → 2001 · Disc: 1/2; 3 → 1 · Track: 1/9; 2 → 1"
+        );
+    }
+
+    #[test]
+    fn undo_waits_for_details_before_dispatching() {
+        let (mut state, mut model, key) = write_preview();
+        model.tag_changes = Some(vec![TagChange {
+            id: 10,
+            written: 2,
+            can_undo: true,
+            undoable: Some(1),
+            ..TagChange::default()
+        }]);
+        let open = |state: &mut State, model: &Model| {
+            assert!(matches!(
+                state.open_undo(model, &key, find_change(model, 10).unwrap()),
+                Action::LoadTagChange(10)
+            ));
+        };
+        open(&mut state, &model);
+        assert_eq!(
+            state.journal.dialog.as_ref().unwrap().heading,
+            "Put the old tags back on 1 song?"
+        );
+        state.receive_undo_detail(11, Err("another change".into()));
+        assert!(state.journal.dialog.as_ref().unwrap().undo_detail.is_none());
+        assert!(state.confirm(&model).is_none());
+
+        open(&mut state, &model);
+        state.receive_undo_detail(10, Err("no such change".into()));
+        let dialog = state.journal.dialog.as_ref().unwrap();
+        assert!(matches!(&dialog.undo_detail, Some(Err(error)) if error == "no such change"));
+        assert!(state.confirmation_valid(&model, dialog));
+        assert!(state.confirm(&model).is_none());
+
+        open(&mut state, &model);
+        let file = TagChangeFile {
+            path: "records/second-copy/one.flac".into(),
+            can_undo: Some(true),
+            old: TagValues {
+                title: "Original title".into(),
+                year: "1999-12-31".into(),
+                ..TagValues::default()
+            },
+            new: TagValues {
+                title: "Updated title".into(),
+                year: "2000".into(),
+                disc: "1".into(),
+                recording: "recording".into(),
+                release: "release".into(),
+                ..TagValues::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            undo_changes(&file),
+            [
+                "Title: Updated title → Original title",
+                "Year: 2000 → 1999-12-31",
+                "Disc: 1 → (empty)",
+                "MusicBrainz IDs will be restored.",
+            ]
+        );
+        state.receive_undo_detail(
+            10,
+            Ok(TagChange {
+                id: 10,
+                undoable: Some(1),
+                files: vec![file],
+                ..TagChange::default()
+            }),
+        );
+        assert!(state.confirmation_valid(&model, state.journal.dialog.as_ref().unwrap()));
+        model.tag_changes.as_mut().unwrap()[0].undoable = Some(2);
+        assert!(!state.confirmation_valid(&model, state.journal.dialog.as_ref().unwrap()));
+        assert!(state.confirm(&model).is_none());
+    }
+
+    #[test]
+    fn missing_result_details_do_not_block_searches() {
+        let (mut state, mut model, key) = write_preview();
+        assert!(state.confirm(&model).is_some());
+        state.change_started(1, Ok(10));
+        model.tag_search = None;
+        assert!(state.result_page().is_some());
+        assert!(state.can_change(&model));
+        state.open(&AlbumKey {
+            directory: "another".into(),
+            ..key.clone()
+        });
+        assert!(state.next_search(&model).is_some());
+        model.tag_change = Some(TagChange {
+            id: 10,
+            running: true,
+            ..TagChange::default()
+        });
+        state.start = None;
+        state.open(&key);
+        state.request(TagQuery::FromTags);
+        assert!(state.next_search(&model).is_some());
+    }
+
+    #[test]
+    fn search_again_uses_old_title_while_old_album_exists() {
+        let (mut state, mut model, key) = write_preview();
+        assert!(state.confirm(&model).is_some());
+        state.change_started(1, Ok(10));
+        model.tag_change = Some(TagChange {
+            id: 10,
+            written: 9,
+            skipped: 1,
+            ..TagChange::default()
+        });
+        state.receive_change(change_detail(&model, 10).unwrap());
+        model.albums = Some(std::sync::Arc::new(vec![crate::mpd::Album {
+            key: key.clone(),
+            hint: String::new(),
+            year: String::new(),
+            tracks: Vec::new(),
+            duration: 0.0,
+        }]));
+        state.request(TagQuery::FromTags);
+        assert!(
+            matches!(state.next_search(&model), Some(Action::SearchTags { only, .. })
+                if only.as_deref() == Some("Original"))
+        );
+    }
+
+    #[test]
+    fn write_confirmation_mentions_writable_songs_outside_open_album() {
+        let (mut state, mut model, key) = write_preview();
+        let Some(Tracks::Loaded(tracks)) = state.tracks.get_mut(&7) else {
+            panic!("expected preview");
+        };
+        tracks.songs[0].file = "records/other.flac".into();
+        tracks.songs.push(TagSong {
+            file: "records/refused.flac".into(),
+            refused: "unsupported".into(),
+            changes: Some(1),
+            ..TagSong::default()
+        });
+        tracks.songs.push(TagSong {
+            file: "records/matches.flac".into(),
+            changes: Some(0),
+            ..TagSong::default()
+        });
+        let search = model.tag_search.as_ref().unwrap();
+        let notice = "Includes 1 song shown under another album.";
+        assert!(
+            !state
+                .write_confirmation(&model, &key, search)
+                .unwrap()
+                .counts
+                .contains(notice)
+        );
+        model.albums = Some(std::sync::Arc::new(vec![crate::mpd::Album {
+            key: key.clone(),
+            hint: String::new(),
+            year: String::new(),
+            tracks: Vec::new(),
+            duration: 0.0,
+        }]));
+        assert!(
+            state
+                .write_confirmation(&model, &key, search)
+                .unwrap()
+                .counts
+                .contains(notice)
+        );
     }
 
     #[test]

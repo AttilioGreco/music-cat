@@ -994,7 +994,13 @@ impl eframe::App for App {
                     self.model.tag_changes = Some(changes);
                     self.model.tag_change = detail;
                 }
+                Event::TagChangeDetail(id, result) => {
+                    self.tags.receive_undo_detail(id, result);
+                }
                 Event::TagChangeStarted(request, result) => {
+                    if result.is_ok() {
+                        self.model.tag_changes = None;
+                    }
                     self.tags.change_started(request, result);
                 }
                 Event::Error(error) => self.toast = Some((error, Instant::now() + TOAST_DURATION)),

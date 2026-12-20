@@ -515,6 +515,32 @@ pub struct TagValues {
     pub release_track: String,
 }
 
+impl TagValues {
+    fn set(old: &mut Self, new: &mut Self, key: &str, value: String) {
+        let (tags, key) = if let Some(key) = key.strip_prefix("old_") {
+            (old, key)
+        } else if let Some(key) = key.strip_prefix("new_") {
+            (new, key)
+        } else {
+            return;
+        };
+        match key {
+            "title" => tags.title = value,
+            "artist" => tags.artist = value,
+            "album" => tags.album = value,
+            "albumartist" => tags.album_artist = value,
+            "year" => tags.year = value,
+            "track" => tags.track = value,
+            "disc" => tags.disc = value,
+            "release" => tags.release = value,
+            "releasegroup" => tags.release_group = value,
+            "recording" => tags.recording = value,
+            "releasetrack" => tags.release_track = value,
+            _ => {}
+        }
+    }
+}
+
 impl TagTracks {
     pub(super) fn from_fields(fields: Fields) -> Self {
         let mut tracks = Self::default();
@@ -541,27 +567,7 @@ impl TagTracks {
                         }
                         _ => {}
                     }
-                    let (tags, key) = if let Some(key) = key.strip_prefix("old_") {
-                        (&mut song.old, key)
-                    } else if let Some(key) = key.strip_prefix("new_") {
-                        (&mut song.new, key)
-                    } else {
-                        continue;
-                    };
-                    match key {
-                        "title" => tags.title = value,
-                        "artist" => tags.artist = value,
-                        "album" => tags.album = value,
-                        "albumartist" => tags.album_artist = value,
-                        "year" => tags.year = value,
-                        "track" => tags.track = value,
-                        "disc" => tags.disc = value,
-                        "release" => tags.release = value,
-                        "releasegroup" => tags.release_group = value,
-                        "recording" => tags.recording = value,
-                        "releasetrack" => tags.release_track = value,
-                        _ => {}
-                    }
+                    TagValues::set(&mut song.old, &mut song.new, key, value);
                 }
             }
         }
@@ -586,6 +592,7 @@ pub struct TagChange {
     pub skipped: usize,
     pub conflict: usize,
     pub can_undo: bool,
+    pub undoable: Option<usize>,
     pub files: Vec<TagChangeFile>,
 }
 
@@ -594,11 +601,23 @@ pub struct TagChangeFile {
     pub path: String,
     pub status: String,
     pub reason: String,
-    pub old_album: Option<String>,
-    pub new_album: Option<String>,
+    pub can_undo: Option<bool>,
+    pub old: TagValues,
+    pub new: TagValues,
+}
+
+impl TagChangeFile {
+    pub fn can_undo(&self) -> bool {
+        self.can_undo.unwrap_or(self.status == "written")
+    }
 }
 
 impl TagChange {
+    pub fn undoable(&self) -> usize {
+        self.undoable
+            .unwrap_or(if self.can_undo { self.written } else { 0 })
+    }
+
     pub(super) fn list(fields: Fields) -> Result<Vec<Self>> {
         let mut changes = Vec::<Self>::new();
         for (key, value) in fields.0 {
@@ -621,9 +640,8 @@ impl TagChange {
                 match key.as_str() {
                     "status" => file.status = value,
                     "reason" => file.reason = value,
-                    "old_album" => file.old_album = Some(value),
-                    "new_album" => file.new_album = Some(value),
-                    _ => {}
+                    "can_undo" => file.can_undo = Some(tag_number::<u8>(&value)? == 1),
+                    key => TagValues::set(&mut file.old, &mut file.new, key, value),
                 }
             } else {
                 match key.as_str() {
@@ -637,6 +655,7 @@ impl TagChange {
                     "skipped" => change.skipped = tag_number(&value)?,
                     "conflict" => change.conflict = tag_number(&value)?,
                     "can_undo" => change.can_undo = tag_number::<u8>(&value)? == 1,
+                    "undoable" => change.undoable = Some(tag_number(&value)?),
                     _ => {}
                 }
             }
@@ -1000,6 +1019,39 @@ mod tests {
     }
 
     #[test]
+    fn tag_changes_parses_undo_counts_and_file_eligibility() {
+        let reply = b"change: 7\nwritten: 2\ncan_undo: 1\nundoable: 1\n\
+            file: records/restored.flac\nstatus: written\ncan_undo: 0\n\
+            file: records/conflict.flac\nstatus: conflict\ncan_undo: 1\n\
+            old_year: 1999-12-31\nnew_year: 2000\nold_track: 01/9\nnew_track: 2\n\
+            change: 6\nwritten: 1\ncan_undo: 1\n\
+            file: records/legacy.flac\nstatus: written\n\
+            file: records/skipped.flac\nstatus: skipped\nOK\n";
+        let changes = TagChange::list(read_response(&mut reply.as_slice(), None).unwrap()).unwrap();
+        let [current, legacy] = changes.as_slice() else {
+            panic!("expected two changes");
+        };
+        assert_eq!(current.undoable(), 1);
+        assert!(!current.files[0].can_undo());
+        assert!(current.files[1].can_undo());
+        assert_eq!(current.files[1].old.year, "1999-12-31");
+        assert_eq!(current.files[1].new.year, "2000");
+        assert_eq!(current.files[1].old.track, "01/9");
+        assert_eq!(current.files[1].new.track, "2");
+        assert_eq!(legacy.undoable(), 1);
+        assert!(legacy.files[0].can_undo());
+        assert!(!legacy.files[1].can_undo());
+
+        for reply in [
+            "change: 7\nundoable: invalid\nOK\n",
+            "change: 7\nfile: records/one.flac\ncan_undo: invalid\nOK\n",
+        ] {
+            let fields = read_response(&mut reply.as_bytes(), None).unwrap();
+            assert!(TagChange::list(fields).is_err());
+        }
+    }
+
+    #[test]
     fn tag_changes_parses_history_details_and_acknowledged_id() {
         let reply = b"file: ignored\nchange: 7\ncreated: 100\nstate: done\nlabel: Old record\n\
             total: 3\ndone: 3\nwritten: 1\nskipped: 1\nconflict: 1\ncan_undo: 1\n\
@@ -1029,8 +1081,8 @@ mod tests {
         assert_eq!(write.files[0].path, "records/one.flac");
         assert_eq!(write.files[0].status, "skipped");
         assert_eq!(write.files[0].reason, "in use");
-        assert_eq!(write.files[1].old_album.as_deref(), Some("Old"));
-        assert_eq!(write.files[1].new_album.as_deref(), Some("New"));
+        assert_eq!(write.files[1].old.album, "Old");
+        assert_eq!(write.files[1].new.album, "New");
         let invalid = read_response(&mut &b"change: invalid\nOK\n"[..], None).unwrap();
         assert!(TagChange::reply_id(&invalid).is_err());
         assert!(TagChange::list(invalid).is_err());

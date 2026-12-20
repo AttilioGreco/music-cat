@@ -26,8 +26,8 @@ use protocol::{
 };
 pub use protocol::{
     DupeGroup, DupeSong, DupeState, Duplicates, Edition, EditionGroup, EditionSong, Editions,
-    JobStatus, Output, Playback, Song, Status, TagAlbum, TagChange, TagProposal, TagSearch,
-    TagSong, TagState, TagTracks,
+    JobStatus, Output, Playback, Song, Status, TagAlbum, TagChange, TagChangeFile, TagProposal,
+    TagSearch, TagSong, TagState, TagTracks, TagValues,
 };
 use serde::{Deserialize, Serialize};
 
@@ -195,6 +195,7 @@ pub enum Action {
         search: u64,
         proposal: usize,
     },
+    LoadTagChange(u64),
     ChangeTags {
         request: u64,
         mutation: TagMutation,
@@ -294,7 +295,10 @@ pub enum TagMutation {
         proposal: usize,
         latest_change: u64,
     },
-    Undo(u64),
+    Undo {
+        id: u64,
+        undoable: usize,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -360,6 +364,7 @@ pub enum Event {
     TagSearchStarted(std::result::Result<u64, String>),
     TagTracks(u64, usize, std::result::Result<TagTracks, String>),
     TagChanges(Vec<TagChange>, Option<TagChange>),
+    TagChangeDetail(u64, std::result::Result<TagChange, String>),
     TagChangeStarted(u64, std::result::Result<u64, String>),
     Error(String),
 }
@@ -484,11 +489,15 @@ impl Refresh {
         }
         if self.tags && library.can_write_tags {
             let history = TagChange::list(conn.command(TAG_CHANGES_COMMAND)?)?;
-            let detail = library
-                .tag_change
-                .map(|id| tag_change_detail(conn, id))
-                .transpose()?
-                .flatten();
+            let detail = if let Some(id) = library.tag_change {
+                match tag_change_detail(conn, id) {
+                    Ok(change) => Some(change),
+                    Err(Error::Ack(_) | Error::Argument(_)) => None,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                None
+            };
             publish(Event::TagChanges(history, detail));
         }
         if self.playback {
@@ -775,6 +784,7 @@ impl Action {
             | Self::LoadDuplicateSongs { .. }
             | Self::LoadEditionSongs { .. }
             | Self::LoadTagTracks { .. }
+            | Self::LoadTagChange(_)
             | Self::LoadArtist { .. } => Refresh::default(),
             Self::LoadDuplicates
             | Self::ScanDuplicates
@@ -874,6 +884,13 @@ impl Action {
                     .command(&format!("mcat_tag_tracks {search} {proposal}"))
                     .map(TagTracks::from_fields);
                 publish(Event::TagTracks(search, proposal, query_result(result)?));
+                return Ok(());
+            }
+            Self::LoadTagChange(id) => {
+                publish(Event::TagChangeDetail(
+                    id,
+                    tag_change_detail(conn, id).map_err(|error| error.to_string()),
+                ));
                 return Ok(());
             }
             Self::ChangeTags { request, mutation } => {
@@ -1103,14 +1120,13 @@ fn tag_search_command(uri: &str, only: Option<&str>, query: TagQuery) -> Result<
     Ok(command)
 }
 
-fn tag_change_detail(conn: &mut Connection, id: u64) -> Result<Option<TagChange>> {
-    match conn.command(&format!("{TAG_CHANGES_COMMAND} {id}")) {
-        Ok(fields) => Ok(TagChange::list(fields)?
-            .into_iter()
-            .find(|change| change.id == id)),
-        Err(Error::Ack(_)) => Ok(None),
-        Err(error) => Err(error),
-    }
+fn tag_change_detail(conn: &mut Connection, id: u64) -> Result<TagChange> {
+    TagChange::list(conn.command(&format!("{TAG_CHANGES_COMMAND} {id}"))?)?
+        .into_iter()
+        .find(|change| change.id == id)
+        .ok_or(Error::Argument(
+            "The details of this change are no longer available.",
+        ))
 }
 
 fn change_tags(conn: &mut Connection, can_write: bool, mutation: TagMutation) -> Result<u64> {
@@ -1136,7 +1152,15 @@ fn change_tags(conn: &mut Connection, can_write: bool, mutation: TagMutation) ->
             }
             format!("{TAG_APPLY_COMMAND} {search} {proposal}")
         }
-        TagMutation::Undo(id) => format!("mcat_tag_undo {id}"),
+        TagMutation::Undo { id, undoable } => {
+            if !history
+                .iter()
+                .any(|change| change.id == id && change.can_undo && change.undoable() == undoable)
+            {
+                return Err(Error::Argument("The songs available to undo have changed."));
+            }
+            format!("mcat_tag_undo {id}")
+        }
     };
     TagChange::reply_id(&conn.command(&command)?)
 }
