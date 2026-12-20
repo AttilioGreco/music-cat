@@ -40,34 +40,56 @@ pub(super) struct Args {
 
 impl Args {
     pub(super) fn run(self) -> Result<bool> {
-        let mut connection = Connection::connect()?;
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        let terminals = (stdin.is_terminal(), stdout.is_terminal());
+        self.run_on(
+            &mut Connection::connect()?,
+            &mut stdout.lock(),
+            stdin.lock(),
+            terminals,
+        )
+    }
+
+    fn run_on(
+        self,
+        connection: &mut Connection,
+        out: &mut impl Write,
+        input: impl BufRead,
+        (stdin_terminal, stdout_terminal): (bool, bool),
+    ) -> Result<bool> {
         if self.apply.is_some() || self.undo.is_some() || self.changes {
             ensure!(
                 connection
                     .command("commands")?
                     .iter()
                     .any(|line| line == "command: mcat_tag_apply"),
-                "The daemon is too old to write tags. Update it."
+                "This daemon cannot write tags from here: it must be up to date and run on this computer."
             );
         }
-        let mut out = io::stdout().lock();
         if self.changes {
-            print_history(&mut out, &connection.command("mcat_tag_changes")?)?;
+            print_history(out, &connection.command("mcat_tag_changes")?)?;
             return Ok(true);
         }
         if let Some(id) = self.undo {
             let change = connection.command(&format!("mcat_tag_changes {id}"))?;
+            if value(&change, "state") == "running" {
+                writeln!(out, "Change {id} is still running.")?;
+                return Ok(false);
+            }
             if number::<u8>(&change, "can_undo")? == 0 {
                 writeln!(out, "There is nothing left to undo.")?;
                 return Ok(true);
             }
-            let count = print_undo(&mut out, &change)?;
+            let count = print_undo(out, &change)?;
             return write_tags(
-                &mut connection,
-                &mut out,
+                connection,
+                out,
+                (input, stdin_terminal && stdout_terminal),
                 &format!("mcat_tag_undo {id}"),
                 &format!("Put these tags back on {count} songs?"),
                 count > 0,
+                None,
             );
         }
         let path = self.path.as_deref().context("Missing tag path")?;
@@ -98,7 +120,7 @@ impl Args {
             && options.iter().all(|(_, option)| option.is_none())
             && value(&latest, "state") == "done"
             && value(&latest, "uri") == uri
-            && !changed_since(&mut connection, number(&latest, "search")?)?
+            && !changed_since(connection, number(&latest, "search")?)?
         {
             latest
         } else {
@@ -114,34 +136,57 @@ impl Args {
                     if error.downcast_ref::<Ack>().and_then(Ack::message)
                         == Some("several albums here: choose one with only")
                     {
-                        print_album_choices(&mut connection, &quoted_uri, path)?;
+                        print_album_choices(connection, &quoted_uri, path)?;
                         return Ok(false);
                     }
                     return Err(error);
                 }
             };
-            wait(&mut connection, number(&started, "search")?)?
+            wait(connection, number(&started, "search")?)?
         };
         if let Some(proposal) = proposal {
             let id: u64 = number(&result, "search")?;
+            let history = self
+                .apply
+                .map(|_| connection.command("mcat_tag_changes"))
+                .transpose()?;
             let tracks = connection.command(&format!("mcat_tag_tracks {id} {proposal}"))?;
-            print_proposal(&mut out, &result, &tracks, proposal)?;
-            let preview = print_changes(&mut out, &tracks)?;
-            if self.apply.is_some() {
+            print_proposal(out, &result, &tracks, proposal)?;
+            let preview = print_changes(out, &tracks)?;
+            if let Some(history) = history {
+                let unreadable = value(&result, "skipped");
+                let unreadable = if unreadable.is_empty() {
+                    0
+                } else {
+                    number::<usize>(&result, "skipped")?
+                };
+                if unreadable > 0 {
+                    writeln!(
+                        out,
+                        "{unreadable} songs could not be read and are left out."
+                    )?;
+                }
+                let skipped = preview.refused || unreadable > 0;
+                if preview.writable == 0 && skipped {
+                    return Ok(false);
+                }
                 if preview.writable == 0 && preview.complete {
                     writeln!(out, "Nothing to change.")?;
                     return Ok(true);
                 }
-                return write_tags(
-                    &mut connection,
-                    &mut out,
+                let success = write_tags(
+                    connection,
+                    out,
+                    (input, stdin_terminal && stdout_terminal),
                     &format!("mcat_tag_apply {id} {proposal}"),
                     &format!("Write these changes to {} songs?", preview.writable),
                     preview.complete,
-                );
+                    Some(&history),
+                )?;
+                return Ok(success && !skipped);
             }
         } else {
-            print_albums(&mut out, &result, self.release.as_deref())?;
+            print_albums(out, &result, self.release.as_deref())?;
             writeln!(
                 out,
                 "{} shows what would change. {} previews and asks before writing.",
@@ -300,13 +345,29 @@ fn written_since(lines: &[String], search: u64) -> Result<bool> {
 fn write_tags(
     connection: &mut Connection,
     out: &mut impl Write,
+    (input, terminal): (impl BufRead, bool),
     command: &str,
     question: &str,
     complete: bool,
+    history: Option<&[String]>,
 ) -> Result<bool> {
-    let stdin = io::stdin();
-    if !confirm_write(out, stdin.lock(), stdin.is_terminal(), question, complete)? {
+    if !confirm_write(out, input, terminal, question, complete)? {
         return Ok(true);
+    }
+    if let Some(before) = history {
+        let after = connection.command("mcat_tag_changes")?;
+        if value(before, "change") != value(&after, "change")
+            || before
+                .iter()
+                .chain(&after)
+                .any(|line| line == "state: running")
+        {
+            writeln!(
+                out,
+                "Tags have changed since this preview. Run the command again."
+            )?;
+            return Ok(false);
+        }
     }
     let id: u64 = number(&connection.command(command)?, "change")?;
     print_write_report(out, &wait_for_write(connection, id)?)
@@ -547,19 +608,21 @@ const TAGS: [(&str, &str, &str); 11] = [
 struct Preview {
     writable: usize,
     complete: bool,
+    refused: bool,
 }
 
 fn print_changes(out: &mut impl Write, lines: &[String]) -> Result<Preview> {
     let mut preview = Preview {
         writable: 0,
         complete: true,
+        refused: false,
     };
     let mut songs = Vec::new();
     let mut unchanged = 0;
     for song in sections(lines, "file: ") {
         let reported = value(song, "changes");
         if !value(song, "refused").is_empty() {
-            unchanged += usize::from(reported == "0");
+            preview.refused = true;
             continue;
         }
         let changes = TAGS.map(|(label, old, new)| {
@@ -590,7 +653,6 @@ fn print_changes(out: &mut impl Write, lines: &[String]) -> Result<Preview> {
         if count == shown {
             songs.push((song, Some(changes)));
         } else {
-            // The search reply exposes only one old number per tag.
             preview.complete = false;
             songs.push((song, None));
         }
@@ -680,6 +742,9 @@ fn print_changes(out: &mut impl Write, lines: &[String]) -> Result<Preview> {
 }
 
 fn same_number(old: &str, new: &str, separator: char) -> bool {
+    if old.contains("; ") {
+        return false;
+    }
     let old = old.trim().split(separator).next().unwrap_or_default();
     let old = if separator == '/' { old.trim() } else { old };
     old.parse::<u32>()
@@ -688,7 +753,10 @@ fn same_number(old: &str, new: &str, separator: char) -> bool {
 
 fn print_undo(out: &mut impl Write, change: &[String]) -> Result<usize> {
     let mut count = 0;
-    for file in sections(change, "file: ").filter(|file| value(file, "status") == "written") {
+    for file in sections(change, "file: ").filter(|file| match value(file, "can_undo") {
+        "" => value(file, "status") == "written",
+        flag => flag == "1",
+    }) {
         count += 1;
         writeln!(out, "{}", escape_controls(value(file, "file")))?;
         for (label, old, new) in TAGS {
@@ -793,6 +861,8 @@ fn print_change(
 
 #[cfg(test)]
 mod tests {
+    use std::{io::BufReader, net::TcpListener, thread, time::Duration};
+
     use clap::Parser;
 
     use super::*;
@@ -800,6 +870,239 @@ mod tests {
 
     fn reply(text: &str) -> Vec<String> {
         text.lines().map(str::to_owned).collect()
+    }
+
+    fn run_tag(
+        args: &[&str],
+        terminals: (bool, bool),
+        mut response: impl FnMut(&str) -> String + Send,
+    ) -> (Result<bool>, String, Vec<String>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert_ne!(port, 6600);
+        thread::scope(|scope| {
+            let server = scope.spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut stream = BufReader::new(stream);
+                writeln!(stream.get_mut(), "OK MPD 0.24.0").unwrap();
+                let mut seen = Vec::new();
+                let mut line = String::new();
+                while stream.read_line(&mut line).unwrap() != 0 {
+                    let command = line.strip_suffix('\n').unwrap();
+                    let reply = response(command);
+                    writeln!(stream.get_mut(), "{reply}OK").unwrap();
+                    seen.push(command.to_owned());
+                    line.clear();
+                }
+                seen
+            });
+            let cli = Cli::try_parse_from(["mcat", "tag"].into_iter().chain(args.iter().copied()))
+                .unwrap();
+            let Command::Tag(args) = cli.command else {
+                panic!("expected tag command");
+            };
+            let mut connection = Connection::connect_to("127.0.0.1", port).unwrap();
+            let mut out = Vec::new();
+            let result = args.run_on(&mut connection, &mut out, &b"y\n"[..], terminals);
+            drop(connection);
+            (
+                result,
+                String::from_utf8(out).unwrap(),
+                server.join().unwrap(),
+            )
+        })
+    }
+
+    fn apply_reply(command: &str, skipped: usize, tracks: &str) -> String {
+        match command {
+            "commands" => "command: mcat_tag_apply\n".into(),
+            "mcat_tag" => String::new(),
+            "mcat_tag_search \"__mcat_tag_test_records__\"" => "search: 20\n".into(),
+            "mcat_tag 20" => format!(
+                "search: 20\nstate: done\nskipped: {skipped}\nalbum: search\nalbum: 0\nproposal: 0\nsimilarity: 100.0\n"
+            ),
+            "mcat_tag_tracks 20 0" => tracks.into(),
+            "mcat_tag_changes" => String::new(),
+            "mcat_tag_apply 20 0" => "change: 30\n".into(),
+            "mcat_tag_changes 30" => {
+                "change: 30\nstate: done\nwritten: 1\nskipped: 0\nconflict: 0\n".into()
+            }
+            _ => panic!("unexpected command {command}"),
+        }
+    }
+
+    #[test]
+    fn tag_previews_full_changed_numbers_and_keeps_unchanged_dates_short() {
+        let lines = reply(concat!(
+            "file: first.flac\nold_year: 1999-12-31\nnew_year: 2000\n",
+            "old_track: 3/12; 3/12\nnew_track: 3\nchanges: 2\n",
+            "file: second.flac\nold_year: 1999-12-31\nnew_year: 1999\n",
+            "old_title: Second\nnew_title: Corrected\nchanges: 1\n",
+            "file: unchanged.flac\nold_year: 1999-12-31\nnew_year: 1999\nchanges: 0\n",
+        ));
+        let mut out = Vec::new();
+        let preview = print_changes(&mut out, &lines).unwrap();
+        assert_eq!(preview.writable, 2);
+        assert!(preview.complete);
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("year: 1999-12-31 -> 2000\n"), "{out}");
+        assert!(out.contains("track: 3/12; 3/12 -> 3\n"), "{out}");
+        assert!(out.contains("1 unchanged songs\n"), "{out}");
+    }
+
+    #[test]
+    fn tag_undo_respects_per_file_flags() {
+        let lines = reply(concat!(
+            "change: 20\nstate: done\ncan_undo: 1\nundoable: 3\n",
+            "file: restored.flac\nstatus: written\ncan_undo: 0\n",
+            "file: remaining.flac\nstatus: written\ncan_undo: 1\n",
+            "file: interrupted.flac\nstatus: conflict\ncan_undo: 1\n",
+            "file: legacy.flac\nstatus: written\n",
+        ));
+        let mut out = Vec::new();
+        assert_eq!(print_undo(&mut out, &lines).unwrap(), 3);
+        assert_eq!(out, b"remaining.flac\ninterrupted.flac\nlegacy.flac\n");
+    }
+
+    #[test]
+    fn tag_undo_reports_running_changes() {
+        let (result, out, seen) =
+            run_tag(&["--undo", "20"], (true, true), |command| match command {
+                "commands" => "command: mcat_tag_apply\n".into(),
+                "mcat_tag_changes 20" => "change: 20\nstate: running\ncan_undo: 0\n".into(),
+                _ => panic!("unexpected command {command}"),
+            });
+        assert!(!result.unwrap());
+        assert_eq!(out, "Change 20 is still running.\n");
+        assert_eq!(seen, ["commands", "mcat_tag_changes 20"]);
+    }
+
+    #[test]
+    fn tag_apply_and_undo_require_both_terminals() {
+        let tracks = "file: song.flac\nold_title: Old\nnew_title: New\nchanges: 1\n";
+        for args in [
+            &["__mcat_tag_test_records__", "--apply", "0"][..],
+            &["--undo", "20"],
+        ] {
+            for terminals in [(true, false), (false, true)] {
+                let (result, out, seen) = run_tag(args, terminals, |command| match command {
+                    "mcat_tag_changes 20" => {
+                        "change: 20\nstate: done\ncan_undo: 1\nfile: song.flac\nstatus: written\n"
+                            .into()
+                    }
+                    "mcat_tag_undo 20" => "change: 30\n".into(),
+                    _ => apply_reply(command, 0, tracks),
+                });
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "Run this from a terminal: it asks before it writes."
+                );
+                assert!(!out.contains("[y/N]"), "{out}");
+                assert!(
+                    !seen
+                        .iter()
+                        .any(|command| command.starts_with("mcat_tag_apply ")
+                            || command.starts_with("mcat_tag_undo ")),
+                    "{seen:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tag_apply_rechecks_history_after_confirmation() {
+        let tracks = "file: song.flac\nold_title: Old\nnew_title: New\nchanges: 1\n";
+        for (before, after) in [
+            ("", "change: 25\nstate: done\n"),
+            ("change: 24\nstate: done\n", "change: 25\nstate: done\n"),
+            ("change: 24\nstate: done\n", "change: 24\nstate: running\n"),
+            ("change: 24\nstate: running\n", "change: 24\nstate: done\n"),
+        ] {
+            let mut history = [before, after].into_iter();
+            let (result, out, seen) = run_tag(
+                &["__mcat_tag_test_records__", "--apply", "0"],
+                (true, true),
+                |command| {
+                    if command == "mcat_tag_changes" {
+                        history.next().unwrap().into()
+                    } else {
+                        apply_reply(command, 0, tracks)
+                    }
+                },
+            );
+            assert!(!result.unwrap(), "{out}");
+            assert!(
+                out.contains("Tags have changed since this preview. Run the command again."),
+                "{out}"
+            );
+            assert_eq!(seen.last().unwrap(), "mcat_tag_changes");
+            assert_eq!(
+                seen.iter()
+                    .filter(|command| *command == "mcat_tag_changes")
+                    .count(),
+                2
+            );
+            assert!(
+                !seen
+                    .iter()
+                    .any(|command| command.starts_with("mcat_tag_apply ")),
+                "{seen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tag_apply_reports_omitted_songs_and_fails_even_after_successful_writes() {
+        let refused = "file: refused.flac\nrefused: unsupported\nchanges: 0\n";
+        let writable = "file: ready.flac\nnew_title: New\nchanges: 1\n";
+        for (skipped, refusal, edit) in [
+            (2, "", ""),
+            (0, refused, ""),
+            (2, refused, ""),
+            (2, "", writable),
+            (0, refused, writable),
+        ] {
+            let tracks = format!("{refusal}{edit}");
+            let (result, out, seen) = run_tag(
+                &["__mcat_tag_test_records__", "--apply", "0"],
+                (true, true),
+                |command| apply_reply(command, skipped, &tracks),
+            );
+            assert!(!result.unwrap(), "{out}");
+            assert!(out.contains("0 unchanged songs\n"), "{out}");
+            if skipped > 0 {
+                assert!(
+                    out.contains("2 songs could not be read and are left out."),
+                    "{out}"
+                );
+            }
+            if !refusal.is_empty() {
+                assert!(
+                    out.contains("Will be skipped:\n  refused.flac: unsupported\n"),
+                    "{out}"
+                );
+            }
+            assert_eq!(
+                seen.iter().any(|command| command == "mcat_tag_apply 20 0"),
+                !edit.is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn tag_explains_when_tag_writes_are_unavailable() {
+        let (result, _, seen) = run_tag(&["--undo", "20"], (true, true), |command| {
+            assert_eq!(command, "commands");
+            String::new()
+        });
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "This daemon cannot write tags from here: it must be up to date and run on this computer."
+        );
+        assert_eq!(seen, ["commands"]);
     }
 
     #[test]
@@ -910,7 +1213,8 @@ mod tests {
             preview,
             Preview {
                 writable: 2,
-                complete: true
+                complete: true,
+                refused: true,
             }
         );
         assert_eq!(
@@ -921,7 +1225,7 @@ mod tests {
                 "a.flac\n  title: (none) -> First\n  disc: (none) -> 1\n",
                 "b.flac\n  artist: Band -> The Band\n",
                 "MusicBrainz IDs added to 2 songs\n",
-                "2 unchanged songs\nWill be skipped:\n  records/refused\\u{1b}.flac: unsupported\\tformat\n",
+                "1 unchanged songs\nWill be skipped:\n  records/refused\\u{1b}.flac: unsupported\\tformat\n",
                 "Extra songs:\n  c\\u{1b}.flac\nMissing tracks:\n  1-3 Third/Fourth\n",
             )
         );
@@ -958,7 +1262,8 @@ mod tests {
             preview,
             Preview {
                 writable: 1,
-                complete: false
+                complete: false,
+                refused: false,
             }
         );
         assert_eq!(

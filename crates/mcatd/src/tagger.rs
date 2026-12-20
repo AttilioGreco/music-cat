@@ -588,7 +588,7 @@ impl Server {
             let mut state = self.state.lock().unwrap();
             panic::catch_unwind(AssertUnwindSafe(|| {
                 let _callback = self.sync_output(&mut state);
-                state.player.uses_path(path)
+                state.player.uses_retag_path(&self.music_dir, path)
             }))
         };
         let result = in_use.and_then(|in_use| {
@@ -628,6 +628,11 @@ impl Server {
                         optional_text(out, &format!("new_{key}"), new.as_deref());
                     }
                 }
+                let _ = writeln!(
+                    out,
+                    "can_undo: {}",
+                    u8::from(file.can_undo && state.tag_change != Some(id)),
+                );
             }
         } else {
             for change in library.retag_changes(20)? {
@@ -706,12 +711,13 @@ fn list_change(change: &RetagChange, active: Option<i64>, out: &mut Vec<u8>) {
     let done = change.written + change.skipped + change.conflict;
     let _ = write!(
         out,
-        "total: {}\ndone: {done}\nwritten: {}\nskipped: {}\nconflict: {}\ncan_undo: {}\n",
+        "total: {}\ndone: {done}\nwritten: {}\nskipped: {}\nconflict: {}\ncan_undo: {}\nundoable: {}\n",
         change.pending + done,
         change.written,
         change.skipped,
         change.conflict,
         u8::from(change.can_undo && !running),
+        if running { 0 } else { change.undoable },
     );
 }
 
@@ -787,6 +793,9 @@ impl Proposals {
             text(out, "file", &self.paths[song]);
             let frozen = &self.frozen[song].values;
             let (song, track) = (&self.songs[song], &release.tracks[track]);
+            let changes = frozen
+                .as_ref()
+                .map(|values| retag::changes(values, release, track));
             let old = |field, fallback: Option<&str>| match frozen {
                 Ok(values) => tag_value(values, field),
                 Err(_) => fallback.map(str::to_owned),
@@ -799,9 +808,30 @@ impl Proposals {
             ] {
                 text(out, key, &old(field, Some(fallback)).unwrap_or_default());
             }
-            optional_number(out, "old_year", song.year);
-            optional_number(out, "old_track", song.track);
-            optional_number(out, "old_disc", song.disc);
+            for (field, key, scalar) in [
+                (Field::Date, "old_year", song.year.map(i64::from)),
+                (Field::Track, "old_track", song.track.map(i64::from)),
+                (Field::Disc, "old_disc", song.disc.map(i64::from)),
+            ] {
+                if let Ok(changes) = &changes
+                    && (changes.contains_key(&field)
+                        || (field == Field::Date && changes.contains_key(&Field::Year)))
+                {
+                    let mut value = old(field, None);
+                    if field == Field::Date
+                        && changes.contains_key(&Field::Year)
+                        && let Some(year) = old(Field::Year, None)
+                        && let Some(date) = &mut value
+                        && *date != year
+                    {
+                        date.push_str("; ");
+                        date.push_str(&year);
+                    }
+                    optional_text(out, key, value.as_deref());
+                } else {
+                    optional_number(out, key, scalar);
+                }
+            }
             text(out, "new_title", &track.title);
             text(out, "new_artist", &track.artist);
             text(out, "new_album", &release.title);
@@ -841,9 +871,8 @@ impl Proposals {
                 optional_text(out, &format!("old_{key}"), old(field, fallback).as_deref());
                 text(out, &format!("new_{key}"), new);
             }
-            let count = match frozen {
-                Ok(values) => {
-                    let changes = retag::changes(values, release, track);
+            let count = match changes {
+                Ok(changes) => {
                     changes.len()
                         - usize::from(
                             changes.contains_key(&Field::Year)
@@ -1098,6 +1127,158 @@ mod tests {
         });
         ready.await.unwrap();
         release
+    }
+
+    #[tokio::test]
+    async fn tag_tracks_preview_shows_stored_numbers_only_when_changed() {
+        let (_temp, server) = fixture(&[("one.flac", "Come Togethr", "Abbey Road", 1)], None);
+        let path = "records/one.flac";
+        let disk = server.music_dir.join(path);
+        let mut song = read_song(&disk).unwrap();
+        song.year = Some(1999);
+        song.disc = Some(1);
+        let values = [
+            (Field::Date, vec!["1999-12-31".into()]),
+            (Field::Year, vec!["1998".into()]),
+            (Field::Track, vec!["1/12".into(), "1/12".into()]),
+            (Field::Disc, vec!["1/2".into()]),
+        ]
+        .into();
+        let mut release = Release {
+            id: RELEASE_ID.into(),
+            group_id: GROUP_ID.into(),
+            title: "Abbey Road".into(),
+            artist: "The Beatles".into(),
+            year: Some(2000),
+            date: None,
+            original_year: None,
+            country: None,
+            format: None,
+            various_artists: false,
+            tracks: vec![mcat_core::tagger::Track {
+                recording_id: String::new(),
+                release_track_id: String::new(),
+                title: "Come Together".into(),
+                artist: "The Beatles".into(),
+                duration: None,
+                index: 0,
+                disc: 1,
+                number: 1,
+            }],
+        };
+        let matched = Match {
+            distance: 0.0,
+            pairs: vec![(0, 0)],
+            extra_songs: vec![],
+            missing_tracks: vec![],
+        };
+        let mut proposals = Proposals {
+            paths: vec![path.into()],
+            songs: vec![song],
+            frozen: vec![Frozen {
+                metadata: fs::metadata(disk).unwrap(),
+                values: Ok(values),
+            }],
+            releases: vec![],
+            ranking: Ranking {
+                albums: vec![],
+                confidence: Confidence::Strong,
+                runner_up_gap: None,
+            },
+        };
+        let preview = |proposals: &Proposals, release: &Release| {
+            let mut out = Vec::new();
+            proposals.list_tracks(release, &matched, &mut out);
+            String::from_utf8(out).unwrap()
+        };
+        let changed = preview(&proposals, &release);
+        assert!(
+            changed.contains("old_year: 1999-12-31; 1998\n"),
+            "{changed}"
+        );
+        assert!(changed.contains("old_track: 1/12; 1/12\n"), "{changed}");
+        assert!(changed.contains("old_disc: 1\n"), "{changed}");
+
+        release.year = Some(1999);
+        release.tracks[0].disc = 2;
+        let values = proposals.frozen[0].values.as_mut().unwrap();
+        values.insert(Field::Track, vec!["1/12".into()]);
+        values.insert(Field::Disc, vec!["1".into(), "2".into()]);
+        let changed = preview(&proposals, &release);
+        assert!(changed.contains("old_year: 1999\n"), "{changed}");
+        assert!(changed.contains("old_track: 1\n"), "{changed}");
+        assert!(changed.contains("old_disc: 1; 2\n"), "{changed}");
+    }
+
+    #[tokio::test]
+    async fn tag_change_reports_undoable_counts_in_history_and_detail() {
+        let path = "records/one.flac";
+        let (_temp, server) = fixture(&[("one.flac", "First", "Album", 1)], None);
+        let id = {
+            let mut state = server.state.lock().unwrap();
+            let library = &mut state.library;
+            let edits = [(path.into(), [(Field::Title, vec!["Fixed".into()])].into())];
+            let id = library.create_retag(RELEASE_ID, "Album", &edits).unwrap();
+            let staged = library.stage_retag(id, path, None).unwrap().unwrap();
+            library.commit_retag(staged).unwrap();
+            library.finish_retag(id).unwrap();
+            state.tag_change = Some(id);
+            id
+        };
+        let mut client = connect(&server);
+        greet(&mut client).await;
+        for (running, flag) in [(true, 0), (false, 1)] {
+            if !running {
+                server.state.lock().unwrap().tag_change = None;
+            }
+            let list = command(&mut client, "mcat_tag_changes").await;
+            let detail = command(&mut client, &format!("mcat_tag_changes {id}")).await;
+            let header = format!("can_undo: {flag}\nundoable: {flag}\n");
+            assert!(list.contains(&header), "{list}");
+            let (change, file) = detail.split_once("file: ").unwrap();
+            assert!(change.contains(&header), "{detail}");
+            assert!(file.contains(&format!("can_undo: {flag}\n")), "{detail}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tag_change_skips_playing_alias_and_gapless_next() {
+        let (temp, server) = fixture(
+            &[
+                ("one.flac", "Come Togethr", "Abbey Road", 1),
+                ("two.mp3", "Somethin", "Abbey Road", 2),
+            ],
+            None,
+        );
+        let music = &server.music_dir;
+        let alias = "alias.flac";
+        std::os::unix::fs::symlink("records/one.flac", music.join(alias)).unwrap();
+        let mut library = Library::open(&temp.path().join("library.db"), music).unwrap();
+        library.update().unwrap();
+        let mut client = connect(&server);
+        greet(&mut client).await;
+        for line in ["add alias.flac", "add records/two.mp3", "play", "pause 1"] {
+            assert_eq!(command(&mut client, line).await, "OK\n", "{line}");
+        }
+        let files = ["records/one.flac", "records/two.mp3"];
+        let paths = files.map(|path| music.join(path));
+        let before = paths.each_ref().map(|path| fs::read(path).unwrap());
+        let edits = files.map(|path| (path.into(), [(Field::Title, vec!["Fixed".into()])].into()));
+        let id = library
+            .create_retag(RELEASE_ID, "Abbey Road", &edits)
+            .unwrap();
+        for path in files {
+            server.write_tag_file(&mut library, id, path, None).unwrap();
+        }
+        let results = library.retag_files(id).unwrap();
+        assert!(
+            results
+                .iter()
+                .all(|file| file.reason.as_deref() == Some("in use")),
+            "{results:?}"
+        );
+        assert_eq!(paths.each_ref().map(|path| fs::read(path).unwrap()), before);
     }
 
     #[tokio::test]

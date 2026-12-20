@@ -1,4 +1,4 @@
-use std::{fmt::Write as _, ops::Range, time::Duration};
+use std::{fmt::Write as _, ops::Range, path::Path, time::Duration};
 
 use mcat_core::Track;
 use tokio::sync::broadcast;
@@ -259,6 +259,26 @@ impl Player {
     pub(crate) fn uses_path(&self, path: &str) -> bool {
         self.playing_pos()
             .is_ok_and(|pos| self.queue[pos].track.path == path)
+    }
+
+    pub(crate) fn uses_retag_path(&self, root: &Path, path: &str) -> bool {
+        let Ok(current) = self.playing_pos() else {
+            return false;
+        };
+        let next = self
+            .queued_next
+            .filter(|_| self.output.is_some() && self.paused_handoff.is_none())
+            .and_then(|id| self.pos_of(id).ok());
+        let resolved = root.join(path).canonicalize().ok();
+        std::iter::once(current).chain(next).any(|pos| {
+            let playing = &self.queue[pos].track.path;
+            playing == path
+                || resolved.as_ref().is_some_and(|resolved| {
+                    root.join(playing)
+                        .canonicalize()
+                        .is_ok_and(|playing| playing == *resolved)
+                })
+        })
     }
 
     pub(crate) fn replace_path(
