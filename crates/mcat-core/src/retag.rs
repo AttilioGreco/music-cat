@@ -4092,7 +4092,10 @@ mod tests {
         permissions.set_readonly(true);
         fs::set_permissions(&source, permissions).unwrap();
         let result = prepare(&source, &temp, &replacement());
+        // Windows cannot delete a read-only file, so the test directory needs it cleared;
+        // there the call only drops the attribute.
         #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
         {
             let mut permissions = source.metadata().unwrap().permissions();
             permissions.set_readonly(false);
