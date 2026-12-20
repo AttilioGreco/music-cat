@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     fmt,
     io::{self, BufRead, BufReader, Write},
     net::TcpStream,
@@ -497,6 +498,7 @@ pub struct TagSong {
     pub old: TagValues,
     pub new: TagValues,
     pub changes: Option<usize>,
+    pub fields: Option<BTreeSet<String>>,
     pub refused: String,
 }
 
@@ -559,6 +561,11 @@ impl TagTracks {
                     match key {
                         "changes" => {
                             song.changes = value.parse().ok();
+                            continue;
+                        }
+                        "fields" => {
+                            song.fields =
+                                Some(value.split_whitespace().map(String::from).collect());
                             continue;
                         }
                         "refused" => {
@@ -979,13 +986,14 @@ mod tests {
             new_title: First\nnew_artist: Release Artist\nnew_album: Release Album\n\
             new_albumartist: Release Album Artist\nnew_year: 2001\nnew_track: 2\nnew_disc: 1\n\
             old_release: old-release\nnew_release: release\nnew_releasegroup: group\n\
-            new_recording: recording\nnew_releasetrack: track\nchanges: 4\n\
+            new_recording: recording\nnew_releasetrack: track\nchanges: 4\nfields: title album artist release\n\
             file: records/two.wav\nold_title: Two\nnew_title: Second\nchanges: invalid\nrefused: unsupported\n\
+            file: records/three.wav\nchanges: 0\nfields: \n\
             extra: records/extra.wav\nmissing: 1-3 Third\nOK\n";
         let fields = read_response(&mut reply.as_slice(), None).unwrap();
         let tracks = TagTracks::from_fields(fields);
-        let [first, second] = tracks.songs.as_slice() else {
-            panic!("expected two matched songs");
+        let [first, second, third] = tracks.songs.as_slice() else {
+            panic!("expected three matched songs");
         };
         assert_eq!(first.file, "records/one.wav");
         assert_eq!(first.old.title, "One");
@@ -1008,7 +1016,17 @@ mod tests {
         assert_eq!(first.new.recording, "recording");
         assert_eq!(first.new.release_track, "track");
         assert_eq!(first.changes, Some(4));
+        assert_eq!(
+            first.fields,
+            Some(
+                ["album", "artist", "release", "title"]
+                    .map(String::from)
+                    .into()
+            )
+        );
         assert_eq!(second.changes, None);
+        assert_eq!(second.fields, None);
+        assert_eq!(third.fields, Some(BTreeSet::new()));
         assert_eq!(second.refused, "unsupported");
         assert_eq!(second.file, "records/two.wav");
         assert_eq!(second.old.title, "Two");

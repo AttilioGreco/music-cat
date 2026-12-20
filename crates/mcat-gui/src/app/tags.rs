@@ -1116,6 +1116,7 @@ const FIRST_ID: usize = 5;
 
 #[derive(Clone, Copy)]
 struct Change<'a> {
+    key: &'static str,
     field: &'static str,
     old: &'a str,
     new: &'a str,
@@ -1137,11 +1138,6 @@ impl Change<'_> {
                 .parse::<u32>()
         };
         !a.contains("; ") && (a == b || number(a).is_ok_and(|a| number(b) == Ok(a)))
-    }
-
-    /// Unlike `equal`, keeps apart values that lose different details, such as two dates.
-    fn same_text(self, a: &str, b: &str) -> bool {
-        a == b || (self.equal(a, b) && a.parse::<u32>().is_ok() && b.parse::<u32>().is_ok())
     }
 
     fn differs(self) -> bool {
@@ -1171,26 +1167,48 @@ impl Change<'_> {
 
 fn changes<'a>(old: &'a TagValues, new: &'a TagValues) -> [Change<'a>; SHARED_FIELDS + 1] {
     [
-        ("Album", &old.album, &new.album),
-        ("Album artist", &old.album_artist, &new.album_artist),
-        ("Artist", &old.artist, &new.artist),
-        ("Year", &old.year, &new.year),
-        ("Disc", &old.disc, &new.disc),
-        ("MusicBrainz release ID", &old.release, &new.release),
+        ("album", "Album", &old.album, &new.album),
         (
+            "albumartist",
+            "Album artist",
+            &old.album_artist,
+            &new.album_artist,
+        ),
+        ("artist", "Artist", &old.artist, &new.artist),
+        ("year", "Year", &old.year, &new.year),
+        ("disc", "Disc", &old.disc, &new.disc),
+        (
+            "release",
+            "MusicBrainz release ID",
+            &old.release,
+            &new.release,
+        ),
+        (
+            "releasegroup",
             "MusicBrainz release group ID",
             &old.release_group,
             &new.release_group,
         ),
-        ("MusicBrainz recording ID", &old.recording, &new.recording),
         (
+            "recording",
+            "MusicBrainz recording ID",
+            &old.recording,
+            &new.recording,
+        ),
+        (
+            "releasetrack",
             "MusicBrainz release track ID",
             &old.release_track,
             &new.release_track,
         ),
-        ("Track", &old.track, &new.track),
+        ("track", "Track", &old.track, &new.track),
     ]
-    .map(|(field, old, new)| Change { field, old, new })
+    .map(|(key, field, old, new)| Change {
+        key,
+        field,
+        old,
+        new,
+    })
 }
 
 fn undo_changes(file: &TagChangeFile) -> Vec<String> {
@@ -1198,13 +1216,14 @@ fn undo_changes(file: &TagChangeFile) -> Vec<String> {
     let mut ids = false;
     let mut labels = Vec::new();
     let title = Change {
+        key: "title",
         field: "Title",
         old: &new.title,
         new: &old.title,
     };
     for change in std::iter::once(title).chain(changes(new, old)) {
         if change.old != change.new {
-            if change.field.starts_with("MusicBrainz ") {
+            if change.field.starts_with("MusicBrainz ") && change.new.is_empty() {
                 ids = true;
             } else {
                 labels.push(change.label());
@@ -1232,10 +1251,7 @@ fn shared_changes(songs: &[TagSong]) -> [Option<Change<'_>>; SHARED_FIELDS] {
                 return [None; SHARED_FIELDS];
             }
             for (slot, change) in shared.iter_mut().zip(changes(&song.old, &song.new)) {
-                if slot.is_some_and(|common| {
-                    !change.same_text(change.old, common.old)
-                        || !change.equal(change.new, common.new)
-                }) {
+                if slot.is_some_and(|common| change.old != common.old || change.new != common.new) {
                     *slot = None;
                 }
             }
@@ -1278,15 +1294,26 @@ impl Preview {
                 continue;
             }
             let changes = changes(&song.old, &song.new);
-            let shown = changes.iter().filter(|change| change.differs()).count()
-                + usize::from(title_changes(song));
+            let mut shown_fields = changes
+                .iter()
+                .filter(|change| change.differs())
+                .map(|change| change.key)
+                .chain(title_changes(song).then_some("title"));
+            let shown = shown_fields.clone().count();
             let count = song.changes.unwrap_or(shown);
             counts.changed += usize::from(count > 0);
             counts.matching += usize::from(count == 0);
             counts.reported += usize::from(song.changes.is_some_and(|count| count > 0));
-            counts.complete &= song
-                .changes
-                .is_some_and(|count| count == 0 || count == shown);
+            counts.complete &= match &song.fields {
+                Some(fields) => {
+                    song.changes == Some(shown)
+                        && fields.len() == shown
+                        && shown_fields.all(|key| fields.contains(key))
+                }
+                None => song
+                    .changes
+                    .is_some_and(|count| count == 0 || count == shown),
+            };
             if count > 0
                 && changes[FIRST_ID..SHARED_FIELDS]
                     .iter()
@@ -1614,15 +1641,15 @@ mod tests {
                 .flatten()
                 .map(|change| change.label())
                 .collect::<Vec<_>>(),
-            ["Album: (empty) → New album", "Disc: 01 → 2"],
+            ["Album: (empty) → New album"],
         );
         assert_eq!(
             song_changes(&songs[0], &shared),
-            "Artist: First artist → New artist"
+            "Artist: First artist → New artist · Disc: 01 → 2"
         );
         assert_eq!(
             song_changes(&songs[1], &shared),
-            "Artist: Second artist → New artist · Track: 01 → 4"
+            "Artist: Second artist → New artist · Disc: 1 → 2 · Track: 01 → 4"
         );
         assert!(shared_changes(&[]).iter().all(Option::is_none));
     }
@@ -2005,15 +2032,20 @@ mod tests {
             can_undo: Some(true),
             old: TagValues {
                 title: "Original title".into(),
-                year: "1999-12-31".into(),
+                year: "1999-12-31; 1998".into(),
+                release: "old-release".into(),
+                release_group: "old-group".into(),
+                release_track: "old-track".into(),
                 ..TagValues::default()
             },
             new: TagValues {
                 title: "Updated title".into(),
-                year: "2000".into(),
+                year: "2000-01-01; 2000".into(),
                 disc: "1".into(),
                 recording: "recording".into(),
                 release: "release".into(),
+                release_group: "group".into(),
+                release_track: "track".into(),
                 ..TagValues::default()
             },
             ..Default::default()
@@ -2022,8 +2054,11 @@ mod tests {
             undo_changes(&file),
             [
                 "Title: Updated title → Original title",
-                "Year: 2000 → 1999-12-31",
+                "Year: 2000-01-01; 2000 → 1999-12-31; 1998",
                 "Disc: 1 → (empty)",
+                "MusicBrainz release ID: release → old-release",
+                "MusicBrainz release group ID: group → old-group",
+                "MusicBrainz release track ID: track → old-track",
                 "MusicBrainz IDs will be restored.",
             ]
         );
@@ -2133,6 +2168,34 @@ mod tests {
                 .counts
                 .contains(notice)
         );
+    }
+
+    #[test]
+    fn preview_requires_exact_reported_fields() {
+        let mut tracks = TagTracks {
+            songs: vec![TagSong {
+                new: TagValues {
+                    title: "New title".into(),
+                    recording: "new-id".into(),
+                    ..TagValues::default()
+                },
+                changes: Some(2),
+                fields: Some(["title", "recording"].map(String::from).into()),
+                ..TagSong::default()
+            }],
+            ..TagTracks::default()
+        };
+        assert!(Preview::count(&tracks).writable());
+        tracks.songs[0].fields = Some(["artist", "recording"].map(String::from).into());
+        let counts = Preview::count(&tracks);
+        assert!(!counts.complete);
+        assert!(!counts.writable());
+
+        tracks.songs[0].fields = Some(Default::default());
+        tracks.songs[0].changes = Some(0);
+        assert!(!Preview::count(&tracks).complete);
+        tracks.songs[0].fields = None;
+        assert!(Preview::count(&tracks).complete);
     }
 
     #[test]
