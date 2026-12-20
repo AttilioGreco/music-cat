@@ -9,6 +9,7 @@ A music player for the files you own, for Linux, Windows and Mac. Site: <https:/
 - It plays on the local sound card or on Sonos rooms found on the network.
 - `mcat-gui` is the native window. It also works with a real MPD server.
 - Identical copies and extra editions of an album can be found and moved to the trash, from the window or with `mcat dupes`.
+- The tags of FLAC, MP3 and M4A albums can be corrected from MusicBrainz, from the "Fix tags" page or with `mcat tag`. Nothing is written before a preview and your confirmation, and every change can be undone.
 
 It is an early version.
 
