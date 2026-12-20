@@ -1,0 +1,143 @@
+name: Release
+
+# A tag v* builds the packages and collects them in a draft release, which a person
+# publishes. Started by hand it only builds: the packages stay attached to the run.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PACKAGER_VERSION: 0.11.8
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || {
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          }
+
+  linux:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, os: ubuntu-latest }
+          - { arch: aarch64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    # An old glibc, so that the programs start on older distributions too.
+    container: debian:12
+    steps:
+      - run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl file gcc git libasound2-dev libc6-dev pkg-config
+      - uses: actions/checkout@v7
+      # The checkout belongs to another user: without this the commit is left out of --version.
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-packager@${{ env.CARGO_PACKAGER_VERSION }}
+      - run: cargo build --release --locked -p mcatd -p mcat -p mcat-gui
+      - run: cargo packager --release -p mcat-gui --formats deb
+      - name: Collect
+        run: |
+          mkdir -p out music-cat
+          cp target/release/mcatd target/release/mcat target/release/mcat-gui LICENSE THIRD_PARTY.md music-cat/
+          cp deploy/mcat-gui.desktop deploy/config.toml.example music-cat/
+          cp crates/mcat-gui/icons/128x128@2x.png music-cat/mcat-gui.png
+          tar -czf out/music-cat-linux-${{ matrix.arch }}.tar.gz music-cat
+          cp target/release/*.deb out/
+          target/release/mcatd --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: out/
+          if-no-files-found: error
+
+  macos:
+    needs: version
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-packager@${{ env.CARGO_PACKAGER_VERSION }}
+      - run: cargo build --release --locked -p mcatd -p mcat -p mcat-gui
+      - run: cargo packager --release -p mcat-gui --formats app
+      # Ad-hoc signature, no Apple certificate: macOS still asks to confirm the first
+      # launch, but without it the app is called damaged and cannot be opened at all.
+      - name: Sign and make the disk image
+        run: |
+          set -euo pipefail
+          app=target/release/music-cat.app
+          for program in "$app"/Contents/MacOS/*; do codesign --force --sign - "$program"; done
+          codesign --force --sign - "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          "$app/Contents/MacOS/mcatd" --version
+          staging=$(mktemp -d)
+          cp -R "$app" "$staging/"
+          ln -s /Applications "$staging/Applications"
+          mkdir -p out
+          hdiutil create -volname music-cat -srcfolder "$staging" -ov -format UDZO out/music-cat-macos-arm64.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: out/
+          if-no-files-found: error
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-packager@${{ env.CARGO_PACKAGER_VERSION }}
+      - run: cargo build --release --locked -p mcatd -p mcat -p mcat-gui
+        env:
+          # No separate Visual C++ runtime to install.
+          RUSTFLAGS: -C target-feature=+crt-static
+      - run: cargo packager --release -p mcat-gui --formats nsis
+      - shell: bash
+        run: mkdir -p out && cp target/release/*-setup.exe out/music-cat-windows-x86_64-setup.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: out/
+          if-no-files-found: error
+
+  draft:
+    if: github.ref_type == 'tag'
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v5
+        with:
+          path: out
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp deploy/install.sh out/
+          cd out
+          sha256sum * > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "music-cat $GITHUB_REF_NAME" --generate-notes *

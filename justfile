@@ -52,6 +52,7 @@ install: build-release
     # install replaces the file instead of writing into it: works while the GUI is open
     install -m755 target/release/mcatd target/release/mcat-gui target/release/mcat ~/.local/bin/
     cp deploy/mcat-gui.desktop ~/.local/share/applications/
+    install -Dm644 crates/mcat-gui/icons/128x128@2x.png ~/.local/share/icons/hicolor/256x256/apps/mcat-gui.png
     test -e ~/.config/music-cat/config.toml; or cp -n deploy/config.toml.example ~/.config/music-cat/config.toml
     cp deploy/mcatd.service ~/.config/systemd/user/
     systemctl --user daemon-reload

@@ -14,3 +14,49 @@ eframe = { version = "0.38.1", default-features = false, features = ["default_fo
 serde.workspace = true
 serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+
+# Every package carries the window, the daemon and the command line program together.
+[package.metadata.packager]
+product-name = "music-cat"
+identifier = "it.crazylinux.music-cat"
+category = "Music"
+publisher = "Attilio Greco"
+authors = ["Attilio Greco <6053820+AttilioGreco@users.noreply.github.com>"]
+homepage = "https://music-cat.crazylinux.it"
+description = "A music player for the files you own"
+license-file = "../../LICENSE"
+binaries = [
+	{ path = "mcat-gui", main = true },
+	{ path = "mcatd", main = false },
+	{ path = "mcat", main = false },
+]
+icons = [
+	"icons/32x32.png",
+	"icons/128x128.png",
+	"icons/128x128@2x.png",
+	"icons/512x512.png",
+	"icons/icon.icns",
+	"icons/icon.ico",
+]
+
+[package.metadata.packager.macos]
+minimum-system-version = "11.0"
+
+[package.metadata.packager.deb]
+package-name = "music-cat"
+depends = ["libasound2"]
+section = "sound"
+
+[package.metadata.packager.nsis]
+installer-mode = "currentUser"
+# A running mcatd.exe cannot be replaced or removed. The second section belongs to the
+# uninstaller and runs before its own, while mcatd.exe is still there.
+preinstall-section = """
+Section "-StopDaemon"
+  IfFileExists "$INSTDIR\\mcatd.exe" 0 +2
+    ExecWait '"$INSTDIR\\mcatd.exe" service stop'
+SectionEnd
+Section "-un.RemoveDaemon"
+  ExecWait '"$INSTDIR\\mcatd.exe" service uninstall'
+SectionEnd
+"""
