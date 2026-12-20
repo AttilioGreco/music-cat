@@ -226,6 +226,13 @@ fn prepare_copy(
     if metadata.permissions().readonly() {
         return Err(Refusal::ReadOnly);
     }
+    match OpenOptions::new().write(true).open(&source) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(Refusal::ReadOnly);
+        }
+        Err(error) => return Err(error.into()),
+    }
     let temp = &resolve_parent(temp)?;
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(true);
@@ -256,7 +263,13 @@ fn prepare_copy(
                 let Metadata::Raw(after, new_audio) = read(temp)? else {
                     return Err(Refusal::Verification);
                 };
-                if !tag.preserves(&after, new)?
+                if (!new.is_empty()
+                    && after
+                        .edited(&original)
+                        .map_err(|_| Refusal::Verification)?
+                        .values()
+                        != before)
+                    || !tag.preserves(&after, new)?
                     || !same_audio(&source, audio, temp, new_audio)?
                     || !independent_text(&source, temp, &tag, new)
                 {
@@ -298,6 +311,7 @@ fn prepare_copy(
                             name != "com.apple.provenance" && name != "com.apple.quarantine"
                         } else {
                             name.as_encoded_bytes().starts_with(b"user.")
+                                || (cfg!(target_os = "linux") && name == "system.posix_acl_access")
                         };
                         if required {
                             result?;
@@ -306,6 +320,16 @@ fn prepare_copy(
                 }
                 Err(error) if error.kind() == io::ErrorKind::Unsupported => {}
                 Err(error) => return Err(error.into()),
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let acl = |file: &File| match file.get_xattr("system.posix_acl_access") {
+                    Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(None),
+                    result => result,
+                };
+                if acl(&copy)?.is_some() && acl(&input)?.is_none() {
+                    copy.remove_xattr("system.posix_acl_access")?;
+                }
             }
         }
         // Changing ownership can clear mode bits, and copying an ACL can change them.
@@ -730,16 +754,28 @@ impl Library {
                             Err(error) if error.kind() == io::ErrorKind::NotFound => (None, true),
                             Err(error) => return Err(error),
                         }
+                    } else if temp
+                        .symlink_metadata()
+                        .is_ok_and(|metadata| metadata.is_file())
+                        && temp.canonicalize()? == temp
+                    {
+                        match source.symlink_metadata() {
+                            Ok(_) => (None, false),
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => (None, true),
+                            Err(error) => return Err(error),
+                        }
                     } else {
                         (None, false)
                     };
+                    if missing {
+                        tracing::warn!(path, temp = %temp.display(), "Source missing during retag recovery; retaining temporary copy");
+                        return Ok(("conflict", Some(MISSING_AFTER_INTERRUPTION)));
+                    }
                     let result = if after.is_some() && actual == after {
                         sync_retag_parent(&source)?;
                         ("written", None)
                     } else if after.is_none() || (before.is_some() && actual == before) {
                         ("skipped", Some("interrupted"))
-                    } else if missing {
-                        ("conflict", Some(MISSING_AFTER_INTERRUPTION))
                     } else {
                         ("conflict", Some("changed during interruption"))
                     };
@@ -1328,11 +1364,15 @@ impl Id3Tag {
     }
 
     fn check_offsets(&self) -> Result<(), Refusal> {
+        self.check_nested_offsets(16)
+    }
+
+    fn check_nested_offsets(&self, remaining: u8) -> Result<(), Refusal> {
         for frame in &self.frames {
-            match &frame[..4] {
+            let body = &frame[10..];
+            let subframes = match &frame[..4] {
                 b"ASPI" => return Err(Refusal::UnsupportedTag),
                 b"CHAP" => {
-                    let body = &frame[10..];
                     let end = body
                         .iter()
                         .position(|&byte| byte == 0)
@@ -1341,23 +1381,42 @@ impl Id3Tag {
                     if frame[9] != 0 || body.get(end + 9..end + 17) != Some(&[255; 8]) {
                         return Err(Refusal::UnsupportedTag);
                     }
-                    let subframes = &body[end + 17..];
-                    let subframes = Self::read(
-                        &mut Cursor::new(subframes),
-                        self.version,
-                        subframes.len() as u64,
-                    )
-                    .map_err(|_| Refusal::UnsupportedTag)?;
-                    if subframes
-                        .frames
-                        .iter()
-                        .any(|frame| matches!(&frame[..4], b"CHAP" | b"ASPI"))
-                    {
+                    &body[end + 17..]
+                }
+                b"CTOC" => {
+                    if frame[9] != 0 {
                         return Err(Refusal::UnsupportedTag);
                     }
+                    let mut parts = body.splitn(2, |&byte| byte == 0);
+                    parts
+                        .next()
+                        .filter(|id| !id.is_empty())
+                        .ok_or(Refusal::UnsupportedTag)?;
+                    let Some(([_flags, count], mut rest)) =
+                        parts.next().and_then(|body| body.split_first_chunk::<2>())
+                    else {
+                        return Err(Refusal::UnsupportedTag);
+                    };
+                    for _ in 0..*count {
+                        let end = rest
+                            .iter()
+                            .position(|&byte| byte == 0)
+                            .filter(|&end| end != 0)
+                            .ok_or(Refusal::UnsupportedTag)?;
+                        rest = &rest[end + 1..];
+                    }
+                    rest
                 }
-                _ => {}
-            }
+                _ => continue,
+            };
+            let remaining = remaining.checked_sub(1).ok_or(Refusal::UnsupportedTag)?;
+            Self::read(
+                &mut Cursor::new(subframes),
+                self.version,
+                subframes.len() as u64,
+            )
+            .map_err(|_| Refusal::UnsupportedTag)?
+            .check_nested_offsets(remaining)?;
         }
         Ok(())
     }
@@ -1450,6 +1509,7 @@ impl Id3Tag {
             if frame[9] != 0
                 && ((&frame[..4] == b"UFID" && new.contains_key(&Field::RecordingId))
                     || (&frame[..4] == b"TXXX"
+                        && id3_txxx(frame, self.version).is_none()
                         && new.keys().any(|field| {
                             matches!(
                                 field,
@@ -1462,6 +1522,11 @@ impl Id3Tag {
             if let Some((field, id, text)) = id3_value(frame, self.version)
                 && new.contains_key(&field)
             {
+                let grouping = if self.version == 4 { 0x40 } else { 0x20 };
+                // The journal cannot recreate a frame's group membership.
+                if id == b"TXXX" && frame[9] & grouping != 0 {
+                    return Err(Refusal::UnsupportedTag);
+                }
                 let text = text.ok_or(Refusal::UnsupportedTag)?;
                 if (self.version == 3 || field == Field::RecordingId) && !seen.insert((field, id)) {
                     return Err(Refusal::UnsupportedTag);
@@ -1625,6 +1690,34 @@ fn encode_syncsafe(size: usize) -> Result<[u8; 4], Refusal> {
     Ok([21, 14, 7, 0].map(|shift| ((size >> shift) & 127) as u8))
 }
 
+fn id3_txxx(frame: &[u8], version: u8) -> Option<(&[u8], String)> {
+    let flags = frame[9];
+    let grouping = if version == 4 { 0x40 } else { 0x20 };
+    let length = if version == 4 { 0x01 } else { 0 };
+    if flags & !(grouping | length) != 0 {
+        return None;
+    }
+    let mut body = frame.get(10 + usize::from(flags & grouping != 0)..)?;
+    if flags & length != 0 {
+        let (size, text) = body.split_first_chunk::<4>()?;
+        if syncsafe(*size).ok()? != text.len() as u64 {
+            return None;
+        }
+        body = text;
+    }
+    let (&encoding, data) = body.split_first()?;
+    let end = if matches!(encoding, 1 | 2) {
+        data.as_chunks::<2>()
+            .0
+            .iter()
+            .position(|word| *word == [0, 0])
+            .map(|end| end * 2)
+    } else {
+        data.iter().position(|&byte| byte == 0)
+    };
+    Some((body, id3_text(&body[..1 + end.unwrap_or(data.len())])?))
+}
+
 fn id3_value(frame: &[u8], version: u8) -> Option<(Field, &[u8; 4], Option<String>)> {
     let id: &[u8; 4] = frame[..4].try_into().ok()?;
     let body = &frame[10..];
@@ -1642,20 +1735,7 @@ fn id3_value(frame: &[u8], version: u8) -> Option<(Field, &[u8; 4], Option<Strin
     }
     let key = match id {
         b"TXXX" => {
-            if frame[9] != 0 {
-                return None;
-            }
-            let (&encoding, data) = body.split_first()?;
-            let end = if matches!(encoding, 1 | 2) {
-                data.as_chunks::<2>()
-                    .0
-                    .iter()
-                    .position(|word| *word == [0, 0])
-                    .map(|end| end * 2)
-            } else {
-                data.iter().position(|&byte| byte == 0)
-            };
-            let name = id3_text(&body[..1 + end.unwrap_or(data.len())])?;
+            let (body, name) = id3_txxx(frame, version)?;
             let field = field_for(ItemKey::from_key(TagType::Id3v2, &name))?;
             let mapped = field.key().map_key(TagType::Id3v2)?;
             if field == Field::RecordingId || (mapped.len() == 4 && mapped.starts_with('T')) {
@@ -1968,7 +2048,7 @@ fn edit_mp4(
 fn mp4_snapshot(path: &Path, new: &Values) -> Result<Layout, Refusal> {
     let mut file = BufReader::new(File::open(path)?);
     let len = file.get_ref().metadata()?.len();
-    let roots = boxes(&mut file, 0, len)?;
+    let roots = boxes(&mut file, 0, len, false)?;
     let media: Vec<_> = roots.iter().filter(|atom| &atom.code == b"mdat").collect();
     let mut layout = Layout::new();
     mp4_layout(&mut file, &roots, &media, "", new, &mut layout)?;
@@ -2041,15 +2121,45 @@ fn record_structure(layout: &mut Layout, kind: &[u8], payload: &[u8]) {
     record(layout, "structure".into(), hash.finalize().into());
 }
 
-fn range_hash(file: &mut BufReader<File>, start: u64, end: u64) -> Result<[u8; 32], Refusal> {
+fn range_hash(
+    file: &mut BufReader<File>,
+    start: u64,
+    end: u64,
+    check_metadata_boxes: bool,
+) -> Result<[u8; 32], Refusal> {
     file.seek(SeekFrom::Start(start))?;
     let mut hash = Sha256::new();
     let mut buffer = [0; 32 * 1024];
     let mut remaining = end - start;
+    let mut overlap = 0;
     while remaining > 0 {
-        let count = remaining.min(buffer.len() as u64) as usize;
-        file.read_exact(&mut buffer[..count])?;
-        hash.update(&buffer[..count]);
+        let count = remaining.min((buffer.len() - overlap) as u64) as usize;
+        let len = overlap + count;
+        file.read_exact(&mut buffer[overlap..len])?;
+        hash.update(&buffer[overlap..len]);
+        if check_metadata_boxes {
+            // Opaque boxes can contain offset-bearing metadata after a format-specific prefix.
+            for (index, header) in buffer[..len].windows(8).enumerate() {
+                if matches!(&header[4..], b"meco" | b"meta") {
+                    let size = u32::from_be_bytes(header[..4].try_into().unwrap());
+                    let available = remaining + overlap as u64 - index as u64;
+                    let valid = match size {
+                        0 => true,
+                        1 => buffer[index + 8..len]
+                            .first_chunk::<8>()
+                            .is_some_and(|size| {
+                                (16..=available).contains(&u64::from_be_bytes(*size))
+                            }),
+                        _ => (8..=available).contains(&u64::from(size)),
+                    };
+                    if valid {
+                        return Err(Refusal::UnsupportedMp4Metadata);
+                    }
+                }
+            }
+            overlap = len.min(15);
+            buffer.copy_within(len - overlap..len, 0);
+        }
         remaining -= count as u64;
     }
     Ok(hash.finalize().into())
@@ -2082,7 +2192,12 @@ struct Mp4Box {
     end: u64,
 }
 
-fn boxes(file: &mut BufReader<File>, mut start: u64, end: u64) -> Result<Vec<Mp4Box>, Refusal> {
+fn boxes(
+    file: &mut BufReader<File>,
+    mut start: u64,
+    end: u64,
+    allow_meta: bool,
+) -> Result<Vec<Mp4Box>, Refusal> {
     let mut atoms = Vec::new();
     while start < end {
         if end - start < 8 {
@@ -2091,7 +2206,9 @@ fn boxes(file: &mut BufReader<File>, mut start: u64, end: u64) -> Result<Vec<Mp4
         file.seek(SeekFrom::Start(start))?;
         let size = u32::from_be_bytes(read_array(file)?);
         let code = read_array(file)?;
-        if matches!(&code, b"saio" | b"moof" | b"mfra" | b"sidx") {
+        if matches!(&code, b"saio" | b"moof" | b"mfra" | b"sidx" | b"meco")
+            || (&code == b"meta" && !allow_meta)
+        {
             return Err(Refusal::UnsupportedMp4Metadata);
         }
         let (size, header) = match size {
@@ -2117,7 +2234,7 @@ fn meta_children(file: &mut BufReader<File>, atom: &Mp4Box) -> Result<Vec<Mp4Box
     if atom.end - atom.body < 4 || read_array::<4>(file)? != [0; 4] {
         return Err(Refusal::UnsupportedMp4Metadata);
     }
-    let children = boxes(file, atom.body + 4, atom.end)?;
+    let children = boxes(file, atom.body + 4, atom.end, false)?;
     if children.iter().any(|child| &child.code == b"iloc") {
         return Err(Refusal::UnsupportedMp4Metadata);
     }
@@ -2127,18 +2244,18 @@ fn meta_children(file: &mut BufReader<File>, atom: &Mp4Box) -> Result<Vec<Mp4Box
 fn check_mp4(path: &Path) -> Result<(), Refusal> {
     let mut file = BufReader::new(File::open(path)?);
     let len = file.get_ref().metadata()?.len();
-    let roots = boxes(&mut file, 0, len)?;
+    let roots = boxes(&mut file, 0, len, false)?;
     let mut movies = roots.iter().filter(|atom| &atom.code == b"moov");
     let moov = movies.next().ok_or(Refusal::Unreadable)?;
     if movies.next().is_some() {
         return Err(Refusal::UnsupportedMp4Metadata);
     }
     let mut metas = Vec::new();
-    for atom in boxes(&mut file, moov.body, moov.end)? {
+    for atom in boxes(&mut file, moov.body, moov.end, true)? {
         match &atom.code {
             b"meta" => metas.push(atom),
             b"udta" => metas.extend(
-                boxes(&mut file, atom.body, atom.end)?
+                boxes(&mut file, atom.body, atom.end, true)?
                     .into_iter()
                     .filter(|atom| &atom.code == b"meta"),
             ),
@@ -2188,7 +2305,12 @@ fn mp4_layout(
                 if key != "/moov/udta" {
                     record_structure(layout, key.as_bytes(), &[]);
                 }
-                let children = boxes(file, atom.body, atom.end)?;
+                let children = boxes(
+                    file,
+                    atom.body,
+                    atom.end,
+                    matches!(key.as_str(), "/moov" | "/moov/udta"),
+                )?;
                 mp4_layout(file, &children, media, &key, new, layout)?;
             }
             "/moov/meta" | "/moov/udta/meta" => {
@@ -2201,12 +2323,12 @@ fn mp4_layout(
             }
             "/moov/meta/ilst" | "/moov/udta/meta/ilst" => {
                 let mut edited = BTreeSet::new();
-                for child in boxes(file, atom.body, atom.end)? {
+                for child in boxes(file, atom.body, atom.end, false)? {
                     let ident = mp4_ident(file, &child)?;
                     let item = atom_key(&ident);
                     let identity = format!("{key}/{ident:?}");
                     if empty_mp4_item(file, &child)? {
-                        if &child.code == b"----" && !new.is_empty() && !changed(item, new) {
+                        if &child.code == b"----" && !new.is_empty() {
                             return Err(Refusal::UnsupportedMp4Metadata);
                         }
                         continue;
@@ -2240,16 +2362,7 @@ fn mp4_layout(
                     key.starts_with("/moov/udta/meta/") && &atom.code == b"free",
                 )? => {}
             _ => {
-                if &atom.code == b"meta" {
-                    meta_children(file, atom)?;
-                } else if &atom.code == b"udta" {
-                    for child in boxes(file, atom.body, atom.end)? {
-                        if &child.code == b"meta" {
-                            meta_children(file, &child)?;
-                        }
-                    }
-                }
-                let payload = range_hash(file, atom.body, atom.end)?;
+                let payload = range_hash(file, atom.body, atom.end, &atom.code != b"mdat")?;
                 record_structure(layout, key.as_bytes(), &payload);
             }
         }
@@ -2291,11 +2404,11 @@ fn mp4_padding(
 
 fn mp4_item_hash(file: &mut BufReader<File>, atom: &Mp4Box) -> Result<[u8; 32], Refusal> {
     let mut hash = Sha256::new();
-    let children = match boxes(file, atom.body, atom.end) {
+    let children = match boxes(file, atom.body, atom.end, false) {
         Ok(children) => children,
         Err(Refusal::Unreadable) => {
             hash.update([0]);
-            hash.update(range_hash(file, atom.body, atom.end)?);
+            hash.update(range_hash(file, atom.body, atom.end, true)?);
             return Ok(hash.finalize().into());
         }
         Err(error) => return Err(error),
@@ -2329,7 +2442,12 @@ fn mp4_item_hash(file: &mut BufReader<File>, atom: &Mp4Box) -> Result<[u8; 32], 
             data.update([0]);
             data.finalize().into()
         } else {
-            range_hash(file, start, child.end)?
+            range_hash(
+                file,
+                start,
+                child.end,
+                !matches!(&child.code, b"data" | b"mean" | b"name"),
+            )?
         };
         hash.update(digest);
         start = child.end;
@@ -2338,7 +2456,7 @@ fn mp4_item_hash(file: &mut BufReader<File>, atom: &Mp4Box) -> Result<[u8; 32], 
 }
 
 fn empty_mp4_item(file: &mut BufReader<File>, atom: &Mp4Box) -> Result<bool, Refusal> {
-    let children = match boxes(file, atom.body, atom.end) {
+    let children = match boxes(file, atom.body, atom.end, false) {
         Ok(children) => children,
         Err(Refusal::Unreadable) => return Ok(false),
         Err(error) => return Err(error),
@@ -2368,7 +2486,7 @@ fn check_mp4_item(
     let mut data = 0;
     let mut total = [0; 2];
     let mut identifier = BTreeSet::new();
-    for child in boxes(file, atom.body, atom.end)? {
+    for child in boxes(file, atom.body, atom.end, false)? {
         let size = child.end - child.body;
         file.seek(SeekFrom::Start(child.body))?;
         match &child.code {
@@ -2412,7 +2530,7 @@ fn mp4_ident(file: &mut BufReader<File>, atom: &Mp4Box) -> Result<AtomIdent<'sta
     if &atom.code != b"----" {
         return Ok(AtomIdent::Fourcc(atom.code));
     }
-    let children = boxes(file, atom.body, atom.end)?;
+    let children = boxes(file, atom.body, atom.end, false)?;
     let text = |file: &mut BufReader<File>, code: &[u8; 4]| {
         let child = children
             .iter()
@@ -2807,14 +2925,14 @@ mod tests {
         let (mut db, root) = open_journal(&dir);
         let path = "song.flac";
         let song = root.join(path);
-        let away = dir.path().join("away");
         fs::write(&song, FIXTURES[0].1).unwrap();
         let original = read_values(&song).unwrap();
         let write = create_titles(&mut db, &[path]);
         let staged = db.stage_retag(write, path, None).unwrap().unwrap();
-        fs::rename(staged.temp, &away).unwrap();
+        let edited = fs::read(&staged.temp).unwrap();
         fs::remove_file(&song).unwrap();
         db.recover_retags().unwrap();
+        assert_eq!(fs::read(&staged.temp).unwrap(), edited);
         let row = db.retag_files(write).unwrap().pop().unwrap();
         assert_eq!(row.status, "conflict");
         assert_eq!(row.reason.as_deref(), Some("missing after interruption"));
@@ -2835,13 +2953,30 @@ mod tests {
         );
         assert_eq!(fs::read(&song).unwrap(), FIXTURES[0].1);
 
-        fs::rename(away, &song).unwrap();
+        fs::rename(staged.temp, &song).unwrap();
         let undo = db.undo_retag(write).unwrap();
         write_retag(&mut db, undo, path);
         db.finish_retag(undo).unwrap();
         assert_eq!(read_values(&song).unwrap(), original);
         assert!(!db.retag_files(write).unwrap()[0].can_undo);
         assert!(db.undo_retag(write).is_err());
+    }
+
+    #[test]
+    fn retag_journal_keeps_copy_when_source_missing_before_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut db, root) = open_journal(&dir);
+        let path = "song.flac";
+        let song = root.join(path);
+        let write = create_titles(&mut db, &[path]);
+        let temp = retag_temp(&song, write, 0);
+        fs::write(&temp, FIXTURES[0].1).unwrap();
+        db.recover_retags().unwrap();
+        assert_eq!(fs::read(&temp).unwrap(), FIXTURES[0].1);
+        let row = db.retag_files(write).unwrap().pop().unwrap();
+        assert_eq!(row.status, "conflict");
+        assert_eq!(row.reason.as_deref(), Some(MISSING_AFTER_INTERRUPTION));
+        assert!(!row.can_undo);
     }
 
     #[test]
@@ -3347,6 +3482,50 @@ mod tests {
     }
 
     #[test]
+    fn retag_id3_ctoc_offsets() {
+        let new = Values::from([(Field::Title, list(&["New title"]))]);
+        let contents = b"toc\0\x03\x01chapter\0";
+        for version in [3, 4] {
+            let mut child = Id3Tag {
+                version,
+                frames: Vec::new(),
+            };
+            let mut tag = Id3Tag {
+                version,
+                frames: Vec::new(),
+            };
+            child.text(b"TIT2", "Contents").unwrap();
+            tag.push(b"CTOC", &[contents.as_slice(), &child.frames[0]].concat())
+                .unwrap();
+            assert_eq!(tag.edited(&new).unwrap().frames[0], tag.frames[0]);
+            for (id, body) in [
+                (b"CHAP", [b"chapter\0".as_slice(), &[0; 16]].concat()),
+                (b"ASPI", vec![0; 12]),
+            ] {
+                child.frames.clear();
+                child.push(id, &body).unwrap();
+                tag.frames.clear();
+                tag.push(b"CTOC", &[contents.as_slice(), &child.frames[0]].concat())
+                    .unwrap();
+                assert!(
+                    matches!(tag.edited(&new), Err(Refusal::UnsupportedTag)),
+                    "{version}: {id:?}"
+                );
+            }
+            let mut nested = Vec::new();
+            for _ in 0..64 {
+                child.frames.clear();
+                child
+                    .push(b"CTOC", &[contents.as_slice(), &nested].concat())
+                    .unwrap();
+                nested = child.frames.pop().unwrap();
+            }
+            tag.frames = vec![nested];
+            assert!(matches!(tag.edited(&new), Err(Refusal::UnsupportedTag)));
+        }
+    }
+
+    #[test]
     fn retag_id3_custom_title_description() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
@@ -3449,6 +3628,79 @@ mod tests {
     }
 
     #[test]
+    fn retag_id3_txxx_with_body_prefixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let new = Values::from([(Field::ReleaseId, list(&["new release"]))]);
+        for (flags, group, length) in [(0x01, false, true), (0x40, true, false), (0x41, true, true)]
+        {
+            let mut tag = Id3Tag {
+                version: 4,
+                frames: Vec::new(),
+            };
+            let body = b"\x03MusicBrainz Release Group Id\0keep this";
+            let mut prefixed = Vec::new();
+            if group {
+                prefixed.push(0x80);
+            }
+            if length {
+                prefixed.extend(encode_syncsafe(body.len()).unwrap());
+            }
+            prefixed.extend(body);
+            tag.push(b"TXXX", &prefixed).unwrap();
+            tag.frames[0][9] = flags;
+            let mut file = File::create(&source).unwrap();
+            tag.write(&mut file).unwrap();
+            file.write_all(&FIXTURES[1].1[269..]).unwrap();
+            drop(file);
+            let edited = round_trip(&dir, &new);
+            assert!(
+                edited
+                    .windows(tag.frames[0].len())
+                    .any(|bytes| bytes == tag.frames[0])
+            );
+            fs::remove_file(dir.path().join("new.tmp")).unwrap();
+            fs::remove_file(dir.path().join("undo.tmp")).unwrap();
+            let edit_group = Values::from([(Field::ReleaseGroupId, list(&["edited group"]))]);
+            assert_eq!(tag.edited(&edit_group).is_err(), group);
+            let edit_title = Values::from([(Field::Title, list(&["title"]))]);
+            for body_flag in [0x02, 0x04, 0x08] {
+                tag.frames[0][9] = flags | body_flag;
+                assert!(matches!(tag.edited(&new), Err(Refusal::UnsupportedTag)));
+                assert_eq!(tag.edited(&edit_title).unwrap().frames[0], tag.frames[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn retag_id3_refuses_unrestorable_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let temp = dir.path().join("new.tmp");
+        let mut tag = Id3Tag {
+            version: 3,
+            frames: Vec::new(),
+        };
+        tag.text(b"TRCK", "1/12\x002/12").unwrap();
+        let mut file = File::create(&source).unwrap();
+        tag.write(&mut file).unwrap();
+        file.write_all(&FIXTURES[1].1[269..]).unwrap();
+        drop(file);
+        let bytes = fs::read(&source).unwrap();
+        assert_eq!(
+            read_values(&source).unwrap()[&Field::Track],
+            list(&["1/12", "2/12"])
+        );
+        let new = Values::from([(Field::Track, list(&["3"]))]);
+        assert!(matches!(
+            prepare(&source, &temp, &new),
+            Err(Refusal::Verification | Refusal::UnsupportedTag)
+        ));
+        assert!(!temp.exists());
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+    }
+
+    #[test]
     fn retag_id3_v23_repeated_frames() {
         let mut tag = Id3Tag {
             version: 3,
@@ -3500,6 +3752,11 @@ mod tests {
         let iloc = atom(b"iloc", &[0; 8]);
         let handler = atom(b"hdlr", b"\0\0\0\0\0\0\0\0mdir");
         let meta = atom(b"meta", [&[0; 4][..], &handler, &iloc].concat().as_slice());
+        let empty_meta = atom(b"meta", &[0; 4]);
+        let meco = atom(b"meco", &[]);
+        let mut opaque = vec![0; 32 * 1024 - 9];
+        opaque.extend_from_slice(b"\0\0\0\x01meco");
+        opaque.extend_from_slice(&16_u64.to_be_bytes());
         let movie = atom(b"moov", &[]);
         let saio = atom(b"saio", &[0; 8]);
         let stbl = atom(b"stbl", &saio);
@@ -3511,6 +3768,21 @@ mod tests {
             ("/moov/meta/iloc", atom(b"moov", &meta)),
             ("/moov/udta/meta/iloc", atom(b"moov", &atom(b"udta", &meta))),
             ("/moov/trak/meta/iloc", atom(b"moov", &atom(b"trak", &meta))),
+            ("/meta", [&movie[..], &empty_meta].concat()),
+            (
+                "/moov/trak/meta",
+                atom(b"moov", &atom(b"trak", &empty_meta)),
+            ),
+            (
+                "/moov/trak/udta/meta",
+                atom(b"moov", &atom(b"trak", &atom(b"udta", &empty_meta))),
+            ),
+            ("/meco", [&movie[..], &meco].concat()),
+            ("/moov/uuid/meco", atom(b"moov", &atom(b"uuid", &opaque))),
+            (
+                "/moov/trak/edts/meco",
+                atom(b"moov", &atom(b"trak", &atom(b"edts", &meco))),
+            ),
             (
                 "/moov/trak/mdia/minf/stbl/saio",
                 atom(b"moov", &atom(b"trak", &mdia)),
@@ -3573,6 +3845,15 @@ mod tests {
         assert_eq!(fs::read(&source).unwrap(), bytes);
         tag.retain(|atom| !matches!(atom.ident(), AtomIdent::Freeform { name, .. } if name == "custom_empty"));
         tag.save_to_path(&source, WriteOptions::default()).unwrap();
+        let bytes = fs::read(&source).unwrap();
+        assert!(matches!(
+            prepare(&source, &temp, &new),
+            Err(Refusal::UnsupportedMp4Metadata)
+        ));
+        assert!(!temp.exists());
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        tag.retain(|atom| !matches!(atom.ident(), AtomIdent::Freeform { name, .. } if name == "MusicBrainz Album Id"));
+        tag.save_to_path(&source, WriteOptions::default()).unwrap();
         let edited = round_trip(&dir, &new);
         assert!(edited.windows(9).any(|bytes| bytes == b"keep this"));
     }
@@ -3595,6 +3876,75 @@ mod tests {
             fs::set_permissions(&source, permissions).unwrap();
         }
         assert_eq!(result.unwrap_err().to_string(), "read-only file");
+        assert_eq!(fs::read(&temp).unwrap(), b"existing");
+        assert_eq!(fs::read(&source).unwrap(), FIXTURES[0].1);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_test_acl(path: &Path, attr: &str, owner_permissions: u16) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
+        let uid = path.metadata().unwrap().uid();
+        let mut acl = 2_u32.to_le_bytes().to_vec();
+        for (tag, permissions, id) in [
+            (1_u16, owner_permissions, u32::MAX),
+            (2, 6, uid),
+            (4, 4, u32::MAX),
+            (16, 6, u32::MAX),
+            (32, 4, u32::MAX),
+        ] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(permissions.to_le_bytes());
+            acl.extend(id.to_le_bytes());
+        }
+        match xattr::set(path, attr, &acl) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => false,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retag_removes_inherited_acl() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let temp = dir.path().join("new.tmp");
+        let probe = dir.path().join("probe");
+        let access = "system.posix_acl_access";
+        fs::write(&source, FIXTURES[0].1).unwrap();
+        if !set_test_acl(dir.path(), "system.posix_acl_default", 7) {
+            return;
+        }
+        fs::write(&probe, []).unwrap();
+        assert!(xattr::get(&probe, access).unwrap().is_some());
+        assert!(xattr::get(&source, access).unwrap().is_none());
+        prepare(&source, &temp, &replacement()).unwrap();
+        assert!(xattr::get(&temp, access).unwrap().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retag_refuses_effectively_readonly_before_opening_temp() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let temp = dir.path().join("new.tmp");
+        fs::write(&source, FIXTURES[0].1).unwrap();
+        if !set_test_acl(&source, "system.posix_acl_access", 4) {
+            return;
+        }
+        assert_ne!(source.metadata().unwrap().mode() & 0o222, 0);
+        match OpenOptions::new().write(true).open(&source) {
+            Ok(_) => return,
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::PermissionDenied),
+        }
+        fs::write(&temp, b"existing").unwrap();
+        assert!(matches!(
+            prepare(&source, &temp, &replacement()),
+            Err(Refusal::ReadOnly)
+        ));
         assert_eq!(fs::read(&temp).unwrap(), b"existing");
         assert_eq!(fs::read(&source).unwrap(), FIXTURES[0].1);
     }
@@ -3687,9 +4037,9 @@ mod tests {
         let mut direct_meta = mdta.to_vec();
         fs::write(&source, mdta).unwrap();
         let mut reader = BufReader::new(File::open(&source).unwrap());
-        let roots = boxes(&mut reader, 0, mdta.len() as u64).unwrap();
+        let roots = boxes(&mut reader, 0, mdta.len() as u64, false).unwrap();
         let movie = roots.iter().find(|atom| &atom.code == b"moov").unwrap();
-        let children = boxes(&mut reader, movie.body, movie.end).unwrap();
+        let children = boxes(&mut reader, movie.body, movie.end, true).unwrap();
         let udta = children.iter().find(|atom| &atom.code == b"udta").unwrap();
         let movie_size = (movie.end - movie.body) as u32;
         // Remove the udta header so the same mdta handler is now at moov/meta.
