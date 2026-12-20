@@ -453,11 +453,13 @@ struct Artist {
     id: String,
 }
 
+// MusicBrainz uses typographic apostrophes; tags keep the one found on keyboards.
 fn credit_name(credits: &[Credit]) -> String {
     credits
         .iter()
         .flat_map(|credit| [&*credit.name, &*credit.joinphrase])
-        .collect()
+        .collect::<String>()
+        .replace(['‘', '’'], "'")
 }
 
 fn year(date: Option<&str>) -> Option<i32> {
@@ -481,7 +483,7 @@ impl From<ReleaseResponse> for Release {
                 tracks.push(Track {
                     recording_id: track.recording.id,
                     release_track_id: track.id,
-                    title: track.title,
+                    title: track.title.replace(['‘', '’'], "'"),
                     artist: credit_name(&track.artist_credit),
                     duration: track
                         .length
@@ -496,7 +498,7 @@ impl From<ReleaseResponse> for Release {
         Self {
             id: response.id,
             group_id: response.release_group.id,
-            title: response.title,
+            title: response.title.replace(['‘', '’'], "'"),
             artist: credit_name(&response.artist_credit),
             year: year(response.date.as_deref()),
             date: response.date,
@@ -716,8 +718,10 @@ pub(crate) mod tests {
             .as_array_mut()
             .unwrap()
             .push(serde_json::json!({
-                "name": "Guest", "joinphrase": "", "artist": {"id": "guest"}
+                "name": "Guest’s", "joinphrase": "", "artist": {"id": "guest"}
             }));
+        first["title"] = "Don’t Stop".into();
+        response["title"] = "It’s Live".into();
         let mut video = first.clone();
         video["recording"]["video"] = true.into();
         let mut data = first.clone();
@@ -728,10 +732,12 @@ pub(crate) mod tests {
         ]);
         let release = Release::from(serde_json::from_value::<ReleaseResponse>(response).unwrap());
         assert!(release.various_artists);
+        assert_eq!(release.title, "It's Live");
         assert_eq!(release.tracks.len(), 2);
         let track = &release.tracks[1];
+        assert_eq!(track.title, "Don't Stop");
         assert_eq!((track.index, track.disc, track.number), (2, 2, 1));
-        assert_eq!(track.artist, "The Beatles & Guest");
+        assert_eq!(track.artist, "The Beatles & Guest's");
         assert_eq!(track.duration, Some(Duration::from_millis(259_360)));
     }
 
