@@ -496,6 +496,8 @@ pub struct TagSong {
     pub file: String,
     pub old: TagValues,
     pub new: TagValues,
+    pub changes: Option<usize>,
+    pub refused: String,
 }
 
 #[derive(Default)]
@@ -507,6 +509,10 @@ pub struct TagValues {
     pub year: String,
     pub track: String,
     pub disc: String,
+    pub release: String,
+    pub release_group: String,
+    pub recording: String,
+    pub release_track: String,
 }
 
 impl TagTracks {
@@ -524,6 +530,17 @@ impl TagTracks {
                     let Some(song) = tracks.songs.last_mut() else {
                         continue;
                     };
+                    match key {
+                        "changes" => {
+                            song.changes = value.parse().ok();
+                            continue;
+                        }
+                        "refused" => {
+                            song.refused = value;
+                            continue;
+                        }
+                        _ => {}
+                    }
                     let (tags, key) = if let Some(key) = key.strip_prefix("old_") {
                         (&mut song.old, key)
                     } else if let Some(key) = key.strip_prefix("new_") {
@@ -539,6 +556,10 @@ impl TagTracks {
                         "year" => tags.year = value,
                         "track" => tags.track = value,
                         "disc" => tags.disc = value,
+                        "release" => tags.release = value,
+                        "releasegroup" => tags.release_group = value,
+                        "recording" => tags.recording = value,
+                        "releasetrack" => tags.release_track = value,
                         _ => {}
                     }
                 }
@@ -550,6 +571,83 @@ impl TagTracks {
 
 pub(super) fn tag_search_id(fields: &Fields) -> Result<u64> {
     tag_number(fields.values("search").next().ok_or_else(invalid_tags)?)
+}
+
+#[derive(Default)]
+pub struct TagChange {
+    pub id: u64,
+    pub created: i64,
+    pub running: bool,
+    pub label: String,
+    pub undo_of: Option<u64>,
+    pub total: u64,
+    pub done: u64,
+    pub written: usize,
+    pub skipped: usize,
+    pub conflict: usize,
+    pub can_undo: bool,
+    pub files: Vec<TagChangeFile>,
+}
+
+#[derive(Default)]
+pub struct TagChangeFile {
+    pub path: String,
+    pub status: String,
+    pub reason: String,
+    pub old_album: Option<String>,
+    pub new_album: Option<String>,
+}
+
+impl TagChange {
+    pub(super) fn list(fields: Fields) -> Result<Vec<Self>> {
+        let mut changes = Vec::<Self>::new();
+        for (key, value) in fields.0 {
+            if key == "change" {
+                changes.push(Self {
+                    id: tag_number(&value)?,
+                    ..Self::default()
+                });
+                continue;
+            }
+            let Some(change) = changes.last_mut() else {
+                continue;
+            };
+            if key == "file" {
+                change.files.push(TagChangeFile {
+                    path: value,
+                    ..TagChangeFile::default()
+                });
+            } else if let Some(file) = change.files.last_mut() {
+                match key.as_str() {
+                    "status" => file.status = value,
+                    "reason" => file.reason = value,
+                    "old_album" => file.old_album = Some(value),
+                    "new_album" => file.new_album = Some(value),
+                    _ => {}
+                }
+            } else {
+                match key.as_str() {
+                    "created" => change.created = tag_number(&value)?,
+                    "state" => change.running = value == "running",
+                    "label" => change.label = value,
+                    "undo_of" => change.undo_of = Some(tag_number(&value)?),
+                    "total" => change.total = tag_number(&value)?,
+                    "done" => change.done = tag_number(&value)?,
+                    "written" => change.written = tag_number(&value)?,
+                    "skipped" => change.skipped = tag_number(&value)?,
+                    "conflict" => change.conflict = tag_number(&value)?,
+                    "can_undo" => change.can_undo = tag_number::<u8>(&value)? == 1,
+                    _ => {}
+                }
+            }
+        }
+        changes.sort_unstable_by_key(|change| std::cmp::Reverse(change.id));
+        Ok(changes)
+    }
+
+    pub(super) fn reply_id(fields: &Fields) -> Result<u64> {
+        tag_number(fields.values("change").next().ok_or_else(invalid_tags)?)
+    }
 }
 
 fn tag_number<T: std::str::FromStr>(value: &str) -> Result<T> {
@@ -861,8 +959,9 @@ mod tests {
             old_artist: Local Artist\nold_albumartist: Local Album Artist\nold_track: 01\n\
             new_title: First\nnew_artist: Release Artist\nnew_album: Release Album\n\
             new_albumartist: Release Album Artist\nnew_year: 2001\nnew_track: 2\nnew_disc: 1\n\
-            new_release: ignored\nnew_releasegroup: ignored\nnew_recording: ignored\nnew_releasetrack: ignored\n\
-            file: records/two.wav\nold_title: Two\nnew_title: Second\n\
+            old_release: old-release\nnew_release: release\nnew_releasegroup: group\n\
+            new_recording: recording\nnew_releasetrack: track\nchanges: 4\n\
+            file: records/two.wav\nold_title: Two\nnew_title: Second\nchanges: invalid\nrefused: unsupported\n\
             extra: records/extra.wav\nmissing: 1-3 Third\nOK\n";
         let fields = read_response(&mut reply.as_slice(), None).unwrap();
         let tracks = TagTracks::from_fields(fields);
@@ -884,12 +983,57 @@ mod tests {
         assert_eq!(first.new.year, "2001");
         assert_eq!(first.new.track, "2");
         assert_eq!(first.new.disc, "1");
+        assert_eq!(first.old.release, "old-release");
+        assert_eq!(first.new.release, "release");
+        assert_eq!(first.new.release_group, "group");
+        assert_eq!(first.new.recording, "recording");
+        assert_eq!(first.new.release_track, "track");
+        assert_eq!(first.changes, Some(4));
+        assert_eq!(second.changes, None);
+        assert_eq!(second.refused, "unsupported");
         assert_eq!(second.file, "records/two.wav");
         assert_eq!(second.old.title, "Two");
         assert_eq!(second.new.title, "Second");
         assert!(second.new.track.is_empty());
         assert_eq!(tracks.extra, ["records/extra.wav"]);
         assert_eq!(tracks.missing, ["1-3 Third"]);
+    }
+
+    #[test]
+    fn tag_changes_parses_history_details_and_acknowledged_id() {
+        let reply = b"file: ignored\nchange: 7\ncreated: 100\nstate: done\nlabel: Old record\n\
+            total: 3\ndone: 3\nwritten: 1\nskipped: 1\nconflict: 1\ncan_undo: 1\n\
+            file: records/one.flac\nstatus: skipped\nreason: in use\n\
+            file: records/two.flac\nstatus: written\nold_album: Old\nnew_album: New\n\
+            change: 8\nstate: running\nundo_of: 7\nunknown: ignored\nOK\n";
+        let fields = read_response(&mut reply.as_slice(), None).unwrap();
+        assert_eq!(TagChange::reply_id(&fields).unwrap(), 7);
+        let changes = TagChange::list(fields).unwrap();
+        let [undo, write] = changes.as_slice() else {
+            panic!("expected two changes")
+        };
+        assert_eq!((undo.id, undo.undo_of, undo.running), (8, Some(7), true));
+        assert_eq!(
+            (
+                write.created,
+                write.total,
+                write.done,
+                write.written,
+                write.skipped,
+                write.conflict
+            ),
+            (100, 3, 3, 1, 1, 1)
+        );
+        assert!(write.can_undo);
+        assert_eq!(write.label, "Old record");
+        assert_eq!(write.files[0].path, "records/one.flac");
+        assert_eq!(write.files[0].status, "skipped");
+        assert_eq!(write.files[0].reason, "in use");
+        assert_eq!(write.files[1].old_album.as_deref(), Some("Old"));
+        assert_eq!(write.files[1].new_album.as_deref(), Some("New"));
+        let invalid = read_response(&mut &b"change: invalid\nOK\n"[..], None).unwrap();
+        assert!(TagChange::reply_id(&invalid).is_err());
+        assert!(TagChange::list(invalid).is_err());
     }
 
     #[test]

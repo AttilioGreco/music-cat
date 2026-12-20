@@ -26,8 +26,8 @@ use protocol::{
 };
 pub use protocol::{
     DupeGroup, DupeSong, DupeState, Duplicates, Edition, EditionGroup, EditionSong, Editions,
-    JobStatus, Output, Playback, Song, Status, TagAlbum, TagProposal, TagSearch, TagSong, TagState,
-    TagTracks,
+    JobStatus, Output, Playback, Song, Status, TagAlbum, TagChange, TagProposal, TagSearch,
+    TagSong, TagState, TagTracks,
 };
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +46,8 @@ const EDITIONS_COMMAND: &str = "mcat_editions";
 const EDITIONS_TRASH_COMMAND: &str = "mcat_editions_trash";
 const TAG_COMMAND: &str = "mcat_tag";
 const TAG_SEARCH_COMMAND: &str = "mcat_tag_search";
+const TAG_APPLY_COMMAND: &str = "mcat_tag_apply";
+const TAG_CHANGES_COMMAND: &str = "mcat_tag_changes";
 // The daemon abandons a stuck cover read after 10 s; waiting less would drop the connection.
 const COVER_TIMEOUT: Duration = Duration::from_secs(12);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -185,13 +187,17 @@ pub enum Action {
     },
     SearchTags {
         uri: String,
-        only: String,
+        only: Option<String>,
         query: TagQuery,
     },
     CancelTags(u64),
     LoadTagTracks {
         search: u64,
         proposal: usize,
+    },
+    ChangeTags {
+        request: u64,
+        mutation: TagMutation,
     },
     Search {
         revision: u64,
@@ -281,6 +287,16 @@ pub enum TagQuery {
     Release(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TagMutation {
+    Apply {
+        search: u64,
+        proposal: usize,
+        latest_change: u64,
+    },
+    Undo(u64),
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct DaemonInfo {
     pub version: String,
@@ -313,6 +329,7 @@ pub enum Event {
         can_list_editions: bool,
         can_trash_editions: bool,
         can_fix_tags: bool,
+        can_write_tags: bool,
         daemon: Option<DaemonInfo>,
         music_directory: Option<String>,
     },
@@ -342,6 +359,8 @@ pub enum Event {
     TagSearch(Option<TagSearch>),
     TagSearchStarted(std::result::Result<u64, String>),
     TagTracks(u64, usize, std::result::Result<TagTracks, String>),
+    TagChanges(Vec<TagChange>, Option<TagChange>),
+    TagChangeStarted(u64, std::result::Result<u64, String>),
     Error(String),
 }
 
@@ -357,6 +376,8 @@ struct Library {
     can_list_duplicates: bool,
     can_list_editions: bool,
     can_fix_tags: bool,
+    can_write_tags: bool,
+    tag_change: Option<u64>,
 }
 
 #[derive(Default)]
@@ -461,6 +482,15 @@ impl Refresh {
             };
             publish(Event::TagSearch(search));
         }
+        if self.tags && library.can_write_tags {
+            let history = TagChange::list(conn.command(TAG_CHANGES_COMMAND)?)?;
+            let detail = library
+                .tag_change
+                .map(|id| tag_change_detail(conn, id))
+                .transpose()?
+                .flatten();
+            publish(Event::TagChanges(history, detail));
+        }
         if self.playback {
             let status = Status::from_fields(&conn.command("status")?);
             let received = Instant::now();
@@ -524,10 +554,14 @@ fn command_loop(
 ) {
     let mut delay = FIRST_RETRY;
     let mut watched = None::<String>;
+    let mut library = Library::default();
     while running.load(Ordering::Relaxed) {
         let mut session = || -> Result<()> {
             let mut conn = config.connect()?;
-            let mut library = Library::default();
+            library = Library {
+                tag_change: library.tag_change,
+                ..Library::default()
+            };
             let mut commands = Fields::default();
             report_ack(
                 conn.command("commands").map(|fields| commands = fields),
@@ -537,6 +571,7 @@ fn command_loop(
             library.can_list_duplicates = announced(DUPES_COMMAND);
             library.can_list_editions = announced(EDITIONS_COMMAND);
             library.can_fix_tags = announced(TAG_SEARCH_COMMAND);
+            library.can_write_tags = announced(TAG_APPLY_COMMAND);
             let mut read_details = |command| {
                 if !announced(command) {
                     return Ok(Fields::default());
@@ -565,6 +600,7 @@ fn command_loop(
                 can_list_editions: library.can_list_editions,
                 can_trash_editions: announced(EDITIONS_TRASH_COMMAND),
                 can_fix_tags: library.can_fix_tags,
+                can_write_tags: library.can_write_tags,
                 daemon,
                 music_directory,
             });
@@ -595,7 +631,7 @@ fn command_loop(
                     Ok(Request::Action(action)) => {
                         let refresh = action.refresh();
                         let discovering = matches!(action, Action::Discover);
-                        let result = action.run(&mut conn, &library, &publish);
+                        let result = action.run(&mut conn, &mut library, &publish);
                         let should_refresh = result.is_ok() || !discovering;
                         report_ack(result, &publish)?;
                         if should_refresh {
@@ -674,7 +710,7 @@ fn idle_command(commands: &Fields) -> &'static str {
         .any(|name| matches!(name, DUPES_COMMAND | EDITIONS_COMMAND));
     let tags = commands
         .values("command")
-        .any(|name| name == TAG_SEARCH_COMMAND);
+        .any(|name| matches!(name, TAG_SEARCH_COMMAND | TAG_APPLY_COMMAND));
     match (duplicates, tags) {
         (false, false) => "idle",
         (true, false) => {
@@ -750,7 +786,7 @@ impl Action {
                 duplicates: true,
                 ..Refresh::default()
             },
-            Self::SearchTags { .. } | Self::CancelTags(_) => Refresh {
+            Self::SearchTags { .. } | Self::CancelTags(_) | Self::ChangeTags { .. } => Refresh {
                 tags: true,
                 ..Refresh::default()
             },
@@ -784,7 +820,12 @@ impl Action {
         }
     }
 
-    fn run(self, conn: &mut Connection, library: &Library, publish: &impl Fn(Event)) -> Result<()> {
+    fn run(
+        self,
+        conn: &mut Connection,
+        library: &mut Library,
+        publish: &impl Fn(Event),
+    ) -> Result<()> {
         let albums = &library.albums;
         let command = match self {
             Self::LoadDuplicates => return Ok(()),
@@ -821,7 +862,7 @@ impl Action {
                 });
             }
             Self::SearchTags { uri, only, query } => {
-                let result = tag_search_command(&uri, &only, query)
+                let result = tag_search_command(&uri, only.as_deref(), query)
                     .and_then(|command| conn.command(&command))
                     .and_then(|fields| tag_search_id(&fields));
                 publish(Event::TagSearchStarted(query_result(result)?));
@@ -833,6 +874,14 @@ impl Action {
                     .command(&format!("mcat_tag_tracks {search} {proposal}"))
                     .map(TagTracks::from_fields);
                 publish(Event::TagTracks(search, proposal, query_result(result)?));
+                return Ok(());
+            }
+            Self::ChangeTags { request, mutation } => {
+                let result = query_result(change_tags(conn, library.can_write_tags, mutation))?;
+                if let Ok(id) = result {
+                    library.tag_change = Some(id);
+                }
+                publish(Event::TagChangeStarted(request, result));
                 return Ok(());
             }
             Self::PlayPause(state) => match state {
@@ -1023,7 +1072,7 @@ fn search_command(query: &str) -> Result<String> {
     Ok(format!("search any {query}"))
 }
 
-fn tag_search_command(uri: &str, only: &str, query: TagQuery) -> Result<String> {
+fn tag_search_command(uri: &str, only: Option<&str>, query: TagQuery) -> Result<String> {
     let mut command = TAG_SEARCH_COMMAND.to_owned();
     let mut push = |argument: &str| -> Result<()> {
         let argument = quote(argument).ok_or(Error::Argument("Invalid tag search argument"))?;
@@ -1031,8 +1080,10 @@ fn tag_search_command(uri: &str, only: &str, query: TagQuery) -> Result<String> 
         command.push_str(&argument);
         Ok(())
     };
-    for argument in [uri, "only", only] {
-        push(argument)?;
+    push(uri)?;
+    if let Some(only) = only {
+        push("only")?;
+        push(only)?;
     }
     match query {
         TagQuery::FromTags => {}
@@ -1050,6 +1101,44 @@ fn tag_search_command(uri: &str, only: &str, query: TagQuery) -> Result<String> 
         }
     }
     Ok(command)
+}
+
+fn tag_change_detail(conn: &mut Connection, id: u64) -> Result<Option<TagChange>> {
+    match conn.command(&format!("{TAG_CHANGES_COMMAND} {id}")) {
+        Ok(fields) => Ok(TagChange::list(fields)?
+            .into_iter()
+            .find(|change| change.id == id)),
+        Err(Error::Ack(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn change_tags(conn: &mut Connection, can_write: bool, mutation: TagMutation) -> Result<u64> {
+    if !can_write {
+        return Err(Error::Argument(
+            "This daemon does not support writing tags.",
+        ));
+    }
+    let history = TagChange::list(conn.command(TAG_CHANGES_COMMAND)?)?;
+    if history.iter().any(|change| change.running) {
+        return Err(Error::Argument("A tag change is already running."));
+    }
+    let command = match mutation {
+        TagMutation::Apply {
+            search,
+            proposal,
+            latest_change,
+        } => {
+            if history.first().map_or(0, |change| change.id) != latest_change {
+                return Err(Error::Argument(
+                    "Tags have changed. Search again to refresh the preview.",
+                ));
+            }
+            format!("{TAG_APPLY_COMMAND} {search} {proposal}")
+        }
+        TagMutation::Undo(id) => format!("mcat_tag_undo {id}"),
+    };
+    TagChange::reply_id(&conn.command(&command)?)
 }
 
 fn query_result<T>(result: Result<T>) -> Result<std::result::Result<T, String>> {
@@ -1262,13 +1351,13 @@ mod tests {
     fn tag_search_command_quotes_arguments_and_omits_blank_words() {
         let album = r#"Say "Yes""#;
         assert_eq!(
-            tag_search_command("my records", album, TagQuery::FromTags).unwrap(),
+            tag_search_command("my records", Some(album), TagQuery::FromTags).unwrap(),
             r#"mcat_tag_search "my records" "only" "Say \"Yes\"""#
         );
         assert_eq!(
             tag_search_command(
                 "my records",
-                album,
+                Some(album),
                 TagQuery::Words {
                     artist: "The Band".into(),
                     album: album.into(),
@@ -1280,7 +1369,7 @@ mod tests {
         assert_eq!(
             tag_search_command(
                 "my records",
-                album,
+                Some(album),
                 TagQuery::Words {
                     artist: "The Band".into(),
                     album: " \t".into(),
@@ -1290,14 +1379,26 @@ mod tests {
             r#"mcat_tag_search "my records" "only" "Say \"Yes\"" "artist" "The Band""#
         );
         assert_eq!(
-            tag_search_command("my records", album, TagQuery::Release("release-id".into()))
-                .unwrap(),
+            tag_search_command(
+                "my records",
+                Some(album),
+                TagQuery::Release("release-id".into())
+            )
+            .unwrap(),
             r#"mcat_tag_search "my records" "only" "Say \"Yes\"" "release" "release-id""#
         );
         assert!(matches!(
-            tag_search_command("bad\nuri", album, TagQuery::FromTags),
+            tag_search_command("bad\nuri", Some(album), TagQuery::FromTags),
             Err(Error::Argument(_))
         ));
+        assert_eq!(
+            tag_search_command("records", None, TagQuery::FromTags).unwrap(),
+            r#"mcat_tag_search "records""#
+        );
+        assert_eq!(
+            tag_search_command("records", Some(""), TagQuery::FromTags).unwrap(),
+            r#"mcat_tag_search "records" "only" """#
+        );
     }
 
     #[test]

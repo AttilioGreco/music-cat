@@ -77,7 +77,10 @@ struct Model {
     can_trash_editions: bool,
     editions: Option<crate::mpd::Editions>,
     can_fix_tags: bool,
+    can_write_tags: bool,
     tag_search: Option<crate::mpd::TagSearch>,
+    tag_changes: Option<Vec<crate::mpd::TagChange>>,
+    tag_change: Option<crate::mpd::TagChange>,
     albums: Option<Arc<Vec<Album>>>,
     artists: Option<Result<Arc<Vec<Artist>>, String>>,
     playlist: Option<PlaylistData>,
@@ -819,6 +822,7 @@ impl App {
         self.about_dialog(ui.ctx());
         self.duplicates_dialog(ui.ctx());
         self.editions_dialog(ui.ctx());
+        self.tag_dialog(ui.ctx());
         self.show_toast(ui.ctx());
     }
 }
@@ -845,6 +849,7 @@ impl eframe::App for App {
                     can_list_editions,
                     can_trash_editions,
                     can_fix_tags,
+                    can_write_tags,
                     daemon,
                     music_directory,
                 } => {
@@ -854,6 +859,8 @@ impl eframe::App for App {
                     self.model.can_list_editions = can_list_editions;
                     self.model.can_trash_editions = can_trash_editions;
                     self.model.can_fix_tags = can_fix_tags;
+                    self.model.can_write_tags = can_write_tags;
+                    self.model.tag_changes = None;
                     self.model.connected = true;
                     self.model.daemon = daemon;
                     self.model.music_directory = music_directory;
@@ -883,8 +890,10 @@ impl eframe::App for App {
                     self.model.can_trash_editions = false;
                     self.model.editions = None;
                     self.model.can_fix_tags = false;
-                    self.model.tag_search = None;
-                    self.tags.disconnect();
+                    if !self.model.can_write_tags {
+                        self.model.tag_search = None;
+                    }
+                    self.tags.disconnect(self.model.can_write_tags);
                     self.editions.disconnect();
                     self.discovering = false;
                     self.seek = None;
@@ -977,6 +986,16 @@ impl eframe::App for App {
                 }
                 Event::TagTracks(search, proposal, result) => {
                     self.tags.receive_tracks(search, proposal, result);
+                }
+                Event::TagChanges(changes, detail) => {
+                    if let Some(change) = &detail {
+                        self.tags.receive_change(change);
+                    }
+                    self.model.tag_changes = Some(changes);
+                    self.model.tag_change = detail;
+                }
+                Event::TagChangeStarted(request, result) => {
+                    self.tags.change_started(request, result);
                 }
                 Event::Error(error) => self.toast = Some((error, Instant::now() + TOAST_DURATION)),
             }
