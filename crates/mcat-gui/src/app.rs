@@ -26,6 +26,7 @@ mod editions;
 mod playlists;
 mod queue;
 mod search;
+mod tags;
 
 const TOAST_DURATION: Duration = Duration::from_secs(5);
 const VOLUME_DEBOUNCE: Duration = Duration::from_millis(160);
@@ -35,6 +36,7 @@ enum View {
     Home,
     Albums,
     Album(AlbumKey),
+    FixTags(AlbumKey),
     Artists,
     Artist(String),
     Search,
@@ -47,7 +49,7 @@ impl View {
         match self {
             Self::Home => "Home",
             Self::Albums => "Albums",
-            Self::Album(key) => &key.title,
+            Self::Album(key) | Self::FixTags(key) => &key.title,
             Self::Artists => "Artists",
             Self::Search => "Search",
             Self::Duplicates => "Duplicates",
@@ -71,6 +73,8 @@ struct Model {
     can_list_editions: bool,
     can_trash_editions: bool,
     editions: Option<crate::mpd::Editions>,
+    can_fix_tags: bool,
+    tag_search: Option<crate::mpd::TagSearch>,
     albums: Option<Arc<Vec<Album>>>,
     artists: Option<Result<Arc<Vec<Artist>>, String>>,
     playlist: Option<PlaylistData>,
@@ -87,11 +91,12 @@ pub struct App {
     mpd: Client,
     view: View,
     history: Vec<View>,
-    startup_album: Option<usize>,
+    startup_album: Option<(usize, bool)>,
     search: search::State,
     artists: artists::State,
     duplicates: duplicates::State,
     editions: editions::State,
+    tags: tags::State,
     show_editions: bool,
     covers: covers::Covers,
     model: Model,
@@ -115,9 +120,13 @@ impl App {
     pub fn new(ctx: &egui::Context) -> std::io::Result<Self> {
         let ctx = ctx.clone();
         let startup = std::env::var("MCAT_GUI_VIEW").unwrap_or_default();
-        let startup_album = startup
-            .strip_prefix("album:")
-            .and_then(|index| index.parse().ok());
+        let startup_album = startup.split_once(':').and_then(|(page, index)| {
+            if matches!(page, "album" | "tags") {
+                Some((index.parse().ok()?, page == "tags"))
+            } else {
+                None
+            }
+        });
         let startup_search = startup.strip_prefix("search:");
         let mut state = queue::State::load();
         state.queue_open |= std::env::var_os("MCAT_GUI_QUEUE").is_some();
@@ -150,6 +159,7 @@ impl App {
             artists: artists::State::default(),
             duplicates: duplicates::State::default(),
             editions: editions::State::default(),
+            tags: tags::State::default(),
             show_editions: startup == "editions",
             covers: covers::Covers::default(),
             model: Model::default(),
@@ -173,6 +183,7 @@ impl App {
     fn navigate(&mut self, view: View) {
         self.startup_album = None;
         if self.view != view {
+            self.tag_navigation(&view);
             self.artists.invalidate();
             self.duplicates.job.dialog = None;
             self.editions.job.dialog = None;
@@ -184,6 +195,7 @@ impl App {
     fn back(&mut self) {
         self.startup_album = None;
         if let Some(view) = self.history.pop() {
+            self.tag_navigation(&view);
             self.artists.invalidate();
             self.duplicates.job.dialog = None;
             self.editions.job.dialog = None;
@@ -233,7 +245,8 @@ impl App {
             let active = self.view == view
                 || matches!(
                     (&self.view, &view),
-                    (View::Album(_), View::Albums) | (View::Artist(_), View::Artists)
+                    (View::Album(_) | View::FixTags(_), View::Albums)
+                        | (View::Artist(_), View::Artists)
                 );
             if nav_item(ui, glyph, view.title(), active) {
                 self.navigate(view);
@@ -753,6 +766,7 @@ impl App {
                     View::Home => self.home(ui),
                     View::Albums => self.albums(ui),
                     View::Album(key) => self.album_page(ui, &key),
+                    View::FixTags(key) => self.tags_page(ui, &key),
                     View::Artists => self.artists_page(ui),
                     View::Artist(name) => self.artist_page(ui, &name),
                     View::Playlist(name) => self.playlist_page(ui, &name),
@@ -777,12 +791,14 @@ impl eframe::App for App {
                     can_trash_duplicates,
                     can_list_editions,
                     can_trash_editions,
+                    can_fix_tags,
                 } => {
                     self.model.can_discover = can_discover;
                     self.model.can_list_duplicates = can_list_duplicates;
                     self.model.can_trash_duplicates = can_trash_duplicates;
                     self.model.can_list_editions = can_list_editions;
                     self.model.can_trash_editions = can_trash_editions;
+                    self.model.can_fix_tags = can_fix_tags;
                     self.model.connected = true;
                     self.toast = None;
                 }
@@ -799,6 +815,9 @@ impl eframe::App for App {
                     self.model.can_list_editions = false;
                     self.model.can_trash_editions = false;
                     self.model.editions = None;
+                    self.model.can_fix_tags = false;
+                    self.model.tag_search = None;
+                    self.tags.disconnect();
                     self.editions.disconnect();
                     self.discovering = false;
                     self.seek = None;
@@ -841,10 +860,15 @@ impl eframe::App for App {
                 }
                 Event::Outputs(outputs) => self.model.outputs = Some(outputs),
                 Event::Albums(albums) => {
-                    if let Some(index) = self.startup_album.take()
+                    if let Some((index, fix_tags)) = self.startup_album.take()
                         && let Some(album) = albums.get(index)
                     {
-                        self.navigate(View::Album(album.key.clone()));
+                        let key = album.key.clone();
+                        self.navigate(if fix_tags {
+                            View::FixTags(key)
+                        } else {
+                            View::Album(key)
+                        });
                     }
                     self.covers.missing.clear();
                     self.model.albums = Some(albums);
@@ -875,9 +899,22 @@ impl eframe::App for App {
                 Event::EditionSongs(group, keep, revision, songs) => {
                     self.editions.receive_songs(group, keep, revision, songs);
                 }
+                Event::TagSearch(search) => {
+                    self.tags.receive_status(search.as_ref());
+                    self.model.tag_search = search;
+                }
+                Event::TagSearchStarted(result) => {
+                    if let Some(action) = self.tags.started(result) {
+                        self.dispatch(action);
+                    }
+                }
+                Event::TagTracks(search, proposal, result) => {
+                    self.tags.receive_tracks(search, proposal, result);
+                }
                 Event::Error(error) => self.toast = Some((error, Instant::now() + TOAST_DURATION)),
             }
         }
+        self.update_tags();
         let poll_duplicates = self.duplicates.job.poll(ctx);
         let poll_editions = self.editions.job.poll(ctx);
         if poll_duplicates || poll_editions {
@@ -902,6 +939,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
+        self.update_tags();
 
         let loaded = self.model.connected
             && self.model.received.is_some()
@@ -913,6 +951,7 @@ impl eframe::App for App {
                 || ((!self.model.can_list_duplicates || self.model.duplicates.is_some())
                     && (!self.model.can_list_editions || self.model.editions.is_some())))
             && (!matches!(self.view, View::Artist(_)) || self.artists.loaded())
+            && (!matches!(self.view, View::FixTags(_)) || self.tags.loaded(&self.model))
             && self.covers.pending.is_empty();
         if self
             .screenshot

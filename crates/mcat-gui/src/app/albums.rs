@@ -193,6 +193,12 @@ impl App {
                 self.play_next(files.clone());
             }
             self.add_to_playlist_button(ui, files);
+            if self.model.can_fix_tags
+                && !key.directory.is_empty()
+                && ui.button("Fix tags").clicked()
+            {
+                self.navigate(View::FixTags(key.clone()));
+            }
         });
         ui.add_space(theme::PLAYER_GAP);
         self.track_table(ui, album);

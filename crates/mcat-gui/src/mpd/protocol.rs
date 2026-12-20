@@ -367,6 +367,199 @@ fn invalid_duplicates() -> Error {
     .into()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TagState {
+    Searching,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+pub struct TagSearch {
+    pub id: u64,
+    pub state: TagState,
+    pub done: u64,
+    pub total: u64,
+    pub error: String,
+    pub artist: String,
+    pub album: String,
+    pub songs: usize,
+    pub skipped: usize,
+    pub ambiguous: bool,
+    pub albums: Vec<TagAlbum>,
+}
+
+#[derive(Default)]
+pub struct TagAlbum {
+    pub title: String,
+    pub artist: String,
+    pub year: String,
+    pub proposals: Vec<TagProposal>,
+}
+
+#[derive(Default)]
+pub struct TagProposal {
+    pub index: usize,
+    pub similarity: f64,
+    pub pairs: usize,
+    pub extra: usize,
+    pub missing: usize,
+    pub tracks: usize,
+    pub date: String,
+    pub country: String,
+    pub format: String,
+}
+
+impl TagSearch {
+    pub(super) fn from_fields(fields: Fields) -> Result<Self> {
+        let state = match fields.values("state").next() {
+            Some("searching") => TagState::Searching,
+            Some("done") => TagState::Done,
+            Some("failed") => TagState::Failed,
+            Some("cancelled") => TagState::Cancelled,
+            _ => return Err(invalid_tags()),
+        };
+        let mut search = Self {
+            id: tag_search_id(&fields)?,
+            state,
+            done: 0,
+            total: 0,
+            error: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            songs: 0,
+            skipped: 0,
+            ambiguous: false,
+            albums: Vec::new(),
+        };
+        let mut listing_albums = false;
+        for (key, value) in fields.0 {
+            match key.as_str() {
+                "done" => search.done = tag_number(&value)?,
+                "total" => search.total = tag_number(&value)?,
+                "error" => search.error = value,
+                "artist" if search.albums.is_empty() => search.artist = value,
+                "album" if !listing_albums => search.album = value,
+                "songs" => search.songs = tag_number(&value)?,
+                "skipped" => search.skipped = tag_number(&value)?,
+                "ambiguous" => {
+                    listing_albums = true;
+                    search.ambiguous = tag_number::<u8>(&value)? != 0;
+                }
+                "album" => {
+                    tag_number::<usize>(&value)?;
+                    search.albums.push(TagAlbum::default());
+                }
+                key => {
+                    if let Some(album) = search.albums.last_mut() {
+                        match key {
+                            "title" => album.title = value,
+                            "artist" => album.artist = value,
+                            "year" => album.year = value,
+                            "proposal" => album.proposals.push(TagProposal {
+                                index: tag_number(&value)?,
+                                ..TagProposal::default()
+                            }),
+                            key => {
+                                if let Some(proposal) = album.proposals.last_mut() {
+                                    match key {
+                                        "similarity" => proposal.similarity = tag_number(&value)?,
+                                        "pairs" => proposal.pairs = tag_number(&value)?,
+                                        "extra" => proposal.extra = tag_number(&value)?,
+                                        "missing" => proposal.missing = tag_number(&value)?,
+                                        "tracks" => proposal.tracks = tag_number(&value)?,
+                                        "date" => proposal.date = value,
+                                        "country" => proposal.country = value,
+                                        "format" => proposal.format = value,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(search)
+    }
+}
+
+#[derive(Default)]
+pub struct TagTracks {
+    pub songs: Vec<TagSong>,
+    pub extra: Vec<String>,
+    pub missing: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct TagSong {
+    pub file: String,
+    pub old: TagValues,
+    pub new: TagValues,
+}
+
+#[derive(Default)]
+pub struct TagValues {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub album_artist: String,
+    pub year: String,
+    pub track: String,
+    pub disc: String,
+}
+
+impl TagTracks {
+    pub(super) fn from_fields(fields: Fields) -> Self {
+        let mut tracks = Self::default();
+        for (key, value) in fields.0 {
+            match key.as_str() {
+                "file" => tracks.songs.push(TagSong {
+                    file: value,
+                    ..TagSong::default()
+                }),
+                "extra" => tracks.extra.push(value),
+                "missing" => tracks.missing.push(value),
+                key => {
+                    let Some(song) = tracks.songs.last_mut() else {
+                        continue;
+                    };
+                    let (tags, key) = if let Some(key) = key.strip_prefix("old_") {
+                        (&mut song.old, key)
+                    } else if let Some(key) = key.strip_prefix("new_") {
+                        (&mut song.new, key)
+                    } else {
+                        continue;
+                    };
+                    match key {
+                        "title" => tags.title = value,
+                        "artist" => tags.artist = value,
+                        "album" => tags.album = value,
+                        "albumartist" => tags.album_artist = value,
+                        "year" => tags.year = value,
+                        "track" => tags.track = value,
+                        "disc" => tags.disc = value,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        tracks
+    }
+}
+
+pub(super) fn tag_search_id(fields: &Fields) -> Result<u64> {
+    tag_number(fields.values("search").next().ok_or_else(invalid_tags)?)
+}
+
+fn tag_number<T: std::str::FromStr>(value: &str) -> Result<T> {
+    value.parse().map_err(|_| invalid_tags())
+}
+
+fn invalid_tags() -> Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid MPD tag response").into()
+}
+
 #[derive(Default)]
 pub(super) struct Fields(pub(super) Vec<(String, String)>);
 
@@ -593,6 +786,111 @@ fn read_line(reader: &mut impl BufRead, running: Option<&AtomicBool>) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tag_search_parses_album_groups_and_proposals() {
+        let reply = b"search: 42\nstate: done\nuri: records\nartist: Local Artist\nalbum: 3\n\
+            songs: 10\nskipped: 2\nconfidence: strong\nambiguous: 1\n\
+            album: 0\ntitle: First Album\nartist: First Artist\nyear: 2001\n\
+            proposal: 0\nrelease: first\nsimilarity: 97.5\npairs: 9\nextra: 1\nmissing: 2\n\
+            date: 2001-02-03\ncountry: IT\nformat: CD\ntracks: 11\n\
+            proposal: 1\nrelease: second\nsimilarity: 96.0\ntracks: 10\n\
+            album: 1\ntitle: Second Album\nartist: Second Artist\n\
+            proposal: 2\nrelease: third\nsimilarity: 95.0\ntracks: 12\nfuture: ignored\nOK\n";
+        let fields = read_response(&mut reply.as_slice(), None).unwrap();
+        let search = TagSearch::from_fields(fields).unwrap();
+        assert_eq!((search.id, search.state), (42, TagState::Done));
+        assert_eq!(
+            (search.artist.as_str(), search.album.as_str()),
+            ("Local Artist", "3")
+        );
+        assert_eq!((search.songs, search.skipped), (10, 2));
+        assert_eq!(
+            (search.done, search.total, search.error.as_str()),
+            (0, 0, "")
+        );
+        assert!(search.ambiguous);
+        let [first, second] = search.albums.as_slice() else {
+            panic!("expected two album groups");
+        };
+        assert_eq!(
+            (
+                first.title.as_str(),
+                first.artist.as_str(),
+                first.year.as_str()
+            ),
+            ("First Album", "First Artist", "2001")
+        );
+        assert_eq!(
+            (
+                second.title.as_str(),
+                second.artist.as_str(),
+                second.year.as_str()
+            ),
+            ("Second Album", "Second Artist", "")
+        );
+        assert_eq!(first.proposals.len(), 2);
+        assert_eq!(second.proposals.len(), 1);
+        let proposal = &first.proposals[0];
+        assert_eq!((proposal.index, proposal.similarity), (0, 97.5));
+        assert_eq!(
+            (
+                proposal.pairs,
+                proposal.extra,
+                proposal.missing,
+                proposal.tracks
+            ),
+            (9, 1, 2, 11)
+        );
+        assert_eq!(
+            (
+                proposal.date.as_str(),
+                proposal.country.as_str(),
+                proposal.format.as_str()
+            ),
+            ("2001-02-03", "IT", "CD")
+        );
+        assert_eq!(first.proposals[1].index, 1);
+        assert!(first.proposals[1].format.is_empty());
+        assert_eq!(second.proposals[0].index, 2);
+    }
+
+    #[test]
+    fn tag_tracks_parses_old_and_new_values_and_unmatched_tracks() {
+        let reply = b"file: records/one.wav\nold_title: One\nold_album: Local Album\n\
+            old_artist: Local Artist\nold_albumartist: Local Album Artist\nold_track: 01\n\
+            new_title: First\nnew_artist: Release Artist\nnew_album: Release Album\n\
+            new_albumartist: Release Album Artist\nnew_year: 2001\nnew_track: 2\nnew_disc: 1\n\
+            new_release: ignored\nnew_releasegroup: ignored\nnew_recording: ignored\nnew_releasetrack: ignored\n\
+            file: records/two.wav\nold_title: Two\nnew_title: Second\n\
+            extra: records/extra.wav\nmissing: 1-3 Third\nOK\n";
+        let fields = read_response(&mut reply.as_slice(), None).unwrap();
+        let tracks = TagTracks::from_fields(fields);
+        let [first, second] = tracks.songs.as_slice() else {
+            panic!("expected two matched songs");
+        };
+        assert_eq!(first.file, "records/one.wav");
+        assert_eq!(first.old.title, "One");
+        assert_eq!(first.old.album, "Local Album");
+        assert_eq!(first.old.artist, "Local Artist");
+        assert_eq!(first.old.album_artist, "Local Album Artist");
+        assert_eq!(first.old.track, "01");
+        assert!(first.old.year.is_empty());
+        assert!(first.old.disc.is_empty());
+        assert_eq!(first.new.title, "First");
+        assert_eq!(first.new.artist, "Release Artist");
+        assert_eq!(first.new.album, "Release Album");
+        assert_eq!(first.new.album_artist, "Release Album Artist");
+        assert_eq!(first.new.year, "2001");
+        assert_eq!(first.new.track, "2");
+        assert_eq!(first.new.disc, "1");
+        assert_eq!(second.file, "records/two.wav");
+        assert_eq!(second.old.title, "Two");
+        assert_eq!(second.new.title, "Second");
+        assert!(second.new.track.is_empty());
+        assert_eq!(tracks.extra, ["records/extra.wav"]);
+        assert_eq!(tracks.missing, ["1-3 Third"]);
+    }
 
     #[test]
     fn edition_status_parses_groups_and_trash_report() {

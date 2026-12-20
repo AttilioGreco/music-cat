@@ -21,10 +21,13 @@ use library::ArtistTag;
 pub use library::{
     Album, AlbumKey, Artist, ArtistDetails, PlaylistTrack, QueueSong, SearchResults, Track,
 };
-use protocol::{Connection, Error, Fields, Result, dupe_songs, edition_songs, outputs, quote};
+use protocol::{
+    Connection, Error, Fields, Result, dupe_songs, edition_songs, outputs, quote, tag_search_id,
+};
 pub use protocol::{
     DupeGroup, DupeSong, DupeState, Duplicates, Edition, EditionGroup, EditionSong, Editions,
-    JobStatus, Output, Playback, Song, Status,
+    JobStatus, Output, Playback, Song, Status, TagAlbum, TagProposal, TagSearch, TagSong, TagState,
+    TagTracks,
 };
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +44,8 @@ const DUPES_COMMAND: &str = "mcat_dupes";
 const DUPES_TRASH_COMMAND: &str = "mcat_dupes_trash";
 const EDITIONS_COMMAND: &str = "mcat_editions";
 const EDITIONS_TRASH_COMMAND: &str = "mcat_editions_trash";
+const TAG_COMMAND: &str = "mcat_tag";
+const TAG_SEARCH_COMMAND: &str = "mcat_tag_search";
 // The daemon abandons a stuck cover read after 10 s; waiting less would drop the connection.
 const COVER_TIMEOUT: Duration = Duration::from_secs(12);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -165,6 +170,16 @@ pub enum Action {
         group: usize,
         keep: usize,
     },
+    SearchTags {
+        uri: String,
+        only: String,
+        query: TagQuery,
+    },
+    CancelTags(u64),
+    LoadTagTracks {
+        search: u64,
+        proposal: usize,
+    },
     Search {
         revision: u64,
         query: String,
@@ -246,6 +261,13 @@ pub enum AlbumQueue {
     PlayFrom(String),
 }
 
+#[derive(Clone)]
+pub enum TagQuery {
+    FromTags,
+    Words { artist: String, album: String },
+    Release(String),
+}
+
 pub enum Event {
     Connected {
         can_discover: bool,
@@ -253,6 +275,7 @@ pub enum Event {
         can_trash_duplicates: bool,
         can_list_editions: bool,
         can_trash_editions: bool,
+        can_fix_tags: bool,
     },
     Disconnected,
     Playback(Status, Song, Instant),
@@ -277,6 +300,9 @@ pub enum Event {
     DuplicateJobs(Option<Duplicates>, Option<Editions>),
     EditionSongs(usize, usize, u64, Option<Vec<EditionSong>>),
     DuplicateSongs(u64, usize, Option<Vec<DupeSong>>),
+    TagSearch(Option<TagSearch>),
+    TagSearchStarted(std::result::Result<u64, String>),
+    TagTracks(u64, usize, std::result::Result<TagTracks, String>),
     Error(String),
 }
 
@@ -291,6 +317,7 @@ struct Library {
     artist_tag: ArtistTag,
     can_list_duplicates: bool,
     can_list_editions: bool,
+    can_fix_tags: bool,
 }
 
 #[derive(Default)]
@@ -302,6 +329,7 @@ struct Refresh {
     outputs: bool,
     database: bool,
     duplicates: bool,
+    tags: bool,
 }
 
 impl Refresh {
@@ -313,10 +341,12 @@ impl Refresh {
         outputs: true,
         database: false,
         duplicates: false,
+        tags: false,
     };
     const ALL: Self = Self {
         database: true,
         duplicates: true,
+        tags: true,
         ..Self::STATUS
     };
     const PLAYLISTS: Self = Self {
@@ -327,6 +357,7 @@ impl Refresh {
         outputs: false,
         database: false,
         duplicates: false,
+        tags: false,
     };
     const QUEUE: Self = Self {
         playback: true,
@@ -336,6 +367,7 @@ impl Refresh {
         outputs: false,
         database: false,
         duplicates: false,
+        tags: false,
     };
 
     fn changes(fields: &Fields) -> Self {
@@ -357,6 +389,7 @@ impl Refresh {
                     refresh.playback = true;
                 }
                 DUPES_COMMAND => refresh.duplicates = true,
+                TAG_COMMAND => refresh.tags = true,
                 _ => {}
             }
         }
@@ -380,6 +413,14 @@ impl Refresh {
                 .then(|| Editions::from_fields(conn.command(EDITIONS_COMMAND)?))
                 .transpose()?;
             publish(Event::DuplicateJobs(duplicates, editions));
+        }
+        if self.tags && library.can_fix_tags {
+            let search = match conn.command(TAG_COMMAND) {
+                Ok(fields) => Some(TagSearch::from_fields(fields)?),
+                Err(Error::Ack(_)) => None,
+                Err(error) => return Err(error),
+            };
+            publish(Event::TagSearch(search));
         }
         if self.playback {
             let status = Status::from_fields(&conn.command("status")?);
@@ -467,6 +508,9 @@ fn command_loop(
                     can_trash_editions = fields
                         .values("command")
                         .any(|name| name == EDITIONS_TRASH_COMMAND);
+                    library.can_fix_tags = fields
+                        .values("command")
+                        .any(|name| name == TAG_SEARCH_COMMAND);
                 }),
                 &publish,
             )?;
@@ -482,6 +526,7 @@ fn command_loop(
                 can_trash_duplicates,
                 can_list_editions: library.can_list_editions,
                 can_trash_editions,
+                can_fix_tags: library.can_fix_tags,
             });
             report_ack(
                 Refresh::ALL.run(&mut conn, &mut library, watched.as_deref(), &publish),
@@ -584,13 +629,23 @@ fn report_ack(result: Result<()>, publish: &impl Fn(Event)) -> Result<()> {
 }
 
 fn idle_command(commands: &Fields) -> &'static str {
-    if commands
+    let duplicates = commands
         .values("command")
-        .any(|name| matches!(name, DUPES_COMMAND | EDITIONS_COMMAND))
-    {
-        "idle player mixer options playlist stored_playlist output database update mcat_dupes"
-    } else {
-        "idle"
+        .any(|name| matches!(name, DUPES_COMMAND | EDITIONS_COMMAND));
+    let tags = commands
+        .values("command")
+        .any(|name| name == TAG_SEARCH_COMMAND);
+    match (duplicates, tags) {
+        (false, false) => "idle",
+        (true, false) => {
+            "idle player mixer options playlist stored_playlist output database update mcat_dupes"
+        }
+        (false, true) => {
+            "idle player mixer options playlist stored_playlist output database update mcat_tag"
+        }
+        (true, true) => {
+            "idle player mixer options playlist stored_playlist output database update mcat_dupes mcat_tag"
+        }
     }
 }
 
@@ -643,6 +698,7 @@ impl Action {
             | Self::Search { .. }
             | Self::LoadDuplicateSongs { .. }
             | Self::LoadEditionSongs { .. }
+            | Self::LoadTagTracks { .. }
             | Self::LoadArtist { .. } => Refresh::default(),
             Self::LoadDuplicates
             | Self::ScanDuplicates
@@ -652,6 +708,10 @@ impl Action {
             | Self::TrashEditions { .. }
             | Self::TrashDuplicates { .. } => Refresh {
                 duplicates: true,
+                ..Refresh::default()
+            },
+            Self::SearchTags { .. } | Self::CancelTags(_) => Refresh {
+                tags: true,
                 ..Refresh::default()
             },
             Self::CreatePlaylist { .. }
@@ -719,6 +779,21 @@ impl Action {
                 return publish_song_reply(result, |songs| {
                     publish(Event::DuplicateSongs(scan, group, songs));
                 });
+            }
+            Self::SearchTags { uri, only, query } => {
+                let result = tag_search_command(&uri, &only, query)
+                    .and_then(|command| conn.command(&command))
+                    .and_then(|fields| tag_search_id(&fields));
+                publish(Event::TagSearchStarted(query_result(result)?));
+                return Ok(());
+            }
+            Self::CancelTags(id) => format!("mcat_tag_cancel {id}"),
+            Self::LoadTagTracks { search, proposal } => {
+                let result = conn
+                    .command(&format!("mcat_tag_tracks {search} {proposal}"))
+                    .map(TagTracks::from_fields);
+                publish(Event::TagTracks(search, proposal, query_result(result)?));
+                return Ok(());
             }
             Self::PlayPause(state) => match state {
                 Playback::Playing => "pause 1",
@@ -908,6 +983,35 @@ fn search_command(query: &str) -> Result<String> {
     Ok(format!("search any {query}"))
 }
 
+fn tag_search_command(uri: &str, only: &str, query: TagQuery) -> Result<String> {
+    let mut command = TAG_SEARCH_COMMAND.to_owned();
+    let mut push = |argument: &str| -> Result<()> {
+        let argument = quote(argument).ok_or(Error::Argument("Invalid tag search argument"))?;
+        command.push(' ');
+        command.push_str(&argument);
+        Ok(())
+    };
+    for argument in [uri, "only", only] {
+        push(argument)?;
+    }
+    match query {
+        TagQuery::FromTags => {}
+        TagQuery::Words { artist, album } => {
+            for (key, value) in [("artist", &artist), ("album", &album)] {
+                if !value.trim().is_empty() {
+                    push(key)?;
+                    push(value)?;
+                }
+            }
+        }
+        TagQuery::Release(id) => {
+            push("release")?;
+            push(&id)?;
+        }
+    }
+    Ok(command)
+}
+
 fn query_result<T>(result: Result<T>) -> Result<std::result::Result<T, String>> {
     match result {
         Ok(value) => Ok(Ok(value)),
@@ -1057,7 +1161,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn duplicate_idle_subscription_requires_advertised_support() {
+    fn idle_subscription_requires_advertised_support() {
         let mut commands = Fields(vec![("command".into(), "idle".into())]);
         assert_eq!(idle_command(&commands), "idle");
         for command in [DUPES_COMMAND, EDITIONS_COMMAND] {
@@ -1068,8 +1172,69 @@ mod tests {
             );
             commands.0.pop();
         }
+        commands
+            .0
+            .push(("command".into(), TAG_SEARCH_COMMAND.into()));
+        assert_eq!(
+            idle_command(&commands),
+            "idle player mixer options playlist stored_playlist output database update mcat_tag"
+        );
+        for command in [DUPES_COMMAND, EDITIONS_COMMAND] {
+            commands.0.push(("command".into(), command.into()));
+            assert_eq!(
+                idle_command(&commands),
+                "idle player mixer options playlist stored_playlist output database update mcat_dupes mcat_tag"
+            );
+            commands.0.pop();
+        }
         let changes = Fields(vec![("changed".into(), "mcat_dupes".into())]);
         assert!(Refresh::changes(&changes).duplicates);
+        assert!(!Refresh::changes(&changes).tags);
+        let changes = Fields(vec![("changed".into(), "mcat_tag".into())]);
+        assert!(Refresh::changes(&changes).tags);
+        assert!(!Refresh::changes(&changes).duplicates);
+    }
+
+    #[test]
+    fn tag_search_command_quotes_arguments_and_omits_blank_words() {
+        let album = r#"Say "Yes""#;
+        assert_eq!(
+            tag_search_command("my records", album, TagQuery::FromTags).unwrap(),
+            r#"mcat_tag_search "my records" "only" "Say \"Yes\"""#
+        );
+        assert_eq!(
+            tag_search_command(
+                "my records",
+                album,
+                TagQuery::Words {
+                    artist: "The Band".into(),
+                    album: album.into(),
+                },
+            )
+            .unwrap(),
+            r#"mcat_tag_search "my records" "only" "Say \"Yes\"" "artist" "The Band" "album" "Say \"Yes\"""#
+        );
+        assert_eq!(
+            tag_search_command(
+                "my records",
+                album,
+                TagQuery::Words {
+                    artist: "The Band".into(),
+                    album: " \t".into(),
+                },
+            )
+            .unwrap(),
+            r#"mcat_tag_search "my records" "only" "Say \"Yes\"" "artist" "The Band""#
+        );
+        assert_eq!(
+            tag_search_command("my records", album, TagQuery::Release("release-id".into()))
+                .unwrap(),
+            r#"mcat_tag_search "my records" "only" "Say \"Yes\"" "release" "release-id""#
+        );
+        assert!(matches!(
+            tag_search_command("bad\nuri", album, TagQuery::FromTags),
+            Err(Error::Argument(_))
+        ));
     }
 
     #[test]
