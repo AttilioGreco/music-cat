@@ -845,7 +845,11 @@ mod tests {
             ],
             None,
         );
-        let file = fs::File::open(server.music_dir.join("records/song.wav")).unwrap();
+        // Windows refuses to change the time through a read-only handle.
+        let file = fs::File::options()
+            .write(true)
+            .open(server.music_dir.join("records/song.wav"))
+            .unwrap();
         file.set_modified(UNIX_EPOCH + Duration::from_secs(1))
             .unwrap();
         let mut local = connect(&server);

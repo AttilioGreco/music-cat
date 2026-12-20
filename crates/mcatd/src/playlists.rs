@@ -455,10 +455,12 @@ mod tests {
 
     #[test]
     fn parses_mpd_m3u() {
-        let root = Path::new("/music");
-        let text = "#EXTM3U\r\n\r\n   \n# comment\n/music/album/café.wav\nrelative.wav\n/music-other/unknown.wav\n";
+        let root = if cfg!(windows) { "C:/music" } else { "/music" };
+        let text = format!(
+            "#EXTM3U\r\n\r\n   \n# comment\n{root}/album/café.wav\nrelative.wav\n/music-other/unknown.wav\n"
+        );
         assert_eq!(
-            parse(text, root),
+            parse(&text, Path::new(root)),
             ["album/café.wav", "relative.wav", "/music-other/unknown.wav"]
         );
     }

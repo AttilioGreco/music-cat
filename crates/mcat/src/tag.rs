@@ -114,7 +114,7 @@ fn path_to_uri(path: &str, music_directory: impl FnOnce() -> Result<PathBuf>) ->
     Ok(relative
         .to_str()
         .context("The library path is not valid UTF-8")?
-        .to_owned())
+        .replace(std::path::MAIN_SEPARATOR, "/"))
 }
 
 fn mpd_quote(value: &str) -> Result<String> {
