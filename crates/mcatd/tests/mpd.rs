@@ -436,6 +436,7 @@ async fn start_mpd_with_playlists(
             db_path,
             music_dir: root.to_owned(),
             playlist_dir: playlist_dir.to_owned(),
+            musicbrainz: None,
         },
         Some(SystemTime::now()),
         mcatd::OutputConfig::Null,

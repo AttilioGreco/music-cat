@@ -701,6 +701,7 @@ pub(super) mod tests {
                     db_path,
                     music_dir: music.clone(),
                     playlist_dir: playlists.clone(),
+                    musicbrainz: None,
                 },
                 None,
                 OutputConfig::Null.into(),

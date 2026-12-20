@@ -28,6 +28,7 @@ use tokio::{
 use crate::{
     http::{self, Media},
     local::{CallbackGuard, LocalOutput, PlaybackSync},
+    musicbrainz,
     output::{NullOutput, Output, OutputEvent},
     player::Player,
     sonos,
@@ -41,6 +42,8 @@ mod dupes;
 mod editions;
 #[path = "playlists.rs"]
 mod playlists;
+#[path = "tagger.rs"]
+mod tagger;
 
 const MANY: usize = usize::MAX;
 /// How long the music folder must stay quiet before an automatic scan.
@@ -89,6 +92,10 @@ const COMMANDS: &[(&str, usize, usize)] = &[
     ("mcat_editions_scan", 0, 0),
     ("mcat_editions_songs", 3, 3),
     ("mcat_editions_trash", 3, 3),
+    ("mcat_tag", 0, 1),
+    ("mcat_tag_cancel", 1, 1),
+    ("mcat_tag_search", 1, 9),
+    ("mcat_tag_tracks", 2, 2),
     ("move", 2, 2),
     ("moveid", 2, 2),
     ("next", 0, 0),
@@ -192,8 +199,11 @@ pub(crate) struct Server {
     state: Mutex<State>,
     dupes: Mutex<Option<dupes::Search>>,
     editions: Mutex<editions::Search>,
-    // Duplicate searches must not wake bare idle, even if the standard event queue lags.
+    tag_search: Mutex<Option<tagger::Search>>,
+    // Extension events must not wake bare idle, even if the standard event queue lags.
     dupes_events: watch::Sender<()>,
+    tag_events: watch::Sender<()>,
+    musicbrainz: musicbrainz::Client,
     transitions: Arc<Mutex<()>>,
     local: Option<Arc<PlaybackSync>>,
     sonos: Option<SonosDiscovery>,
@@ -284,6 +294,7 @@ pub struct ServerPaths {
     pub db_path: PathBuf,
     pub music_dir: PathBuf,
     pub playlist_dir: PathBuf,
+    pub musicbrainz: Option<musicbrainz::Client>,
 }
 
 pub async fn serve(
@@ -303,6 +314,7 @@ pub async fn serve(
             db_path,
             music_dir,
             playlist_dir,
+            musicbrainz: None,
         },
         last_scan,
         output_config,
@@ -401,7 +413,14 @@ fn create_server(
         db_path,
         music_dir,
         playlist_dir,
+        musicbrainz,
     } = paths;
+    let musicbrainz = match musicbrainz {
+        Some(client) => client,
+        None => {
+            musicbrainz::Client::new(&musicbrainz::Config::default()).map_err(io::Error::other)?
+        }
+    };
     let music_dir = std::path::absolute(music_dir)?;
     let playlists = playlists::Store::new(playlist_dir)?;
     let (events, _) = broadcast::channel(64);
@@ -458,7 +477,10 @@ fn create_server(
         }),
         dupes: Mutex::default(),
         editions: Mutex::default(),
+        tag_search: Mutex::default(),
         dupes_events: watch::Sender::new(()),
+        tag_events: watch::Sender::new(()),
+        musicbrainz,
         transitions,
         local,
         sonos,
@@ -470,10 +492,18 @@ fn create_server(
     }))
 }
 
-/// The MPD port has no authentication, so commands which change files are
-/// reserved to clients on this machine.
+/// The MPD port has no authentication, so file changes and MusicBrainz searches
+/// are reserved to clients on this machine.
 fn local_only(command: &str) -> bool {
-    matches!(command, "mcat_dupes_trash" | "mcat_editions_trash")
+    matches!(
+        command,
+        "mcat_dupes_trash"
+            | "mcat_editions_trash"
+            | "mcat_tag"
+            | "mcat_tag_cancel"
+            | "mcat_tag_search"
+            | "mcat_tag_tracks"
+    )
 }
 
 fn is_local(peer: IpAddr, own: IpAddr) -> bool {
@@ -502,7 +532,10 @@ async fn connection(
     let mut pending = BTreeSet::new();
     let mut list: Option<(bool, Vec<String>)> = None;
     let mut binary_limit = art::DEFAULT_LIMIT;
-    let mut dupes_events = server.dupes_events.subscribe();
+    let mut extension_events = [
+        server.dupes_events.subscribe(),
+        server.tag_events.subscribe(),
+    ];
     write.write_all(b"OK MPD 0.24.0\n").await?;
 
     'connection: while let Some(line) = lines.next_line().await? {
@@ -557,9 +590,10 @@ async fn connection(
                         &args,
                         &mut lines,
                         &mut events,
-                        &mut dupes_events,
+                        &mut extension_events,
                         &mut pending,
                         &mut out,
+                        local,
                     )
                     .await?
                     {
@@ -598,13 +632,16 @@ async fn idle(
     args: &[String],
     lines: &mut Lines<BufReader<impl AsyncRead + Unpin>>,
     events: &mut broadcast::Receiver<&'static str>,
-    dupes_events: &mut watch::Receiver<()>,
+    extension_events: &mut [watch::Receiver<()>; 2],
     pending: &mut BTreeSet<&'static str>,
     out: &mut Vec<u8>,
+    local: bool,
 ) -> io::Result<bool> {
     use io::Write as _;
     let requested = |name: &str| args.is_empty() || args.iter().any(|arg| arg == name);
+    let [dupes_events, tag_events] = extension_events;
     let wants_dupes = args.iter().any(|arg| arg == dupes::SUBSYSTEM);
+    let wants_tag = local && args.iter().any(|arg| arg == tagger::SUBSYSTEM);
     loop {
         loop {
             match events.try_recv() {
@@ -616,9 +653,14 @@ async fn idle(
                 Err(TryRecvError::Closed) => return Ok(false),
             }
         }
-        if wants_dupes && dupes_events.has_changed().unwrap_or(false) {
-            drop(dupes_events.borrow_and_update());
-            pending.insert(dupes::SUBSYSTEM);
+        for (name, wanted, receiver) in [
+            (dupes::SUBSYSTEM, wants_dupes, &mut *dupes_events),
+            (tagger::SUBSYSTEM, wants_tag, &mut *tag_events),
+        ] {
+            if wanted && receiver.has_changed().unwrap_or(false) {
+                drop(receiver.borrow_and_update());
+                pending.insert(name);
+            }
         }
         if pending.iter().copied().any(requested) {
             pending.retain(|name| {
@@ -648,11 +690,16 @@ async fn idle(
                 Err(broadcast::error::RecvError::Lagged(_)) => pending.extend(SUBSYSTEMS),
                 Err(broadcast::error::RecvError::Closed) => return Ok(false),
             },
-            event = dupes_events.changed(), if wants_dupes => {
+            (name, event) = async {
+                tokio::select! {
+                    event = dupes_events.changed(), if wants_dupes => (dupes::SUBSYSTEM, event),
+                    event = tag_events.changed(), if wants_tag => (tagger::SUBSYSTEM, event),
+                }
+            }, if wants_dupes || wants_tag => {
                 if event.is_err() {
                     return Ok(false);
                 }
-                pending.insert(dupes::SUBSYSTEM);
+                pending.insert(name);
             }
         }
     }
@@ -849,6 +896,10 @@ impl Server {
             "mcat_editions_scan" => self.start_editions()?,
             "mcat_editions_songs" => self.list_edition_songs(&args, out)?,
             "mcat_editions_trash" => self.trash_editions(&args)?,
+            "mcat_tag" => self.list_tag_search(&args, out)?,
+            "mcat_tag_cancel" => self.cancel_tag_search(&args[0])?,
+            "mcat_tag_search" => self.start_tag_search(&args, out)?,
+            "mcat_tag_tracks" => self.list_tag_tracks(&args, out)?,
             "albumart" | "readpicture" => {
                 self.artwork(command, &args, *binary_limit, out).await?;
             }
@@ -1376,11 +1427,11 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::DuplexStream;
 
-    fn connect(server: &Arc<Server>) -> BufReader<DuplexStream> {
+    pub(super) fn connect(server: &Arc<Server>) -> BufReader<DuplexStream> {
         connect_as(server, true)
     }
 
-    fn connect_as(server: &Arc<Server>, local: bool) -> BufReader<DuplexStream> {
+    pub(super) fn connect_as(server: &Arc<Server>, local: bool) -> BufReader<DuplexStream> {
         let (client, stream) = tokio::io::duplex(4096);
         let (read, write) = tokio::io::split(stream);
         let events = server.events.subscribe();
@@ -1389,7 +1440,7 @@ mod tests {
         BufReader::new(client)
     }
 
-    async fn read_response(client: &mut BufReader<DuplexStream>) -> io::Result<String> {
+    pub(super) async fn read_response(client: &mut BufReader<DuplexStream>) -> io::Result<String> {
         let mut response = String::new();
         loop {
             let start = response.len();
@@ -1421,6 +1472,7 @@ mod tests {
                     db_path,
                     music_dir: music_dir.clone(),
                     playlist_dir: temp.path().join("playlists"),
+                    musicbrainz: None,
                 },
                 None,
                 OutputConfig::Null.into(),
@@ -1486,6 +1538,7 @@ mod tests {
                     db_path,
                     music_dir: temp.path().to_owned(),
                     playlist_dir: temp.path().join("playlists"),
+                    musicbrainz: None,
                 },
                 Some(SystemTime::now()),
                 config,
@@ -1546,6 +1599,7 @@ mod tests {
                 db_path,
                 music_dir: temp.path().to_owned(),
                 playlist_dir: temp.path().join("playlists"),
+                musicbrainz: None,
             },
             Some(SystemTime::now()),
             OutputConfig::Null.into(),

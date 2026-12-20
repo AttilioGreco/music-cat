@@ -1,6 +1,6 @@
 # Riconoscere gli album e sistemare i tag
 
-Stato: fatti abbinamento, lettura dei tag e client MusicBrainz. Prossimi: i comandi di ricerca (fase 2).
+Stato: fatte le fasi 1 e 2 (abbinamento, client MusicBrainz, comandi di ricerca). Prossima: la CLI in sola lettura (fase 3).
 
 ## Perché
 Una parte della libreria ha tag mancanti o sbagliati. beets risolve il problema

@@ -66,17 +66,8 @@ impl Snapshot {
             if progress.load(Ordering::Relaxed) {
                 return None;
             }
-            if track.path.is_empty()
-                || !Path::new(&track.path)
-                    .components()
-                    .all(|component| matches!(component, Component::Normal(_)))
-            {
-                continue;
-            }
-            if let Ok(Some(metadata)) = file_metadata(&root.join(&track.path))
+            if let Some(metadata) = library_file_metadata(&root, &track)
                 && metadata.len() > 0
-                // Tags read from an older file would pair the wrong song.
-                && mtime(&metadata) == Some(track.mtime)
             {
                 sized.push((track.clone(), metadata.len()));
                 files.insert(track.path.clone(), (track, metadata));
@@ -209,7 +200,7 @@ fn selection_args(args: &[String]) -> Result<(u64, usize, usize)> {
     Ok((number(&args[0])?, number(&args[1])?, number(&args[2])?))
 }
 
-fn tag(value: &str) -> String {
+pub(super) fn tag(value: &str) -> String {
     value
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
@@ -626,6 +617,18 @@ impl Server {
             }
         }
     }
+}
+
+pub(super) fn library_file_metadata(root: &Path, track: &Track) -> Option<Metadata> {
+    if track.path.is_empty()
+        || !Path::new(&track.path)
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    let metadata = file_metadata(&root.join(&track.path)).ok()??;
+    (mtime(&metadata) == Some(track.mtime)).then_some(metadata)
 }
 
 fn mtime(metadata: &Metadata) -> Option<i64> {

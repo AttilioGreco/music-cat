@@ -78,7 +78,7 @@ async fn main() -> Result<()> {
         .with_context(|| format!("reading {}", config_path.display()))?;
     let config: Config =
         toml::from_str(&contents).with_context(|| format!("parsing {}", config_path.display()))?;
-    let _musicbrainz = musicbrainz::Client::new(&config.musicbrainz)
+    let musicbrainz = musicbrainz::Client::new(&config.musicbrainz)
         .context("invalid [musicbrainz] configuration")?;
     let music_dir = expand_home(&config.music_dir)?;
     let db_path = config
@@ -109,6 +109,7 @@ async fn main() -> Result<()> {
             db_path,
             music_dir,
             playlist_dir,
+            musicbrainz: Some(musicbrainz),
         },
         None,
         OutputsConfig::with_sonos(config.output, config.sonos),

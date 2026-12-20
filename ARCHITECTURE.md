@@ -141,6 +141,13 @@ risponde `permission denied` e non compare in `commands`. Il daemon chiude inolt
 la connessione davanti a una richiesta HTTP, per evitare che una pagina web nel
 browser dell'utente invii comandi MPD nel corpo di un POST.
 
+`mcat_tag_search` fissa i brani selezionati dalla libreria e cerca in
+background le edizioni su MusicBrainz, in sola lettura. `mcat_tag` mostra
+l'avanzamento e le proposte raggruppate per album, `mcat_tag_tracks` mostra i
+tag attuali e proposti, e `mcat_tag_cancel` annulla la ricerca indicata. I
+comandi sono riservati ai client locali e gli aggiornamenti arrivano con
+`idle mcat_tag`. La ricerca successiva sostituisce le proposte in memoria.
+
 ## Player
 
 `mcatd` è la sorgente di verità: coda, brano corrente, stato. Gli output eseguono.

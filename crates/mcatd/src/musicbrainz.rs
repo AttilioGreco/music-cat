@@ -25,7 +25,7 @@ pub struct Config {
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Error {
-    #[error("MusicBrainz is busy")]
+    #[error("MusicBrainz is busy, try again later")]
     Busy,
     #[error("MusicBrainz request cancelled")]
     Cancelled,
@@ -253,7 +253,7 @@ fn request_error(error: ureq::Error) -> Error {
     }
 }
 
-fn check_cancel(cancel: &AtomicBool) -> Result<(), Error> {
+pub(crate) fn check_cancel(cancel: &AtomicBool) -> Result<(), Error> {
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }
@@ -278,7 +278,7 @@ fn retry_after(value: &str) -> Option<Duration> {
     Some(Duration::from_secs(seconds).min(Duration::from_secs(60)))
 }
 
-fn uuid(id: &str) -> Result<String, Error> {
+pub(crate) fn uuid(id: &str) -> Result<String, Error> {
     if id.len() == 36
         && id.bytes().enumerate().all(|(index, byte)| match index {
             8 | 13 | 18 | 23 => byte == b'-',
@@ -460,7 +460,7 @@ fn credit_name(credits: &[Credit]) -> String {
         .collect()
 }
 
-fn year(date: Option<String>) -> Option<i32> {
+fn year(date: Option<&str>) -> Option<i32> {
     date?.split('-').next()?.parse().ok()
 }
 
@@ -498,8 +498,9 @@ impl From<ReleaseResponse> for Release {
             group_id: response.release_group.id,
             title: response.title,
             artist: credit_name(&response.artist_credit),
-            year: year(response.date),
-            original_year: year(response.release_group.first_release_date),
+            year: year(response.date.as_deref()),
+            date: response.date,
+            original_year: year(response.release_group.first_release_date.as_deref()),
             country: response.country,
             format,
             various_artists: response
@@ -512,7 +513,7 @@ impl From<ReleaseResponse> for Release {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{
         io::{self, BufRead, BufReader, Write},
@@ -520,15 +521,15 @@ mod tests {
         sync::mpsc,
     };
 
-    const GROUP_ID: &str = "9162580e-5df4-32de-80cc-f45a8d8a9b1d";
-    const RELEASE_ID: &str = "96e230f3-7f79-4a84-9902-b6d8de499d6e";
+    pub(crate) const GROUP_ID: &str = "9162580e-5df4-32de-80cc-f45a8d8a9b1d";
+    pub(crate) const RELEASE_ID: &str = "96e230f3-7f79-4a84-9902-b6d8de499d6e";
     const SEARCH: &str = include_str!("../tests/fixtures/musicbrainz/search.json");
-    const RELEASE: &str = include_str!("../tests/fixtures/musicbrainz/release.json");
+    pub(crate) const RELEASE: &str = include_str!("../tests/fixtures/musicbrainz/release.json");
     const BROWSE: &str = include_str!("../tests/fixtures/musicbrainz/browse.json");
     const OK: (&str, &str, &str) = ("200 OK", "", SEARCH);
-    const BUSY: (&str, &str, &str) = ("503 Service Unavailable", "", "");
+    pub(crate) const BUSY: (&str, &str, &str) = ("503 Service Unavailable", "", "");
 
-    struct Stub {
+    pub(crate) struct Stub {
         url: String,
         requests: mpsc::Receiver<(String, Instant, Instant)>,
         stop: std::sync::Arc<AtomicBool>,
@@ -536,7 +537,16 @@ mod tests {
     }
 
     impl Stub {
-        fn start(responses: Vec<(&'static str, &'static str, &'static str)>) -> Self {
+        pub(crate) fn start(responses: Vec<(&'static str, &'static str, &'static str)>) -> Self {
+            Self::with_bodies(
+                responses
+                    .into_iter()
+                    .map(|(status, headers, body)| (status, headers, body.to_owned()))
+                    .collect(),
+            )
+        }
+
+        pub(crate) fn with_bodies(responses: Vec<(&'static str, &'static str, String)>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}/", listener.local_addr().unwrap());
             listener.set_nonblocking(true).unwrap();
@@ -568,7 +578,9 @@ mod tests {
                     }
                     let received = Instant::now();
                     let (status, headers, body) =
-                        responses.next().unwrap_or(("500 Unexpected", "", ""));
+                        responses
+                            .next()
+                            .unwrap_or(("500 Unexpected", "", String::new()));
                     let reply = format!(
                         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n",
                         body.len()
@@ -591,7 +603,7 @@ mod tests {
             }
         }
 
-        fn client(&self) -> Client {
+        pub(crate) fn client(&self) -> Client {
             let mut client = Client::with_proxy(
                 &Config {
                     url: Some(self.url.clone()),
@@ -605,7 +617,7 @@ mod tests {
             client
         }
 
-        fn request(&self) -> (String, Instant, Instant) {
+        pub(crate) fn request(&self) -> (String, Instant, Instant) {
             self.requests.recv_timeout(Duration::from_secs(2)).unwrap()
         }
     }
