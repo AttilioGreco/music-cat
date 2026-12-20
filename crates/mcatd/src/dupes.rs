@@ -10,7 +10,7 @@ use std::{
 
 use mcat_core::{
     Library, Track,
-    dupes::{self, Group, Progress},
+    dupes::{self, Group, Progress, unchanged},
 };
 
 use super::{Error, Result, Server, number};
@@ -579,27 +579,6 @@ fn same_file(_source: &Metadata, _target: &Metadata) -> bool {
     }
     #[cfg(not(unix))]
     false
-}
-
-fn unchanged(path: &Path, before: &Metadata) -> bool {
-    let Ok(Some(after)) = dupes::file_metadata(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if (
-            before.dev(),
-            before.ino(),
-            before.ctime(),
-            before.ctime_nsec(),
-        ) != (after.dev(), after.ino(), after.ctime(), after.ctime_nsec())
-        {
-            return false;
-        }
-    }
-    before.len() == after.len()
-        && matches!((before.modified(), after.modified()), (Ok(a), Ok(b)) if a == b)
 }
 
 pub(super) fn real_dir(path: &Path) -> bool {

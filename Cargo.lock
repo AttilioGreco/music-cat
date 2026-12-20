@@ -1791,6 +1791,7 @@ dependencies = [
  "lofty",
  "regex",
  "rusqlite",
+ "serde_json",
  "sha2",
  "strsim",
  "symphonia",

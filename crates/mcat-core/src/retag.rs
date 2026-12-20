@@ -1,10 +1,10 @@
-//! Prepare a verified copy before any library file is replaced.
+//! Journal, verify and replace library files when editing their tags.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, File, Metadata as FileMetadata, OpenOptions},
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Component, Path, PathBuf},
 };
 
 use lofty::{
@@ -14,6 +14,7 @@ use lofty::{
     probe::Probe,
     tag::{ItemKey, ItemValue, Tag, TagExt, TagItem, TagType},
 };
+use rusqlite::{Connection, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use symphonia::{
     core::{codecs::CodecParameters, formats::probe::Hint, io::MediaSourceStream},
@@ -21,7 +22,9 @@ use symphonia::{
 };
 
 use crate::{
-    dupes::{file_metadata, hash_file},
+    Error, Library,
+    dupes::{file_metadata, hash_file, unchanged},
+    library::Result as LibraryResult,
     tagger::{Release, Track},
 };
 
@@ -42,6 +45,21 @@ pub enum Field {
 }
 
 impl Field {
+    const NAMES: [(&'static str, Self); 12] = [
+        ("title", Self::Title),
+        ("artist", Self::Artist),
+        ("album", Self::Album),
+        ("album_artist", Self::AlbumArtist),
+        ("date", Self::Date),
+        ("year", Self::Year),
+        ("track", Self::Track),
+        ("disc", Self::Disc),
+        ("release_id", Self::ReleaseId),
+        ("release_group_id", Self::ReleaseGroupId),
+        ("recording_id", Self::RecordingId),
+        ("release_track_id", Self::ReleaseTrackId),
+    ];
+
     const MAPPING: [(Self, ItemKey); 12] = [
         (Self::Title, ItemKey::TrackTitle),
         (Self::Artist, ItemKey::TrackArtist),
@@ -177,11 +195,26 @@ fn read(path: &Path) -> Result<Metadata, Refusal> {
 
 /// Creates a new, synced copy and removes it if writing or verification fails.
 pub fn prepare(source: &Path, temp: &Path, new: &Values) -> Result<Prepared, Refusal> {
-    let source = if source.is_absolute() {
-        source.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(source)
+    prepare_copy(source, temp, new).map(|(prepared, _)| prepared)
+}
+
+/// `file_metadata` accepts only canonical paths, but the music folder may be reached through
+/// a link, and on Windows canonical paths have their own prefix.
+fn resolve_parent(path: &Path) -> io::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
     };
+    Ok(parent.canonicalize()?.join(name))
+}
+
+fn prepare_copy(
+    source: &Path,
+    temp: &Path,
+    new: &Values,
+) -> Result<(Prepared, FileMetadata), Refusal> {
+    let source = resolve_parent(source)?;
+    let temp = &resolve_parent(temp)?;
     let metadata = file_metadata(&source)?.ok_or(Refusal::UnsafeSource)?;
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(true);
@@ -234,17 +267,563 @@ pub fn prepare(source: &Path, temp: &Path, new: &Values) -> Result<Prepared, Ref
         }
         copy.set_permissions(metadata.permissions())?;
         copy.sync_all()?;
-        Ok(Prepared {
+        let metadata = copy.metadata()?;
+        let prepared = Prepared {
             original,
             hash_before,
             hash_after: hash_file(temp)?,
-        })
+        };
+        if !unchanged(temp, &metadata) {
+            return Err(Refusal::Verification);
+        }
+        Ok((prepared, metadata))
     })();
     drop(copy);
     if result.is_err() {
         fs::remove_file(temp)?;
+        sync_retag_parent(temp)?;
     }
     result
+}
+
+#[derive(Debug)]
+pub struct Staged {
+    operation: i64,
+    path: String,
+    source: PathBuf,
+    temp: PathBuf,
+    before: FileMetadata,
+    copy: FileMetadata,
+    hash_after: [u8; 32],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RetagChange {
+    pub id: i64,
+    pub created_at: i64,
+    pub status: String,
+    pub release_mbid: String,
+    pub label: String,
+    pub undo_of: Option<i64>,
+    pub pending: usize,
+    pub written: usize,
+    pub skipped: usize,
+    pub conflict: usize,
+    pub can_undo: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RetagFile {
+    pub path: String,
+    pub original_tags: Option<Values>,
+    pub new_tags: Values,
+    pub hash_before: Option<[u8; 32]>,
+    pub hash_after: Option<[u8; 32]>,
+    pub status: String,
+    pub reason: Option<String>,
+}
+
+impl Library {
+    pub fn create_retag(
+        &mut self,
+        release_mbid: &str,
+        label: &str,
+        files: &[(String, Values)],
+    ) -> LibraryResult<i64> {
+        if files.is_empty() {
+            return Err(Error::Retag("no files to retag".into()));
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO retag_operations (created_at, status, release_mbid, label)
+             VALUES (unixepoch(), 'running', ?1, ?2)",
+            params![release_mbid, label],
+        )?;
+        let operation = tx.last_insert_rowid();
+        for (path, values) in files {
+            validate_retag_path(path)?;
+            tx.execute(
+                "INSERT INTO retag_files (operation_id, path, new_tags, status)
+                 VALUES (?1, ?2, ?3, 'pending')",
+                params![operation, path, encode_tags(values)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(operation)
+    }
+
+    pub fn stage_retag(
+        &mut self,
+        operation: i64,
+        path: &str,
+        expected: Option<&FileMetadata>,
+    ) -> LibraryResult<Option<Staged>> {
+        validate_retag_path(path)?;
+        let source = self.root.canonicalize()?.join(path);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (new_tags, undo_hash, position) = tx.query_row(
+            "SELECT f.new_tags, f.hash_before,
+                    (SELECT count(*) FROM retag_files
+                     WHERE operation_id = f.operation_id AND rowid < f.rowid)
+             FROM retag_files f JOIN retag_operations o ON o.id = f.operation_id
+             WHERE o.id = ?1 AND f.path = ?2 AND o.status = 'running'
+                 AND f.status = 'pending' AND f.hash_after IS NULL",
+            params![operation, path],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<[u8; 32]>>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )?;
+        let new = decode_tags(&new_tags)?;
+        let temp = retag_temp(&source, operation, position);
+        let refuse = |tx: rusqlite::Transaction<'_>, status, reason: &str| {
+            set_retag_result(&tx, operation, path, status, Some(reason))?;
+            tx.commit()?;
+            Ok(None)
+        };
+
+        let metadata = file_metadata(&source);
+        if expected.is_some_and(|before| !unchanged(&source, before)) {
+            return refuse(tx, "skipped", "changed since the search");
+        }
+        let conflict = "changed since it was written";
+        let before = match metadata {
+            Ok(Some(before)) => before,
+            Ok(None) if undo_hash.is_some() => return refuse(tx, "conflict", conflict),
+            Ok(None) => return refuse(tx, "skipped", &Refusal::UnsafeSource.to_string()),
+            Err(error) if undo_hash.is_some() && error.kind() == io::ErrorKind::NotFound => {
+                return refuse(tx, "conflict", conflict);
+            }
+            Err(error) => return refuse(tx, "skipped", &Refusal::Io(error).to_string()),
+        };
+        if let Some(expected_hash) = undo_hash {
+            match hash_file(&source) {
+                Ok(actual) if actual == expected_hash => {}
+                Ok(_) => return refuse(tx, "conflict", conflict),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return refuse(tx, "conflict", conflict);
+                }
+                Err(error) => return refuse(tx, "skipped", &Refusal::Io(error).to_string()),
+            }
+        }
+
+        let (prepared, copy) = match prepare_copy(&source, &temp, &new) {
+            Ok(prepared) => prepared,
+            Err(refusal) => return refuse(tx, "skipped", &refusal.to_string()),
+        };
+        if undo_hash.is_some_and(|hash| hash != prepared.hash_before) {
+            remove_retag_temp(&temp)?;
+            return refuse(tx, "conflict", conflict);
+        }
+        // Replacement is allowed only after SQLite has committed the two hashes.
+        let save = (|| -> LibraryResult<()> {
+            tx.execute(
+                "UPDATE retag_files SET original_tags = ?3, hash_before = ?4, hash_after = ?5
+                 WHERE operation_id = ?1 AND path = ?2",
+                params![
+                    operation,
+                    path,
+                    encode_tags(&prepared.original)?,
+                    prepared.hash_before,
+                    prepared.hash_after
+                ],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })();
+        if let Err(error) = save {
+            if let Err(cleanup) = remove_retag_temp(&temp) {
+                tracing::warn!(path = %temp.display(), %cleanup, "Could not remove retag copy");
+            }
+            return Err(error);
+        }
+        Ok(Some(Staged {
+            operation,
+            path: path.to_owned(),
+            source,
+            temp,
+            before,
+            copy,
+            hash_after: prepared.hash_after,
+        }))
+    }
+
+    pub fn commit_retag(&mut self, staged: Staged) -> LibraryResult<()> {
+        self.resolve_retag(staged, None)
+    }
+
+    pub fn skip_retag(&mut self, staged: Staged, reason: &str) -> LibraryResult<()> {
+        self.resolve_retag(staged, Some(reason))
+    }
+
+    fn resolve_retag(&mut self, staged: Staged, reason: Option<&str>) -> LibraryResult<()> {
+        if self.root.canonicalize()?.join(&staged.path) != staged.source {
+            return Err(Error::Retag(
+                "staged file belongs to another music root".into(),
+            ));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.query_row(
+            "SELECT 1 FROM retag_files f JOIN retag_operations o ON o.id = f.operation_id
+             WHERE o.id = ?1 AND f.path = ?2 AND f.hash_after = ?3
+                 AND o.status = 'running' AND f.status = 'pending'",
+            params![staged.operation, staged.path, staged.hash_after],
+            |_| Ok(()),
+        )?;
+        let reason = match reason {
+            Some(reason) => Some(reason.to_owned()),
+            None if !unchanged(&staged.temp, &staged.copy) => {
+                Some("verified copy changed before replacement".into())
+            }
+            None if !unchanged(&staged.source, &staged.before) => {
+                Some("changed before replacement".into())
+            }
+            None => match fs::rename(&staged.temp, &staged.source) {
+                Ok(()) => {
+                    sync_retag_parent(&staged.source)?;
+                    None
+                }
+                Err(error) => Some(error.to_string()),
+            },
+        };
+        if reason.is_some() {
+            remove_retag_temp(&staged.temp)?;
+        }
+        let status = if reason.is_some() {
+            "skipped"
+        } else {
+            "written"
+        };
+        set_retag_result(
+            &tx,
+            staged.operation,
+            &staged.path,
+            status,
+            reason.as_deref(),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn finish_retag(&mut self, operation: i64) -> LibraryResult<()> {
+        if self.conn.execute(
+            "UPDATE retag_operations SET status = 'done' WHERE id = ?1
+                 AND NOT EXISTS (SELECT 1 FROM retag_files
+                                 WHERE operation_id = ?1 AND status = 'pending')",
+            [operation],
+        )? == 0
+        {
+            return Err(Error::Retag(
+                "retag operation is missing or has pending files".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn undo_retag(&mut self, operation: i64) -> LibraryResult<i64> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let status: String = tx.query_row(
+            "SELECT status FROM retag_operations WHERE id = ?1",
+            [operation],
+            |row| row.get(0),
+        )?;
+        if status == "running" {
+            return Err(Error::Retag("cannot undo a running operation".into()));
+        }
+        tx.execute(
+            "INSERT INTO retag_operations (created_at, status, release_mbid, label, undo_of)
+             SELECT unixepoch(), 'running', release_mbid, label, id
+             FROM retag_operations WHERE id = ?1",
+            [operation],
+        )?;
+        let undo = tx.last_insert_rowid();
+        let files = {
+            let mut query = tx.prepare(
+                "SELECT f.path, f.original_tags, f.hash_after
+                 FROM retag_files f WHERE f.operation_id = ?1 AND f.status = 'written'
+                     AND NOT EXISTS (
+                         SELECT 1 FROM retag_operations o
+                         JOIN retag_files u ON u.operation_id = o.id
+                         WHERE o.undo_of = ?1 AND u.path = f.path AND u.status = 'written'
+                     )
+                 ORDER BY f.rowid",
+            )?;
+            query
+                .query_map([operation], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, [u8; 32]>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if files.is_empty() {
+            return Err(Error::Retag("nothing to undo".into()));
+        }
+        for (path, tags, hash) in files {
+            decode_tags(&tags)?;
+            tx.execute(
+                "INSERT INTO retag_files (operation_id, path, new_tags, hash_before, status)
+                 VALUES (?1, ?2, ?3, ?4, 'pending')",
+                params![undo, path, tags, hash],
+            )?;
+        }
+        tx.commit()?;
+        Ok(undo)
+    }
+
+    pub fn recover_retags(&mut self) -> LibraryResult<()> {
+        let root = match self.root.canonicalize() {
+            Ok(root) if root.is_dir() => root,
+            Ok(_) => return Ok(()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut query = tx.prepare(
+                "SELECT operation_id, path, hash_before, hash_after, position
+                 FROM (
+                    SELECT f.*, row_number() OVER (PARTITION BY operation_id ORDER BY f.rowid) - 1
+                                AS position
+                    FROM retag_files f JOIN retag_operations o ON o.id = f.operation_id
+                    WHERE o.status = 'running'
+                 ) WHERE status = 'pending'",
+            )?;
+            let mut rows = query.query([])?;
+            // Read the positions before changing statuses in the same table.
+            let mut pending = Vec::new();
+            while let Some(row) = rows.next()? {
+                pending.push((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<[u8; 32]>>(2)?,
+                    row.get::<_, Option<[u8; 32]>>(3)?,
+                    row.get::<_, i64>(4)?,
+                ));
+            }
+            for (operation, path, before, after, position) in pending {
+                validate_retag_path(&path)?;
+                let source = root.join(&path);
+                let temp = retag_temp(&source, operation, position);
+                let resolve = || -> io::Result<_> {
+                    let actual = if after.is_some() {
+                        match recovery_hash(&source) {
+                            Ok(hash) => hash,
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                            Err(error) => return Err(error),
+                        }
+                    } else {
+                        None
+                    };
+                    let result = if after.is_some() && actual == after {
+                        sync_retag_parent(&source)?;
+                        ("written", None)
+                    } else if after.is_none() || (before.is_some() && actual == before) {
+                        ("skipped", Some("interrupted"))
+                    } else {
+                        ("conflict", Some("changed during interruption"))
+                    };
+                    remove_retag_temp(&temp)?;
+                    Ok(result)
+                };
+                match resolve() {
+                    Ok((status, reason)) => {
+                        set_retag_result(&tx, operation, &path, status, reason)?
+                    }
+                    Err(error) => tracing::warn!(path, %error, "Could not recover retag file"),
+                }
+            }
+        }
+        tx.execute(
+            "UPDATE retag_operations AS o SET status = 'done' WHERE status = 'running'
+                 AND NOT EXISTS (SELECT 1 FROM retag_files
+                                 WHERE operation_id = o.id AND status = 'pending')",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn retag_changes(&self, limit: usize) -> LibraryResult<Vec<RetagChange>> {
+        let mut query = self.conn.prepare(
+            "SELECT o.id, o.created_at, o.status, o.release_mbid, o.label, o.undo_of,
+                    count(*) FILTER (WHERE f.status = 'pending'),
+                    count(*) FILTER (WHERE f.status = 'written'),
+                    count(*) FILTER (WHERE f.status = 'skipped'),
+                    count(*) FILTER (WHERE f.status = 'conflict'),
+                    o.status = 'done' AND max(CASE WHEN f.status = 'written'
+                        AND NOT EXISTS (
+                            SELECT 1 FROM retag_operations undo
+                            JOIN retag_files u ON u.operation_id = undo.id
+                            WHERE undo.undo_of = o.id AND u.path = f.path AND u.status = 'written'
+                        ) THEN 1 ELSE 0 END)
+             FROM retag_operations o LEFT JOIN retag_files f ON f.operation_id = o.id
+             GROUP BY o.id ORDER BY o.id DESC LIMIT ?1",
+        )?;
+        let rows = query.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
+            Ok(RetagChange {
+                id: row.get(0)?,
+                created_at: row.get(1)?,
+                status: row.get(2)?,
+                release_mbid: row.get(3)?,
+                label: row.get(4)?,
+                undo_of: row.get(5)?,
+                pending: row.get::<_, i64>(6)? as usize,
+                written: row.get::<_, i64>(7)? as usize,
+                skipped: row.get::<_, i64>(8)? as usize,
+                conflict: row.get::<_, i64>(9)? as usize,
+                can_undo: row.get(10)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn retag_files(&self, operation: i64) -> LibraryResult<Vec<RetagFile>> {
+        let mut query = self.conn.prepare(
+            "SELECT path, original_tags, new_tags, hash_before, hash_after, status, reason
+             FROM retag_files WHERE operation_id = ?1 ORDER BY rowid",
+        )?;
+        let mut rows = query.query([operation])?;
+        let mut files = Vec::new();
+        while let Some(row) = rows.next()? {
+            files.push(RetagFile {
+                path: row.get(0)?,
+                original_tags: row
+                    .get::<_, Option<String>>(1)?
+                    .as_deref()
+                    .map(decode_tags)
+                    .transpose()?,
+                new_tags: decode_tags(&row.get::<_, String>(2)?)?,
+                hash_before: row.get(3)?,
+                hash_after: row.get(4)?,
+                status: row.get(5)?,
+                reason: row.get(6)?,
+            });
+        }
+        Ok(files)
+    }
+}
+
+fn encode_tags(values: &Values) -> LibraryResult<String> {
+    let named: BTreeMap<_, _> = values
+        .iter()
+        .map(|(field, texts)| (Field::NAMES[*field as usize].0, texts))
+        .collect();
+    Ok(serde_json::to_string(&named)?)
+}
+
+fn decode_tags(json: &str) -> LibraryResult<Values> {
+    let named = serde_json::from_str::<BTreeMap<String, Vec<String>>>(json)?;
+    named
+        .into_iter()
+        .map(|(name, texts)| {
+            Field::NAMES
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, field)| (*field, texts))
+                .ok_or_else(|| Error::Retag(format!("unknown retag field: {name}")))
+        })
+        .collect()
+}
+
+fn validate_retag_path(path: &str) -> LibraryResult<()> {
+    let parts: Option<Vec<_>> = Path::new(path)
+        .components()
+        .map(|part| match part {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect();
+    if path.is_empty()
+        || path.contains('\0')
+        || !parts.is_some_and(|parts| {
+            parts.join("/") == path
+                && !parts
+                    .last()
+                    .is_some_and(|name| name.starts_with(".mcat-tag-") && name.ends_with(".tmp"))
+        })
+    {
+        return Err(Error::Retag(format!("invalid retag path: {path}")));
+    }
+    Ok(())
+}
+
+fn retag_temp(source: &Path, operation: i64, position: i64) -> PathBuf {
+    source.with_file_name(format!(".mcat-tag-{operation}-{position}.tmp"))
+}
+
+fn remove_retag_temp(temp: &Path) -> io::Result<()> {
+    match temp.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() && temp.canonicalize()? == temp => {
+            fs::remove_file(temp)?;
+            sync_retag_parent(temp)
+        }
+        Ok(_) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn recovery_hash(source: &Path) -> io::Result<Option<[u8; 32]>> {
+    if !source.symlink_metadata()?.is_file() || source.canonicalize()? != source {
+        return Ok(None);
+    }
+    hash_file(source).map(Some)
+}
+
+fn sync_retag_parent(source: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(source.parent().expect("absolute file path"))?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = source;
+    Ok(())
+}
+
+fn set_retag_result(
+    conn: &Connection,
+    operation: i64,
+    path: &str,
+    status: &str,
+    reason: Option<&str>,
+) -> LibraryResult<()> {
+    conn.execute(
+        "UPDATE retag_files SET status = ?3, reason = ?4 WHERE operation_id = ?1 AND path = ?2",
+        params![operation, path, status, reason],
+    )?;
+    if status == "written" {
+        conn.execute(
+            "UPDATE tracks SET mtime = ?2 WHERE path = ?1",
+            params![path, i64::MIN],
+        )?;
+    }
+    Ok(())
 }
 
 fn blank_values() -> Values {
@@ -1356,7 +1935,7 @@ fn mp4_layout(
                             record(layout, identity, Sha256::digest(total).into());
                         }
                     } else {
-                        record(layout, identity, range_hash(file, child.body, child.end)?);
+                        record(layout, identity, mp4_item_hash(file, &child)?);
                     }
                 }
             }
@@ -1371,7 +1950,8 @@ fn mp4_layout(
             _ if matches!(&atom.code, b"free" | b"skip")
                 && mp4_padding(
                     file,
-                    atom,
+                    atom.body,
+                    atom.end,
                     key.starts_with("/moov/udta/meta/") && &atom.code == b"free",
                 )? => {}
             _ => {
@@ -1385,16 +1965,17 @@ fn mp4_layout(
 
 fn mp4_padding(
     file: &mut BufReader<File>,
-    atom: &Mp4Box,
+    start: u64,
+    end: u64,
     allow_lofty_padding: bool,
 ) -> Result<bool, Refusal> {
     use io::BufRead;
 
-    let size = atom.end - atom.body;
+    let size = end - start;
     if size == 0 {
         return Ok(true);
     }
-    file.seek(SeekFrom::Start(atom.body))?;
+    file.seek(SeekFrom::Start(start))?;
     let [fill] = read_array(file)?;
     // Lofty fills the space left by a shrinking ilst with 0x01.
     if fill != 0 && !(allow_lofty_padding && fill == 1) {
@@ -1412,6 +1993,54 @@ fn mp4_padding(
         let count = bytes.len();
         reader.consume(count);
     }
+}
+
+fn mp4_item_hash(file: &mut BufReader<File>, atom: &Mp4Box) -> Result<[u8; 32], Refusal> {
+    let mut hash = Sha256::new();
+    let children = match boxes(file, atom.body, atom.end) {
+        Ok(children) => children,
+        Err(Refusal::Unreadable) => {
+            hash.update([0]);
+            hash.update(range_hash(file, atom.body, atom.end)?);
+            return Ok(hash.finalize().into());
+        }
+        Err(error) => return Err(error),
+    };
+    hash.update([1]);
+    let mut start = atom.body;
+    for child in children {
+        file.seek(SeekFrom::Start(child.body))?;
+        let digest = if &child.code == b"data"
+            && child.end - child.body > 8
+            && u32::from_be_bytes(read_array(file)?) == 21
+            && mp4_padding(file, child.body + 8, child.end, false)?
+        {
+            // Lofty rewrites signed integers with its own width.
+            file.seek(SeekFrom::Start(start))?;
+            let size = u32::from_be_bytes(read_array(file)?);
+            let mut data = Sha256::new();
+            data.update(
+                match size {
+                    0 | 1 => size,
+                    _ => 17,
+                }
+                .to_be_bytes(),
+            );
+            data.update(b"data");
+            if size == 1 {
+                data.update(25u64.to_be_bytes());
+            }
+            file.seek(SeekFrom::Start(child.body))?;
+            data.update(read_array::<8>(file)?);
+            data.update([0]);
+            data.finalize().into()
+        } else {
+            range_hash(file, start, child.end)?
+        };
+        hash.update(digest);
+        start = child.end;
+    }
+    Ok(hash.finalize().into())
 }
 
 fn empty_mp4_item(file: &mut BufReader<File>, atom: &Mp4Box) -> Result<bool, Refusal> {
@@ -1598,6 +2227,501 @@ mod tests {
         assert_eq!(fs::read(&temp).unwrap(), edited);
         assert_eq!(fs::read(&source).unwrap(), bytes);
         edited
+    }
+
+    fn open_journal(dir: &tempfile::TempDir) -> (Library, PathBuf) {
+        let root = dir.path().join("music");
+        fs::create_dir_all(&root).unwrap();
+        let db = Library::open(&dir.path().join("library.db"), &root).unwrap();
+        (db, root)
+    }
+
+    fn create_titles(db: &mut Library, paths: &[&str]) -> i64 {
+        let files = paths
+            .iter()
+            .map(|&path| {
+                (
+                    path.to_owned(),
+                    [(Field::Title, list(&["New title"]))].into(),
+                )
+            })
+            .collect::<Vec<_>>();
+        db.create_retag("release-id", "Artist - Album", &files)
+            .unwrap()
+    }
+
+    fn write_retag(db: &mut Library, operation: i64, path: &str) {
+        let staged = db.stage_retag(operation, path, None).unwrap().unwrap();
+        db.commit_retag(staged).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retag_journal_works_through_a_linked_music_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, root) = open_journal(&dir);
+        fs::write(root.join("song.flac"), FIXTURES[0].1).unwrap();
+        let link = dir.path().join("linked");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let mut db = Library::open(&dir.path().join("library.db"), &link).unwrap();
+
+        let write = create_titles(&mut db, &["song.flac"]);
+        write_retag(&mut db, write, "song.flac");
+        db.finish_retag(write).unwrap();
+        let undo = db.undo_retag(write).unwrap();
+        let staged = db.stage_retag(undo, "song.flac", None).unwrap().unwrap();
+        fs::rename(&staged.temp, &staged.source).unwrap();
+        db.recover_retags().unwrap();
+        assert_eq!(db.retag_files(undo).unwrap()[0].status, "written");
+    }
+
+    #[test]
+    fn retag_journal_recovers_at_each_write_and_undo_boundary() {
+        for undoing in [false, true] {
+            for phase in ["created", "staged", "renamed"] {
+                let dir = tempfile::tempdir().unwrap();
+                let (mut db, root) = open_journal(&dir);
+                let path = "song.flac";
+                let song = root.join(path);
+                fs::write(&song, FIXTURES[0].1).unwrap();
+                db.update().unwrap();
+                let original = read_values(&song).unwrap()[&Field::Title].clone();
+                let write = create_titles(&mut db, &[path]);
+                let op = if undoing {
+                    write_retag(&mut db, write, path);
+                    db.finish_retag(write).unwrap();
+                    db.update().unwrap();
+                    db.undo_retag(write).unwrap()
+                } else {
+                    write
+                };
+                assert!(db.undo_retag(op).is_err());
+                assert!(db.finish_retag(op).is_err());
+                let temp = retag_temp(&song, op, 0);
+                let neighbor = root.join(format!(".mcat-tag-{op}-00.tmp"));
+                fs::write(&neighbor, b"unrelated").unwrap();
+                let before = hash_file(&song).unwrap();
+                if phase != "created" {
+                    let staged = db.stage_retag(op, path, None).unwrap().unwrap();
+                    assert_eq!(staged.temp, temp);
+                    let row = db.retag_files(op).unwrap().pop().unwrap();
+                    assert_eq!(row.hash_before, Some(before));
+                    assert_eq!(row.hash_after, Some(hash_file(&temp).unwrap()));
+                    assert!(row.original_tags.is_some());
+                    assert_eq!(db.update().unwrap().added, 0);
+                    if phase == "renamed" {
+                        fs::rename(&temp, &song).unwrap();
+                    }
+                } else {
+                    // A crash during preparation can leave a copy before either hash is saved.
+                    fs::write(&temp, FIXTURES[0].1).unwrap();
+                    assert_eq!(db.update().unwrap().added, 0);
+                }
+                let actual = hash_file(&song).unwrap();
+                drop(db);
+                let (mut db, _) = open_journal(&dir);
+                db.recover_retags().unwrap();
+                db.recover_retags().unwrap();
+                let row = db.retag_files(op).unwrap().pop().unwrap();
+                let change = &db.retag_changes(1).unwrap()[0];
+                assert_eq!(change.id, op);
+                assert_eq!(change.undo_of, undoing.then_some(write));
+                assert_eq!(change.status, "done");
+                assert_eq!((change.pending, change.conflict), (0, 0));
+                if phase == "renamed" {
+                    assert_eq!(row.status, "written");
+                    assert_eq!(row.hash_after, Some(actual));
+                    assert_ne!(before, actual);
+                    assert_eq!(
+                        (change.written, change.skipped, change.can_undo),
+                        (1, 0, true)
+                    );
+                    assert_eq!(db.track_by_path(path).unwrap().unwrap().mtime, i64::MIN);
+                    assert_eq!(db.update().unwrap().updated, 1);
+                    let expected = if undoing {
+                        original
+                    } else {
+                        list(&["New title"])
+                    };
+                    assert_eq!(read_values(&song).unwrap()[&Field::Title], expected);
+                } else {
+                    assert_eq!(row.status, "skipped");
+                    assert_eq!(row.reason.as_deref(), Some("interrupted"));
+                    assert_eq!(before, actual);
+                    assert_eq!(
+                        (change.written, change.skipped, change.can_undo),
+                        (0, 1, false)
+                    );
+                }
+                assert_eq!(hash_file(&song).unwrap(), actual);
+                assert!(!temp.exists());
+                assert_eq!(fs::read(&neighbor).unwrap(), b"unrelated");
+            }
+        }
+    }
+
+    #[test]
+    fn retag_journal_updates_tracks_within_the_same_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut db, root) = open_journal(&dir);
+        let path = "song.flac";
+        let song = root.join(path);
+        fs::write(&song, FIXTURES[0].1).unwrap();
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let set_time = || {
+            File::options()
+                .write(true)
+                .open(&song)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(time))
+                .unwrap();
+        };
+        set_time();
+        db.update().unwrap();
+        let original = db.track_by_path(path).unwrap().unwrap();
+        let write = create_titles(&mut db, &[path]);
+        write_retag(&mut db, write, path);
+        db.finish_retag(write).unwrap();
+        set_time();
+        assert_eq!(db.update().unwrap().updated, 1);
+        let edited = db.track_by_path(path).unwrap().unwrap();
+        assert_eq!(edited.mtime, original.mtime);
+        assert_eq!(edited.title.as_deref(), Some("New title"));
+
+        let undo = db.undo_retag(write).unwrap();
+        write_retag(&mut db, undo, path);
+        db.finish_retag(undo).unwrap();
+        set_time();
+        assert_eq!(db.update().unwrap().updated, 1);
+        assert_eq!(db.track_by_path(path).unwrap().unwrap(), original);
+        assert_eq!(db.retag_files(write).unwrap()[0].status, "written");
+        assert_eq!(db.retag_files(undo).unwrap()[0].status, "written");
+    }
+
+    #[test]
+    fn retag_journal_skips_refusals_and_retries_partial_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut db, root) = open_journal(&dir);
+        let (first, unsupported, last) = ("a.flac", "b.wav", "c.flac");
+        let wav = include_bytes!("../tests/data/unsupported.wav");
+        fs::write(root.join(first), FIXTURES[0].1).unwrap();
+        fs::write(root.join(unsupported), wav).unwrap();
+        fs::write(root.join(last), FIXTURES[0].1).unwrap();
+        let write = create_titles(&mut db, &[first, unsupported, last]);
+        write_retag(&mut db, write, first);
+        assert!(db.stage_retag(write, unsupported, None).unwrap().is_none());
+        write_retag(&mut db, write, last);
+        db.finish_retag(write).unwrap();
+        assert_eq!(fs::read(root.join(unsupported)).unwrap(), wav);
+        let rows = db.retag_files(write).unwrap();
+        assert_eq!(rows[1].reason.as_deref(), Some("Unsupported audio format"));
+
+        let edited = fs::read(root.join(last)).unwrap();
+        fs::write(root.join(last), FIXTURES[0].1).unwrap();
+        let undo = db.undo_retag(write).unwrap();
+        write_retag(&mut db, undo, first);
+        assert!(db.stage_retag(undo, last, None).unwrap().is_none());
+        db.finish_retag(undo).unwrap();
+        let rows = db.retag_files(undo).unwrap();
+        assert_eq!(rows[1].status, "conflict");
+        assert_eq!(
+            rows[1].reason.as_deref(),
+            Some("changed since it was written")
+        );
+        assert_eq!(fs::read(root.join(last)).unwrap(), FIXTURES[0].1);
+
+        fs::write(root.join(last), edited).unwrap();
+        let retry = db.undo_retag(write).unwrap();
+        let rows = db.retag_files(retry).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, last);
+        let staged = db.stage_retag(retry, last, None).unwrap().unwrap();
+        let temp = staged.temp.clone();
+        db.skip_retag(staged, "playing").unwrap();
+        assert!(!temp.exists());
+        db.finish_retag(retry).unwrap();
+        let retry = db.undo_retag(write).unwrap();
+        write_retag(&mut db, retry, last);
+        db.finish_retag(retry).unwrap();
+        assert_eq!(
+            db.undo_retag(write).unwrap_err().to_string(),
+            "nothing to undo"
+        );
+        let changes = db.retag_changes(10).unwrap();
+        assert_eq!(changes[0].id, retry);
+        assert!(!changes.last().unwrap().can_undo);
+        let redo = db.undo_retag(undo).unwrap();
+        write_retag(&mut db, redo, first);
+        db.finish_retag(redo).unwrap();
+        assert_eq!(
+            read_values(&root.join(first)).unwrap()[&Field::Title],
+            list(&["New title"])
+        );
+    }
+
+    #[test]
+    fn retag_journal_detects_external_changes_and_stage_database_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut db, root) = open_journal(&dir);
+        let path = "song.flac";
+        let song = root.join(path);
+        fs::write(&song, FIXTURES[0].1).unwrap();
+        let write = create_titles(&mut db, &[path]);
+        let staged = db.stage_retag(write, path, None).unwrap().unwrap();
+        let temp = staged.temp.clone();
+        fs::write(&song, b"external edit").unwrap();
+        db.commit_retag(staged).unwrap();
+        db.finish_retag(write).unwrap();
+        assert!(!temp.exists());
+        assert_eq!(fs::read(&song).unwrap(), b"external edit");
+        let row = db.retag_files(write).unwrap().pop().unwrap();
+        assert_eq!(row.status, "skipped");
+
+        let before = file_metadata(&song).unwrap().unwrap();
+        fs::write(&song, FIXTURES[0].1).unwrap();
+        let write = create_titles(&mut db, &[path]);
+        assert!(
+            db.stage_retag(write, path, Some(&before))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            db.retag_files(write).unwrap()[0].reason.as_deref(),
+            Some("changed since the search"),
+        );
+
+        let write = create_titles(&mut db, &[path]);
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER reject_hash BEFORE UPDATE OF hash_after ON retag_files
+             BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END",
+            )
+            .unwrap();
+        assert!(db.stage_retag(write, path, None).is_err());
+        assert!(!retag_temp(&song, write, 0).exists());
+        assert_eq!(fs::read(&song).unwrap(), FIXTURES[0].1);
+        let row = db.retag_files(write).unwrap().pop().unwrap();
+        assert_eq!(row.status, "pending");
+        assert_eq!(row.hash_after, None);
+    }
+
+    #[test]
+    fn retag_journal_recovery_retries_unavailable_root_and_io_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut db, root) = open_journal(&dir);
+        let folder = root.join("album");
+        fs::create_dir(&folder).unwrap();
+        let paths = ["album/song.flac", "changed.flac", "missing.flac"];
+        for path in paths {
+            fs::write(root.join(path), FIXTURES[0].1).unwrap();
+        }
+        let write = create_titles(&mut db, &paths);
+        for path in paths {
+            db.stage_retag(write, path, None).unwrap().unwrap();
+        }
+        fs::write(root.join(paths[1]), b"external edit").unwrap();
+        fs::remove_file(root.join(paths[2])).unwrap();
+        drop(db);
+        let db_path = dir.path().join("library.db");
+        let moved = dir.path().join("moved");
+        fs::rename(&root, &moved).unwrap();
+        let mut db = Library::open(&db_path, &root).unwrap();
+        db.recover_retags().unwrap();
+        fs::write(&root, b"not a directory").unwrap();
+        db.recover_retags().unwrap();
+        assert_eq!(db.retag_changes(1).unwrap()[0].pending, 3);
+        fs::remove_file(&root).unwrap();
+        fs::rename(&moved, &root).unwrap();
+
+        // A non-directory ancestor makes opening the file fail with an I/O error.
+        fs::rename(&folder, &moved).unwrap();
+        fs::write(&folder, b"not a directory").unwrap();
+        db.recover_retags().unwrap();
+        let rows = db.retag_files(write).unwrap();
+        assert_eq!(rows[0].status, "pending");
+        assert_eq!(rows[1].status, "conflict");
+        assert_eq!(rows[2].status, "conflict");
+        assert_eq!(db.retag_changes(1).unwrap()[0].status, "running");
+        assert_eq!(fs::read(root.join(paths[1])).unwrap(), b"external edit");
+        assert!(!root.join(paths[2]).exists());
+
+        fs::remove_file(&folder).unwrap();
+        fs::rename(&moved, &folder).unwrap();
+        db.recover_retags().unwrap();
+        assert_eq!(db.retag_changes(1).unwrap()[0].status, "done");
+        assert_eq!(db.retag_files(write).unwrap()[0].status, "skipped");
+        assert!(!retag_temp(&root.join(paths[0]), write, 0).exists());
+    }
+
+    #[test]
+    fn retag_journal_recovers_a_failed_database_update_after_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut db, root) = open_journal(&dir);
+        let path = "song.flac";
+        let song = root.join(path);
+        fs::write(&song, FIXTURES[0].1).unwrap();
+        db.update().unwrap();
+        let write = create_titles(&mut db, &[path]);
+        let staged = db.stage_retag(write, path, None).unwrap().unwrap();
+        db.conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_mtime BEFORE UPDATE OF mtime ON tracks
+                 BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END",
+            )
+            .unwrap();
+        assert!(db.commit_retag(staged).is_err());
+        assert_eq!(db.retag_files(write).unwrap()[0].status, "pending");
+        assert_eq!(
+            read_values(&song).unwrap()[&Field::Title],
+            list(&["New title"]),
+        );
+        drop(db);
+
+        let (mut db, _) = open_journal(&dir);
+        db.recover_retags().unwrap();
+        assert_eq!(db.retag_files(write).unwrap()[0].status, "written");
+        assert_eq!(db.track_by_path(path).unwrap().unwrap().mtime, i64::MIN);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retag_journal_recovery_leaves_nonregular_temps_and_symlinked_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut db, root) = open_journal(&dir);
+        let paths = ["a.flac", "b.flac", "alias/c.flac"];
+        let operation = create_titles(&mut db, &paths);
+        let external = dir.path().join("external");
+        fs::create_dir(&external).unwrap();
+        fs::write(external.join("data"), b"keep").unwrap();
+        let link = retag_temp(&root.join(paths[0]), operation, 0);
+        std::os::unix::fs::symlink(external.join("data"), &link).unwrap();
+        let directory = retag_temp(&root.join(paths[1]), operation, 1);
+        fs::create_dir(&directory).unwrap();
+        std::os::unix::fs::symlink(&external, root.join("alias")).unwrap();
+        let external_temp = retag_temp(&external.join("c.flac"), operation, 2);
+        fs::write(&external_temp, b"also keep").unwrap();
+
+        db.recover_retags().unwrap();
+        assert_eq!(db.retag_changes(1).unwrap()[0].skipped, 3);
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        assert!(directory.is_dir());
+        assert_eq!(fs::read(external.join("data")).unwrap(), b"keep");
+        assert_eq!(fs::read(external_temp).unwrap(), b"also keep");
+    }
+
+    #[test]
+    fn retag_journal_rejects_invalid_paths_and_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut db, _) = open_journal(&dir);
+        assert!(db.create_retag("", "", &[]).is_err());
+        for path in [
+            "",
+            "/music",
+            "../song.flac",
+            "./song.flac",
+            "a/./b",
+            "a//b",
+            "a/",
+        ] {
+            let files = [
+                ("valid.flac".to_owned(), Values::new()),
+                (path.to_owned(), Values::new()),
+            ];
+            assert!(db.create_retag("", "", &files).is_err(), "{path:?}");
+            assert!(db.retag_changes(10).unwrap().is_empty());
+        }
+        let path = "song.flac";
+        let values = [
+            (Field::Title, list(&["a", "b"])),
+            (Field::AlbumArtist, vec![]),
+        ]
+        .into();
+        let operation = db
+            .create_retag("", "", &[(path.to_owned(), values)])
+            .unwrap();
+        let json: String = db
+            .conn
+            .query_row(
+                "SELECT new_tags FROM retag_files WHERE operation_id = ?1",
+                [operation],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(json, r#"{"album_artist":[],"title":["a","b"]}"#);
+        for json in ["{", r#"{"unknown":[]}"#, r#"{"title":"not a list"}"#] {
+            db.conn
+                .execute(
+                    "UPDATE retag_files SET new_tags = ?1 WHERE operation_id = ?2",
+                    params![json, operation],
+                )
+                .unwrap();
+            assert!(db.retag_files(operation).is_err());
+            assert!(db.stage_retag(operation, path, None).is_err());
+        }
+        db.conn.execute(
+            "UPDATE retag_files SET new_tags = '{}', original_tags = 'invalid' WHERE operation_id = ?1",
+            [operation],
+        ).unwrap();
+        assert!(db.retag_files(operation).is_err());
+    }
+
+    #[test]
+    fn retag_mp4_signed_zero_width() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let temp = dir.path().join("new.tmp");
+        let fixture = FIXTURES[3].1;
+        let offset = |code: &[u8]| fixture.windows(4).position(|bytes| bytes == code).unwrap() - 4;
+        let encoder = offset(b"\xa9too");
+        let free = offset(b"free");
+        let make_fixture = |value: &[u8]| {
+            let mut bytes = fixture.to_vec();
+            let atom_size = 24 + value.len() as u32;
+            let old_size = u32::from_be_bytes(bytes[encoder..encoder + 4].try_into().unwrap());
+            let removed = old_size - atom_size;
+            for code in [b"moov", b"udta", b"meta", b"ilst", b"free"] {
+                let start = offset(code);
+                let size = u32::from_be_bytes(bytes[start..start + 4].try_into().unwrap());
+                let size = if code == b"free" {
+                    size + removed
+                } else {
+                    size - removed
+                };
+                bytes[start..start + 4].copy_from_slice(&size.to_be_bytes());
+            }
+            // Transfer the encoder atom's unused space to the adjacent free box.
+            bytes.splice(free + 8..free + 8, vec![0; removed as usize]);
+            let atom = [
+                &atom_size.to_be_bytes(),
+                &b"tmpo"[..],
+                &(atom_size - 8).to_be_bytes(),
+                &b"data"[..],
+                &21u32.to_be_bytes(),
+                &[0; 4],
+                value,
+            ]
+            .concat();
+            bytes.splice(encoder..encoder + old_size as usize, atom);
+            bytes
+        };
+        let tempo_width = |bytes: &[u8]| {
+            let start = bytes.windows(4).position(|part| part == b"tmpo").unwrap() - 4;
+            u32::from_be_bytes(bytes[start..start + 4].try_into().unwrap()) - 24
+        };
+        let original = make_fixture(&[0, 0]);
+        fs::write(&source, &original).unwrap();
+        fs::write(&temp, make_fixture(&[0, 1])).unwrap();
+        let new = [(Field::Title, list(&["Title"]))].into();
+        let zero = mp4_snapshot(&source, &new).unwrap();
+        assert!(zero != mp4_snapshot(&temp, &new).unwrap());
+        fs::write(&source, make_fixture(&[1])).unwrap();
+        assert!(mp4_snapshot(&source, &new).unwrap() != mp4_snapshot(&temp, &new).unwrap());
+        fs::remove_file(&temp).unwrap();
+
+        fs::write(&source, &original).unwrap();
+        prepare(&source, &temp, &new).unwrap();
+        assert_eq!(tempo_width(&original), 2);
+        assert_eq!(tempo_width(&fs::read(&temp).unwrap()), 4);
     }
 
     #[test]

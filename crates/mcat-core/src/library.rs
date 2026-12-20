@@ -33,6 +33,10 @@ pub enum Error {
     InvalidRoot(PathBuf),
     #[error("unknown MPD tag: {0}")]
     UnknownTag(String),
+    #[error("{0}")]
+    Retag(String),
+    #[error(transparent)]
+    RetagJson(#[from] serde_json::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -54,8 +58,8 @@ pub struct Track {
 }
 
 pub struct Library {
-    conn: Connection,
-    root: PathBuf,
+    pub(crate) conn: Connection,
+    pub(crate) root: PathBuf,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -147,6 +151,8 @@ impl Library {
         }
         let conn = Connection::open(db_path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // The journal must survive a power loss once replacement is allowed.
+        conn.pragma_update(None, "synchronous", "FULL")?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS tracks (
                 id INTEGER PRIMARY KEY,
@@ -161,6 +167,25 @@ impl Library {
                 track_no INTEGER,
                 disc_no INTEGER,
                 duration_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS retag_operations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at INTEGER NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('running', 'done')),
+                release_mbid TEXT NOT NULL,
+                label TEXT NOT NULL,
+                undo_of INTEGER REFERENCES retag_operations(id)
+            );
+            CREATE TABLE IF NOT EXISTS retag_files (
+                operation_id INTEGER NOT NULL REFERENCES retag_operations(id),
+                path TEXT NOT NULL,
+                original_tags TEXT,
+                new_tags TEXT NOT NULL,
+                hash_before BLOB,
+                hash_after BLOB,
+                status TEXT NOT NULL CHECK(status IN ('pending', 'written', 'skipped', 'conflict')),
+                reason TEXT,
+                PRIMARY KEY(operation_id, path)
             )",
         )?;
         // SQLite's built-in lower() only handles ASCII.
