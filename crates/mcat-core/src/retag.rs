@@ -773,7 +773,14 @@ impl Library {
                             return Ok(result);
                         }
                         Ok((false, _)) => "changed during interruption",
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        // Windows reports a file standing in for a folder as missing, where
+                        // Unix fails with NotADirectory: both are retried later.
+                        Err(error)
+                            if error.kind() == io::ErrorKind::NotFound
+                                && source.ancestors().skip(1).all(|dir| {
+                                    dir.metadata().map_or(true, |meta| meta.is_dir())
+                                }) =>
+                        {
                             MISSING_AFTER_INTERRUPTION
                         }
                         Err(error) => return Err(error),
@@ -2809,7 +2816,7 @@ mod tests {
                 let before = hash_file(&song).unwrap();
                 if phase != "created" {
                     let staged = db.stage_retag(op, path, None).unwrap().unwrap();
-                    assert_eq!(staged.temp, temp);
+                    assert_eq!(staged.temp, resolve_parent(&temp).unwrap());
                     let row = db.retag_files(op).unwrap().pop().unwrap();
                     assert_eq!(row.hash_before, Some(before));
                     assert_eq!(row.hash_after, Some(hash_file(&temp).unwrap()));
@@ -3092,7 +3099,9 @@ mod tests {
         let row = db.retag_files(write).unwrap().pop().unwrap();
         assert_eq!(row.status, "skipped");
 
-        let before = file_metadata(&song).unwrap().unwrap();
+        let before = file_metadata(&resolve_parent(&song).unwrap())
+            .unwrap()
+            .unwrap();
         fs::write(&song, FIXTURES[0].1).unwrap();
         let write = create_titles(&mut db, &[path]);
         assert!(
