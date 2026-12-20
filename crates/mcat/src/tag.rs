@@ -96,7 +96,8 @@ impl Args {
 
 fn path_to_uri(path: &str, music_directory: impl FnOnce() -> Result<PathBuf>) -> Result<String> {
     let path_on_disk = Path::new(path);
-    if !path_on_disk.try_exists()? {
+    // Windows reports an error, not a missing file, for library names it does not allow.
+    if !path_on_disk.exists() {
         return Ok(path.to_owned());
     }
     let path_on_disk = path_on_disk
