@@ -1,45 +1,90 @@
 use std::collections::BTreeMap;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, Local};
 
-use super::{Ack, Connection, State, ensure_done, escape_controls, number, value};
+use super::{Ack, Connection, State, confirmed, ensure_done, escape_controls, number, value};
 
 #[derive(clap::Args)]
 pub(super) struct Args {
-    #[arg(value_name = "PATH")]
-    path: String,
+    #[arg(value_name = "PATH", required_unless_present_any = ["undo", "changes"])]
+    path: Option<String>,
     /// Select songs with this album tag (empty for songs without an album)
-    #[arg(long, value_name = "ALBUM")]
+    #[arg(long, value_name = "ALBUM", requires = "path")]
     only: Option<String>,
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", requires = "path")]
     artist: Option<String>,
-    #[arg(long, value_name = "TITLE")]
+    #[arg(long, value_name = "TITLE", requires = "path")]
     album: Option<String>,
-    #[arg(long, value_name = "ID", conflicts_with_all = ["artist", "album"])]
+    #[arg(long, value_name = "ID", requires = "path", conflicts_with_all = ["artist", "album"])]
     release: Option<String>,
     /// Show the song changes for proposal N
-    #[arg(long, value_name = "N")]
+    #[arg(long, value_name = "N", requires = "path")]
     songs: Option<usize>,
+    /// Preview proposal N and ask before writing its tags
+    #[arg(long, value_name = "N", requires = "path", conflicts_with = "songs")]
+    apply: Option<usize>,
+    /// Preview change ID in reverse and ask before restoring its tags
+    #[arg(
+        long,
+        value_name = "ID",
+        conflicts_with_all = ["path", "changes", "only", "artist", "album", "release", "songs", "apply"]
+    )]
+    undo: Option<u64>,
+    /// List recent tag changes
+    #[arg(long, conflicts_with_all = ["path", "only", "artist", "album", "release", "songs", "apply"])]
+    changes: bool,
 }
 
 impl Args {
     pub(super) fn run(self) -> Result<bool> {
+        let mut connection = Connection::connect()?;
+        if self.apply.is_some() || self.undo.is_some() || self.changes {
+            ensure!(
+                connection
+                    .command("commands")?
+                    .iter()
+                    .any(|line| line == "command: mcat_tag_apply"),
+                "The daemon is too old to write tags. Update it."
+            );
+        }
+        let mut out = io::stdout().lock();
+        if self.changes {
+            print_history(&mut out, &connection.command("mcat_tag_changes")?)?;
+            return Ok(true);
+        }
+        if let Some(id) = self.undo {
+            let change = connection.command(&format!("mcat_tag_changes {id}"))?;
+            if number::<u8>(&change, "can_undo")? == 0 {
+                writeln!(out, "There is nothing left to undo.")?;
+                return Ok(true);
+            }
+            let count = print_undo(&mut out, &change)?;
+            return write_tags(
+                &mut connection,
+                &mut out,
+                &format!("mcat_tag_undo {id}"),
+                &format!("Put these tags back on {count} songs?"),
+                count > 0,
+            );
+        }
+        let path = self.path.as_deref().context("Missing tag path")?;
+        let proposal = self.songs.or(self.apply);
         let options = [
             ("only", self.only.as_deref()),
             ("artist", self.artist.as_deref()),
             ("album", self.album.as_deref()),
             ("release", self.release.as_deref()),
         ];
-        let mut connection = Connection::connect()?;
         // Check support before config, which older daemons deny even on a local connection.
         let latest = match connection.command("mcat_tag") {
             Ok(lines) => lines,
             Err(error) if error.downcast_ref::<Ack>().is_some_and(|ack| ack.code(50)) => Vec::new(),
             Err(error) => return Err(error),
         };
-        let uri = path_to_uri(&self.path, || {
+        let uri = path_to_uri(path, || {
             let config = connection.command("config")?;
             let directory = value(&config, "music_directory");
             ensure!(
@@ -49,10 +94,11 @@ impl Args {
             Ok(PathBuf::from(directory))
         })?;
         let quoted_uri = mpd_quote(&uri)?;
-        let result = if self.songs.is_some()
+        let result = if proposal.is_some()
             && options.iter().all(|(_, option)| option.is_none())
             && value(&latest, "state") == "done"
             && value(&latest, "uri") == uri
+            && !changed_since(&mut connection, number(&latest, "search")?)?
         {
             latest
         } else {
@@ -68,7 +114,7 @@ impl Args {
                     if error.downcast_ref::<Ack>().and_then(Ack::message)
                         == Some("several albums here: choose one with only")
                     {
-                        print_album_choices(&mut connection, &quoted_uri, &self.path)?;
+                        print_album_choices(&mut connection, &quoted_uri, path)?;
                         return Ok(false);
                     }
                     return Err(error);
@@ -76,17 +122,31 @@ impl Args {
             };
             wait(&mut connection, number(&started, "search")?)?
         };
-        let mut out = io::stdout().lock();
-        if let Some(proposal) = self.songs {
+        if let Some(proposal) = proposal {
             let id: u64 = number(&result, "search")?;
             let tracks = connection.command(&format!("mcat_tag_tracks {id} {proposal}"))?;
-            print_changes(&mut out, &tracks)?;
+            print_proposal(&mut out, &result, &tracks, proposal)?;
+            let preview = print_changes(&mut out, &tracks)?;
+            if self.apply.is_some() {
+                if preview.writable == 0 && preview.complete {
+                    writeln!(out, "Nothing to change.")?;
+                    return Ok(true);
+                }
+                return write_tags(
+                    &mut connection,
+                    &mut out,
+                    &format!("mcat_tag_apply {id} {proposal}"),
+                    &format!("Write these changes to {} songs?", preview.writable),
+                    preview.complete,
+                );
+            }
         } else {
             print_albums(&mut out, &result, self.release.as_deref())?;
             writeln!(
                 out,
-                "{} shows what would change.",
-                invocation(&self.path, "--songs N")
+                "{} shows what would change. {} previews and asks before writing.",
+                invocation(path, "--songs N"),
+                invocation(path, "--apply N")
             )?;
         }
         writeln!(out, "Nothing has been changed.")?;
@@ -219,6 +279,97 @@ fn wait(connection: &mut Connection, id: u64) -> Result<Vec<String>> {
     Ok(result)
 }
 
+/// A finished search no longer matches the files once tags have been written.
+fn changed_since(connection: &mut Connection, search: u64) -> Result<bool> {
+    match connection.command("mcat_tag_changes") {
+        Ok(lines) => written_since(&lines, search),
+        // Older daemons cannot write tags.
+        Err(error) if error.downcast_ref::<Ack>().is_some() => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn written_since(lines: &[String], search: u64) -> Result<bool> {
+    if lines.is_empty() {
+        return Ok(false);
+    }
+    // Search IDs are start times in nanoseconds; changes are dated to the second.
+    Ok(number::<u64>(lines, "created")? >= search / 1_000_000_000)
+}
+
+fn write_tags(
+    connection: &mut Connection,
+    out: &mut impl Write,
+    command: &str,
+    question: &str,
+    complete: bool,
+) -> Result<bool> {
+    let stdin = io::stdin();
+    if !confirm_write(out, stdin.lock(), stdin.is_terminal(), question, complete)? {
+        return Ok(true);
+    }
+    let id: u64 = number(&connection.command(command)?, "change")?;
+    print_write_report(out, &wait_for_write(connection, id)?)
+}
+
+fn confirm_write(
+    out: &mut impl Write,
+    mut input: impl BufRead,
+    terminal: bool,
+    question: &str,
+    complete: bool,
+) -> Result<bool> {
+    out.flush()?;
+    ensure!(
+        terminal,
+        "Run this from a terminal: it asks before it writes."
+    );
+    ensure!(
+        complete,
+        "The daemon did not provide a complete tag preview."
+    );
+    write!(out, "{question} [y/N] ")?;
+    out.flush()?;
+    let mut answer = String::new();
+    if input.read_line(&mut answer)? == 0 {
+        writeln!(out)?;
+    }
+    if !confirmed(&answer) {
+        writeln!(out, "Nothing has been changed.")?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn wait_for_write(connection: &mut Connection, id: u64) -> Result<Vec<String>> {
+    let command = format!("mcat_tag_changes {id}");
+    let terminal = io::stderr().is_terminal();
+    let mut change = connection.command(&command)?;
+    while value(&change, "state") == "running" {
+        if terminal {
+            let done: usize = number(&change, "done")?;
+            let total: usize = number(&change, "total")?;
+            eprint!("\rWriting tags… {done} of {total}\x1b[K");
+        }
+        let next = connection
+            .idle("mcat_tag", terminal)
+            .and_then(|()| connection.command(&command));
+        if terminal
+            && !next
+                .as_ref()
+                .is_ok_and(|lines| value(lines, "state") == "running")
+        {
+            eprint!("\r\x1b[K");
+        }
+        change = next?;
+    }
+    ensure!(
+        value(&change, "state") == "done",
+        "Unexpected tag change state in MPD reply"
+    );
+    Ok(change)
+}
+
 fn sections<'a>(mut lines: &'a [String], marker: &'a str) -> impl Iterator<Item = &'a [String]> {
     if let Some(start) = lines.iter().position(|line| line.starts_with(marker)) {
         lines = &lines[start..];
@@ -295,12 +446,7 @@ fn print_albums(out: &mut impl Write, lines: &[String], release: Option<&str>) -
             let tracks: usize = number(proposal, "tracks")?;
             let score = similarity(proposal)?;
             write!(out, "  {id}.")?;
-            for key in ["date", "country", "format"] {
-                let detail = value(proposal, key);
-                if !detail.is_empty() {
-                    write!(out, " {}", escape_controls(detail))?;
-                }
-            }
+            print_edition(out, proposal)?;
             writeln!(out, "  {tracks} tracks  {:.0}%", score.floor())?;
         }
     }
@@ -320,6 +466,52 @@ fn print_albums(out: &mut impl Write, lines: &[String], release: Option<&str>) -
     Ok(())
 }
 
+fn print_edition(out: &mut impl Write, proposal: &[String]) -> io::Result<()> {
+    for key in ["date", "country", "format"] {
+        let detail = value(proposal, key);
+        if !detail.is_empty() {
+            write!(out, " {}", escape_controls(detail))?;
+        }
+    }
+    Ok(())
+}
+
+fn print_proposal(
+    out: &mut impl Write,
+    search: &[String],
+    tracks: &[String],
+    index: usize,
+) -> Result<()> {
+    let marker = format!("proposal: {index}");
+    for album in sections(search, "album: ").skip(1) {
+        let Some(proposal) = sections(album, "proposal: ").find(|lines| lines[0] == marker) else {
+            continue;
+        };
+        // The album heading describes the best edition, which may be a different proposal.
+        let (artist, title, year) = match sections(tracks, "file: ").next() {
+            Some(song) => (
+                value(song, "new_albumartist"),
+                value(song, "new_album"),
+                value(song, "new_year"),
+            ),
+            None => (
+                value(album, "artist"),
+                value(album, "title"),
+                value(album, "year"),
+            ),
+        };
+        let [artist, title, year] = [artist, title, year].map(escape_controls);
+        write!(out, "Proposal {index}: {artist} - {title}")?;
+        if !year.is_empty() {
+            write!(out, " ({year})")?;
+        }
+        print_edition(out, proposal)?;
+        writeln!(out, "  {:.0}% similarity", similarity(proposal)?.floor())?;
+        return Ok(());
+    }
+    bail!("Missing selected proposal in MPD reply")
+}
+
 fn similarity(lines: &[String]) -> Result<f64> {
     let score = number(lines, "similarity")?;
     ensure!(
@@ -329,7 +521,7 @@ fn similarity(lines: &[String]) -> Result<f64> {
     Ok(score)
 }
 
-const TAGS: [(&str, &str, &str); 7] = [
+const TAGS: [(&str, &str, &str); 11] = [
     ("title", "old_title", "new_title"),
     ("artist", "old_artist", "new_artist"),
     ("album", "old_album", "new_album"),
@@ -337,37 +529,138 @@ const TAGS: [(&str, &str, &str); 7] = [
     ("year", "old_year", "new_year"),
     ("track", "old_track", "new_track"),
     ("disc", "old_disc", "new_disc"),
+    ("MusicBrainz release ID", "old_release", "new_release"),
+    (
+        "MusicBrainz release group ID",
+        "old_releasegroup",
+        "new_releasegroup",
+    ),
+    ("MusicBrainz recording ID", "old_recording", "new_recording"),
+    (
+        "MusicBrainz release track ID",
+        "old_releasetrack",
+        "new_releasetrack",
+    ),
 ];
 
-fn print_changes(out: &mut impl Write, lines: &[String]) -> Result<()> {
-    let songs: Vec<_> = sections(lines, "file: ")
-        .map(|song| TAGS.map(|(_, old, new)| (value(song, old), value(song, new))))
-        .collect();
+#[derive(Debug, PartialEq, Eq)]
+struct Preview {
+    writable: usize,
+    complete: bool,
+}
+
+fn print_changes(out: &mut impl Write, lines: &[String]) -> Result<Preview> {
+    let mut preview = Preview {
+        writable: 0,
+        complete: true,
+    };
+    let mut songs = Vec::new();
+    let mut unchanged = 0;
+    for song in sections(lines, "file: ") {
+        let reported = value(song, "changes");
+        if !value(song, "refused").is_empty() {
+            unchanged += usize::from(reported == "0");
+            continue;
+        }
+        let changes = TAGS.map(|(label, old, new)| {
+            if reported.is_empty() && label.starts_with("MusicBrainz ") {
+                return None;
+            }
+            let (old, new) = (value(song, old), value(song, new));
+            let same = match label {
+                "year" => same_number(old, new, '-'),
+                "track" | "disc" => new == "0" || same_number(old, new, '/'),
+                _ => old == new,
+            };
+            (!new.trim().is_empty() && !same).then_some((old, new))
+        });
+        let shown = changes.iter().flatten().count();
+        let count = if reported.is_empty() {
+            // Older daemons support previews without reporting a count.
+            preview.complete = false;
+            shown
+        } else {
+            number(song, "changes")?
+        };
+        if count == 0 {
+            unchanged += 1;
+            continue;
+        }
+        preview.writable += 1;
+        if count == shown {
+            songs.push((song, Some(changes)));
+        } else {
+            // The search reply exposes only one old number per tag.
+            preview.complete = false;
+            songs.push((song, None));
+        }
+    }
+
     let mut shared = [false; TAGS.len()];
-    if let Some(first) = songs.first() {
-        for index in [2, 3, 4, 6] {
-            let (old, new) = first[index];
-            if old != new && songs.iter().all(|song| song[index] == first[index]) {
+    if let Some((_, Some(first))) = songs.first() {
+        for index in [2, 3, 4, 6, 7, 8, 9, 10] {
+            if let Some((old, new)) = first[index]
+                && !(index >= 7 && old.is_empty())
+                && songs.iter().all(|(_, changes)| {
+                    changes.is_some_and(|changes| changes[index] == first[index])
+                })
+            {
                 print_change(out, "", TAGS[index].0, old, new)?;
                 shared[index] = true;
             }
         }
     }
 
-    let mut unchanged = 0;
-    for (song, changes) in sections(lines, "file: ").zip(songs) {
-        if changes.iter().all(|(old, new)| old == new) {
-            unchanged += 1;
+    let mut identified = 0;
+    for (song, changes) in songs {
+        let name = file_name(value(song, "file"));
+        let Some(changes) = changes else {
+            writeln!(
+                out,
+                "{name}\n  The daemon did not provide all tag differences."
+            )?;
             continue;
+        };
+        // New IDs say nothing to a reader, while a replaced one can reveal a wrong match.
+        let new_id =
+            |index: usize, old: &str| TAGS[index].0.starts_with("MusicBrainz ") && old.is_empty();
+        let mut shown = changes
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, change)| change.map(|(old, new)| (index, old, new)))
+            .filter(|&(index, old, _)| !shared[index] && !new_id(index, old))
+            .peekable();
+        identified += usize::from(
+            changes
+                .iter()
+                .enumerate()
+                .any(|(index, change)| change.is_some_and(|(old, _)| new_id(index, old))),
+        );
+        if shown.peek().is_some() {
+            writeln!(out, "{name}")?;
         }
-        writeln!(out, "{}", file_name(value(song, "file")))?;
-        for (index, (old, new)) in changes.into_iter().enumerate() {
-            if old != new && !shared[index] {
-                print_change(out, "  ", TAGS[index].0, old, new)?;
-            }
+        for (index, old, new) in shown {
+            print_change(out, "  ", TAGS[index].0, old, new)?;
         }
     }
+    if identified > 0 {
+        writeln!(out, "MusicBrainz IDs added to {identified} songs")?;
+    }
     writeln!(out, "{unchanged} unchanged songs")?;
+    let mut refused = sections(lines, "file: ")
+        .filter(|song| !value(song, "refused").is_empty())
+        .peekable();
+    if refused.peek().is_some() {
+        writeln!(out, "Will be skipped:")?;
+        for song in refused {
+            writeln!(
+                out,
+                "  {}: {}",
+                escape_controls(value(song, "file")),
+                escape_controls(value(song, "refused"))
+            )?;
+        }
+    }
     for (prefix, label, display) in [
         ("extra: ", "Extra songs", file_name as fn(&str) -> String),
         ("missing: ", "Missing tracks", escape_controls),
@@ -383,7 +676,98 @@ fn print_changes(out: &mut impl Write, lines: &[String]) -> Result<()> {
             }
         }
     }
+    Ok(preview)
+}
+
+fn same_number(old: &str, new: &str, separator: char) -> bool {
+    let old = old.trim().split(separator).next().unwrap_or_default();
+    let old = if separator == '/' { old.trim() } else { old };
+    old.parse::<u32>()
+        .is_ok_and(|old| new.parse::<u32>() == Ok(old))
+}
+
+fn print_undo(out: &mut impl Write, change: &[String]) -> Result<usize> {
+    let mut count = 0;
+    for file in sections(change, "file: ").filter(|file| value(file, "status") == "written") {
+        count += 1;
+        writeln!(out, "{}", escape_controls(value(file, "file")))?;
+        for (label, old, new) in TAGS {
+            let (old, new) = (value(file, old), value(file, new));
+            if !old.is_empty() || !new.is_empty() {
+                print_change(out, "  ", label, new, old)?;
+            }
+        }
+    }
+    Ok(count)
+}
+
+fn print_history(out: &mut impl Write, lines: &[String]) -> Result<()> {
+    let mut changes = sections(lines, "change: ").peekable();
+    if changes.peek().is_none() {
+        writeln!(out, "No tag changes yet.")?;
+    }
+    for change in changes {
+        let id: u64 = number(change, "change")?;
+        let date = local_date(number(change, "created")?);
+        let label = escape_controls(value(change, "label"));
+        let written: usize = number(change, "written")?;
+        let skipped: usize = number(change, "skipped")?;
+        let conflict: usize = number(change, "conflict")?;
+        write!(
+            out,
+            "{id}  {date}  {label} ({written} written, {skipped} skipped, {conflict} in conflict)"
+        )?;
+        if !value(change, "undo_of").is_empty() {
+            let original: u64 = number(change, "undo_of")?;
+            write!(out, ", undo of {original}")?;
+        }
+        if value(change, "state") == "running" {
+            write!(out, ", running")?;
+        }
+        if value(change, "can_undo") == "1" {
+            writeln!(out, "\n  To undo: mcat tag --undo {id}")?;
+        } else {
+            writeln!(out, ", cannot undo")?;
+        }
+    }
     Ok(())
+}
+
+fn local_date(timestamp: i64) -> String {
+    DateTime::from_timestamp(timestamp, 0).map_or_else(
+        || format!("Unix time {timestamp}"),
+        |time| {
+            time.with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        },
+    )
+}
+
+fn print_write_report(out: &mut impl Write, change: &[String]) -> Result<bool> {
+    let id: u64 = number(change, "change")?;
+    let written: usize = number(change, "written")?;
+    let skipped: usize = number(change, "skipped")?;
+    let conflict: usize = number(change, "conflict")?;
+    writeln!(out, "Wrote {written} songs.")?;
+    for file in sections(change, "file: ") {
+        let label = match value(file, "status") {
+            "skipped" => "Skipped",
+            "conflict" => "Conflict",
+            _ => continue,
+        };
+        let path = escape_controls(value(file, "file"));
+        let reason = escape_controls(value(file, "reason"));
+        if reason.is_empty() {
+            writeln!(out, "{label}: {path}")?;
+        } else {
+            writeln!(out, "{label}: {path}: {reason}")?;
+        }
+    }
+    if value(change, "can_undo") == "1" {
+        writeln!(out, "To undo: mcat tag --undo {id}")?;
+    }
+    Ok(skipped == 0 && conflict == 0)
 }
 
 fn file_name(path: &str) -> String {
@@ -431,6 +815,32 @@ mod tests {
             assert!(
                 Cli::try_parse_from(["mcat", "tag", "records", "--release", "id", option, "name"])
                     .is_err()
+            );
+        }
+        for args in [
+            &[][..],
+            &["--apply", "0"],
+            &["records", "--apply", "0", "--songs", "0"],
+            &["records", "--undo", "1"],
+            &["records", "--changes"],
+            &["--undo", "1", "--changes"],
+            &["--changes", "--album", "Album"],
+            &["--undo", "1", "--songs", "0"],
+        ] {
+            assert!(
+                Cli::try_parse_from(["mcat", "tag"].into_iter().chain(args.iter().copied()))
+                    .is_err(),
+                "{args:?}"
+            );
+        }
+        for args in [
+            &["records", "--apply", "0"][..],
+            &["--undo", "1"],
+            &["--changes"],
+        ] {
+            assert!(
+                Cli::try_parse_from(["mcat", "tag"].into_iter().chain(args.iter().copied()))
+                    .is_ok()
             );
         }
     }
@@ -482,20 +892,36 @@ mod tests {
     fn tag_prints_shared_and_per_song_changes_and_counts_unchanged() {
         let lines = reply(concat!(
             "file: records/a.flac\nold_title: \nnew_title: First\n",
-            "old_album: Album\nnew_album: The Album\nnew_albumartist: The Band\nnew_year: 1969\n",
-            "old_track: 01\nnew_track: 1\nnew_disc: 1\n",
+            "old_album: Album\nnew_album: The Album\nnew_albumartist: The Band\n",
+            "old_year: 1969-10-19\nnew_year: 1969\nold_track: 01\nnew_track: 1\nnew_disc: 1\n",
+            "old_release: prior\nnew_release: release\nnew_releasegroup: group\n",
+            "new_recording: rec-a\nnew_releasetrack: track-a\nchanges: 8\n",
             "file: records/b.flac\nold_artist: Band\nnew_artist: The Band\n",
-            "old_album: Album\nnew_album: The Album\nnew_albumartist: The Band\nnew_year: 1969\n",
+            "old_album: Album\nnew_album: The Album\nnew_albumartist: The Band\n",
+            "old_release: prior\nnew_release: release\nnew_releasegroup: group\n",
+            "new_recording: rec-b\nnew_releasetrack: track-b\nchanges: 7\n",
+            "file: records/unchanged.flac\nold_disc: 01 / 3\nnew_disc: 1\nchanges: 0\n",
+            "file: records/refused\x1b.flac\nnew_title: Unwritable\nrefused: unsupported\tformat\nchanges: 0\n",
             "extra: records/c\x1b.flac\nmissing: 1-3 Third/Fourth\n",
         ));
         let mut out = Vec::new();
-        print_changes(&mut out, &lines).unwrap();
+        let preview = print_changes(&mut out, &lines).unwrap();
+        assert_eq!(
+            preview,
+            Preview {
+                writable: 2,
+                complete: true
+            }
+        );
         assert_eq!(
             String::from_utf8(out).unwrap(),
             concat!(
-                "album: Album -> The Album\nalbum artist: (none) -> The Band\nyear: (none) -> 1969\n",
-                "a.flac\n  title: (none) -> First\n  track: 01 -> 1\n  disc: (none) -> 1\n",
-                "b.flac\n  artist: Band -> The Band\n0 unchanged songs\n",
+                "album: Album -> The Album\nalbum artist: (none) -> The Band\n",
+                "MusicBrainz release ID: prior -> release\n",
+                "a.flac\n  title: (none) -> First\n  disc: (none) -> 1\n",
+                "b.flac\n  artist: Band -> The Band\n",
+                "MusicBrainz IDs added to 2 songs\n",
+                "2 unchanged songs\nWill be skipped:\n  records/refused\\u{1b}.flac: unsupported\\tformat\n",
                 "Extra songs:\n  c\\u{1b}.flac\nMissing tracks:\n  1-3 Third/Fourth\n",
             )
         );
@@ -504,6 +930,140 @@ mod tests {
         let mut out = Vec::new();
         print_changes(&mut out, &lines).unwrap();
         assert_eq!(out, b"1 unchanged songs\n");
+    }
+
+    #[test]
+    fn tag_prints_the_selected_edition() {
+        let search = reply(concat!(
+            "album: search term\nambiguous: 0\nalbum: 0\nartist: Group\ntitle: Best\n",
+            "proposal: 0\nsimilarity: 100.0\ncountry: IT\n",
+            "proposal: 1\nsimilarity: 95.1\ndate: 2000-01-02\ncountry: US\nformat: CD\n",
+        ));
+        let tracks =
+            reply("file: song\nnew_album: Selected\nnew_albumartist: Band\x1b\nnew_year: 1985\n");
+        let mut out = Vec::new();
+        print_proposal(&mut out, &search, &tracks, 1).unwrap();
+        assert_eq!(
+            out,
+            b"Proposal 1: Band\\u{1b} - Selected (1985) 2000-01-02 US CD  95% similarity\n"
+        );
+    }
+
+    #[test]
+    fn tag_detects_changes_the_preview_cannot_show() {
+        let tracks = reply("file: song\nold_track: 01\nnew_track: 1\nchanges: 1\n");
+        let mut out = Vec::new();
+        let preview = print_changes(&mut out, &tracks).unwrap();
+        assert_eq!(
+            preview,
+            Preview {
+                writable: 1,
+                complete: false
+            }
+        );
+        assert_eq!(
+            out,
+            b"song\n  The daemon did not provide all tag differences.\n0 unchanged songs\n"
+        );
+    }
+
+    #[test]
+    fn tag_confirms_writes_only_on_a_terminal() {
+        let lines = reply(concat!(
+            "file: first.flac\nnew_title: First\nchanges: 1\n",
+            "file: second.flac\nnew_title: Second\nchanges: 1\n",
+            "file: third.flac\nold_title: Third\nnew_title: Third\nchanges: 0\n",
+            "file: fourth.flac\nnew_title: Fourth\nrefused: unsupported\nchanges: 0\n",
+        ));
+        let mut out = Vec::new();
+        let preview = print_changes(&mut out, &lines).unwrap();
+        let question = format!("Write these changes to {} songs?", preview.writable);
+        let before = out.clone();
+        let error =
+            confirm_write(&mut out, &b"yes\n"[..], false, &question, preview.complete).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Run this from a terminal: it asks before it writes."
+        );
+        assert_eq!(out, before);
+        out.clear();
+        assert!(!confirm_write(&mut out, &b"\n"[..], true, &question, preview.complete).unwrap());
+        assert_eq!(
+            out,
+            b"Write these changes to 2 songs? [y/N] Nothing has been changed.\n"
+        );
+        assert!(confirm_write(&mut out, &b"yes\n"[..], true, &question, true).unwrap());
+        assert!(confirm_write(&mut out, &b"yes\n"[..], true, &question, false).is_err());
+    }
+
+    #[test]
+    fn tag_prints_undo_preview_with_absent_originals() {
+        let lines = reply(concat!(
+            "change: 20\ncan_undo: 1\n",
+            "file: album/song.flac\nstatus: written\nold_title: Original\nnew_title: Fixed\n",
+            "new_recording: abc\tdef\nfile: skipped.flac\nstatus: skipped\nnew_title: Skip\n",
+        ));
+        let mut out = Vec::new();
+        assert_eq!(print_undo(&mut out, &lines).unwrap(), 1);
+        assert_eq!(
+            out,
+            b"album/song.flac\n  title: Fixed -> Original\n  MusicBrainz recording ID: abc\\tdef -> (none)\n"
+        );
+    }
+
+    #[test]
+    fn tag_lists_changes() {
+        let mut out = Vec::new();
+        print_history(&mut out, &[]).unwrap();
+        assert_eq!(out, b"No tag changes yet.\n");
+
+        let created = 1_767_225_600;
+        let date = local_date(created);
+        let lines = reply(&format!(
+            "change: 2\ncreated: {created}\nstate: running\nlabel: Album\x1b\nundo_of: 1\n\
+             written: 0\nskipped: 0\nconflict: 0\ncan_undo: 0\n\
+             change: 1\ncreated: {created}\nstate: done\nlabel: Album\n\
+             written: 2\nskipped: 1\nconflict: 1\ncan_undo: 1\n"
+        ));
+        out.clear();
+        print_history(&mut out, &lines).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!(
+                "2  {date}  Album\\u{{1b}} (0 written, 0 skipped, 0 in conflict), undo of 1, running, cannot undo\n\
+                 1  {date}  Album (2 written, 1 skipped, 1 in conflict)\n  To undo: mcat tag --undo 1\n"
+            )
+        );
+    }
+
+    #[test]
+    fn tag_reports_written_skipped_and_conflict_files() {
+        let mut out = Vec::new();
+        let all = reply("change: 1\nwritten: 1\nskipped: 0\nconflict: 0\ncan_undo: 1\n");
+        assert!(print_write_report(&mut out, &all).unwrap());
+        assert_eq!(out, b"Wrote 1 songs.\nTo undo: mcat tag --undo 1\n");
+
+        let partial = reply(concat!(
+            "change: 2\nwritten: 1\nskipped: 1\nconflict: 1\ncan_undo: 1\n",
+            "file: ok.flac\nstatus: written\n",
+            "file: skipped\x1b.flac\nstatus: skipped\nreason: in use\n",
+            "file: conflict.flac\nstatus: conflict\nreason: file\tchanged\n",
+        ));
+        out.clear();
+        assert!(!print_write_report(&mut out, &partial).unwrap());
+        assert_eq!(
+            out,
+            b"Wrote 1 songs.\nSkipped: skipped\\u{1b}.flac: in use\nConflict: conflict.flac: file\\tchanged\nTo undo: mcat tag --undo 2\n"
+        );
+    }
+
+    #[test]
+    fn tag_repeats_a_search_older_than_the_last_change() {
+        let changes = reply("change: 2\ncreated: 100\nchange: 1\ncreated: 50\n");
+        assert!(written_since(&changes, 99_999_999_999).unwrap());
+        assert!(written_since(&changes, 100_500_000_000).unwrap());
+        assert!(!written_since(&changes, 101_000_000_000).unwrap());
+        assert!(!written_since(&[], 1).unwrap());
     }
 
     #[test]
