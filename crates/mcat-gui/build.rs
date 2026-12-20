@@ -1,6 +1,11 @@
 use std::path::Path;
 
 fn main() {
+    #[cfg(windows)]
+    winresource::WindowsResource::new()
+        .set_icon("icons/icon.ico")
+        .compile()
+        .expect("embedding the program icon");
     println!("cargo::rustc-check-cfg=cfg(inter_fonts)");
     let files = ["Inter-Regular.ttf", "Inter-SemiBold.ttf", "Inter-Bold.ttf"]
         .map(|name| Path::new("assets/fonts").join(name));

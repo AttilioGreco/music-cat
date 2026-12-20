@@ -93,7 +93,13 @@ impl State {
 fn path() -> Option<PathBuf> {
     let dir = match std::env::var_os("MCAT_GUI_STATE_DIR") {
         Some(dir) => PathBuf::from(dir),
-        None => directories::BaseDirs::new()?.state_dir()?.join("music-cat"),
+        None => {
+            let dirs = directories::BaseDirs::new()?;
+            // Only Linux has a state directory.
+            dirs.state_dir()
+                .unwrap_or_else(|| dirs.data_local_dir())
+                .join("music-cat")
+        }
     };
     Some(dir.join("gui-state.json"))
 }
