@@ -9,9 +9,11 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 
+mod status;
 mod tag;
 
 #[derive(Parser)]
+#[command(version = mcat_version::LONG)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -19,6 +21,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Show which daemon is running and its build information
+    Status,
     /// Preview MusicBrainz tag proposals for a folder or song
     Tag(tag::Args),
     /// Find and manage duplicate music folders
@@ -80,6 +84,7 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<bool> {
     let (editions, rescan, trash, keep) = match cli.command {
+        Command::Status => return status::run(),
         Command::Tag(args) => return args.run(),
         Command::Dupes {
             editions,
@@ -425,20 +430,38 @@ fn wait(connection: &mut Connection, mode: Mode, mut status: Status) -> Result<S
     Ok(status)
 }
 
+fn mpd_endpoint() -> Result<(String, u16)> {
+    let host = env::var("MPD_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let port = env::var("MPD_PORT")
+        .map_or(Ok(6600), |port| port.parse())
+        .context("Invalid MPD_PORT")?;
+    Ok((host, port))
+}
+
+fn display_address(host: &str, port: u16) -> String {
+    let host = escape_controls(host);
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 struct Connection {
     reader: BufReader<TcpStream>,
 }
 
 impl Connection {
     fn connect() -> Result<Self> {
-        let host = env::var("MPD_HOST").unwrap_or_else(|_| "127.0.0.1".into());
-        let port = env::var("MPD_PORT")
-            .map_or(Ok(6600), |port| port.parse())
-            .context("Invalid MPD_PORT")?;
-        let stream = TcpStream::connect((host.as_str(), port)).with_context(|| {
+        let (host, port) = mpd_endpoint()?;
+        Self::connect_to(&host, port)
+    }
+
+    fn connect_to(host: &str, port: u16) -> Result<Self> {
+        let stream = TcpStream::connect((host, port)).with_context(|| {
             format!(
-                "Could not connect to MPD at {}:{port}",
-                escape_controls(&host)
+                "Could not connect to MPD at {}",
+                display_address(host, port)
             )
         })?;
         let mut connection = Self {
@@ -584,6 +607,21 @@ impl fmt::Display for Ack {
 }
 
 impl std::error::Error for Ack {}
+
+fn value<'a>(lines: &'a [String], key: &str) -> &'a str {
+    lines
+        .iter()
+        .filter_map(|line| line.split_once(": "))
+        .find_map(|(name, value)| (name == key).then_some(value))
+        .unwrap_or_default()
+}
+
+fn number<T: std::str::FromStr>(lines: &[String], key: &str) -> Result<T> {
+    value(lines, key)
+        .parse()
+        .ok()
+        .with_context(|| format!("Invalid or missing {key} in MPD reply"))
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum State {

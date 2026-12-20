@@ -1780,6 +1780,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "mcat-version",
 ]
 
 [[package]]
@@ -1811,6 +1812,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mcat-version"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+]
+
+[[package]]
 name = "mcatd"
 version = "0.1.0"
 dependencies = [
@@ -1825,6 +1833,7 @@ dependencies = [
  "hyper-util",
  "lofty",
  "mcat-core",
+ "mcat-version",
  "notify",
  "quick-xml 0.42.0",
  "rtrb",

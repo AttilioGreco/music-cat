@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::{Ack, Connection, State, ensure_done, escape_controls};
+use super::{Ack, Connection, State, ensure_done, escape_controls, number, value};
 
 #[derive(clap::Args)]
 pub(super) struct Args {
@@ -216,21 +216,6 @@ fn wait(connection: &mut Connection, id: u64) -> Result<Vec<String>> {
     };
     ensure_done(state, "Tag search")?;
     Ok(result)
-}
-
-fn value<'a>(lines: &'a [String], key: &str) -> &'a str {
-    lines
-        .iter()
-        .filter_map(|line| line.split_once(": "))
-        .find_map(|(name, value)| (name == key).then_some(value))
-        .unwrap_or_default()
-}
-
-fn number<T: std::str::FromStr>(lines: &[String], key: &str) -> Result<T> {
-    value(lines, key)
-        .parse()
-        .ok()
-        .with_context(|| format!("Invalid or missing {key} in MPD reply"))
 }
 
 fn sections<'a>(mut lines: &'a [String], marker: &'a str) -> impl Iterator<Item = &'a [String]> {

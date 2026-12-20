@@ -96,6 +96,7 @@ const COMMANDS: &[(&str, usize, usize)] = &[
     ("mcat_tag_cancel", 1, 1),
     ("mcat_tag_search", 1, 9),
     ("mcat_tag_tracks", 2, 2),
+    ("mcat_version", 0, 0),
     ("move", 2, 2),
     ("moveid", 2, 2),
     ("next", 0, 0),
@@ -210,6 +211,7 @@ pub(crate) struct Server {
     events: broadcast::Sender<&'static str>,
     db_path: PathBuf,
     music_dir: PathBuf,
+    config_path: Option<PathBuf>,
     playlists: playlists::Store,
     started: Instant,
 }
@@ -294,6 +296,7 @@ pub struct ServerPaths {
     pub db_path: PathBuf,
     pub music_dir: PathBuf,
     pub playlist_dir: PathBuf,
+    pub config_path: Option<PathBuf>,
     pub musicbrainz: Option<musicbrainz::Client>,
 }
 
@@ -314,6 +317,7 @@ pub async fn serve(
             db_path,
             music_dir,
             playlist_dir,
+            config_path: None,
             musicbrainz: None,
         },
         last_scan,
@@ -413,6 +417,7 @@ fn create_server(
         db_path,
         music_dir,
         playlist_dir,
+        config_path,
         musicbrainz,
     } = paths;
     let musicbrainz = match musicbrainz {
@@ -487,13 +492,14 @@ fn create_server(
         events,
         db_path,
         music_dir,
+        config_path,
         playlists,
         started: Instant::now(),
     }))
 }
 
-/// The MPD port has no authentication, so file changes and MusicBrainz searches
-/// are reserved to clients on this machine.
+/// The MPD port has no authentication. These commands are reserved to
+/// clients on this machine.
 fn local_only(command: &str) -> bool {
     matches!(
         command,
@@ -504,6 +510,7 @@ fn local_only(command: &str) -> bool {
             | "mcat_tag_cancel"
             | "mcat_tag_search"
             | "mcat_tag_tracks"
+            | "mcat_version"
     )
 }
 
@@ -901,6 +908,7 @@ impl Server {
             "mcat_tag_cancel" => self.cancel_tag_search(&args[0])?,
             "mcat_tag_search" => self.start_tag_search(&args, out)?,
             "mcat_tag_tracks" => self.list_tag_tracks(&args, out)?,
+            "mcat_version" => self.write_version(out),
             "albumart" | "readpicture" => {
                 self.artwork(command, &args, *binary_limit, out).await?;
             }
@@ -934,6 +942,24 @@ impl Server {
             }
         }
         Ok(false)
+    }
+
+    fn write_version(&self, out: &mut Vec<u8>) {
+        use std::io::Write as _;
+
+        let _ = writeln!(out, "version: {}", editions::tag(mcat_version::VERSION));
+        if !mcat_version::COMMIT.is_empty() {
+            let _ = writeln!(out, "commit: {}", editions::tag(mcat_version::COMMIT));
+        }
+        let _ = writeln!(out, "built: {}", editions::tag(mcat_version::BUILT));
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = writeln!(out, "exe: {}", editions::tag(&exe.to_string_lossy()));
+        }
+        let _ = writeln!(out, "pid: {}", std::process::id());
+        let _ = writeln!(out, "uptime: {}", self.started.elapsed().as_secs());
+        if let Some(path) = &self.config_path {
+            let _ = writeln!(out, "config: {}", editions::tag(&path.to_string_lossy()));
+        }
     }
 
     fn command(
@@ -1480,6 +1506,7 @@ mod tests {
                     db_path,
                     music_dir: music_dir.clone(),
                     playlist_dir: temp.path().join("playlists"),
+                    config_path: None,
                     musicbrainz: None,
                 },
                 None,
@@ -1546,6 +1573,7 @@ mod tests {
                     db_path,
                     music_dir: temp.path().to_owned(),
                     playlist_dir: temp.path().join("playlists"),
+                    config_path: None,
                     musicbrainz: None,
                 },
                 Some(SystemTime::now()),
@@ -1606,6 +1634,7 @@ mod tests {
                 db_path,
                 music_dir: temp.path().to_owned(),
                 playlist_dir: temp.path().join("playlists"),
+                config_path: Some(PathBuf::from("config\r\nfile.toml")),
                 musicbrainz: None,
             },
             Some(SystemTime::now()),
@@ -1619,32 +1648,43 @@ mod tests {
             client.read_line(&mut String::new()).await?;
         }
         remote
-            .write_all(b"commands\nconfig\nmcat_dupes_trash 1 0 0\n")
+            .write_all(b"commands\nconfig\nmcat_dupes_trash 1 0 0\nmcat_version\n")
             .await?;
         let commands = read_response(&mut remote).await?;
         assert!(commands.contains("command: mcat_dupes\n"));
         assert!(!commands.contains("command: config\n"));
         assert!(!commands.contains("mcat_dupes_trash"));
+        assert!(!commands.contains("mcat_version"));
         assert_eq!(
             read_response(&mut remote).await?,
             "ACK [4@0] {config} permission denied\n"
         );
         assert_eq!(read_response(&mut remote).await?, denied);
+        assert_eq!(
+            read_response(&mut remote).await?,
+            "ACK [4@0] {mcat_version} permission denied\n"
+        );
         remote
             .write_all(b"command_list_begin\nmcat_dupes_trash 1 0 0\ncommand_list_end\n")
             .await?;
         assert_eq!(read_response(&mut remote).await?, denied);
         local
-            .write_all(b"commands\nconfig\nmcat_dupes_trash 1 0 0\n")
+            .write_all(b"commands\nconfig\nmcat_dupes_trash 1 0 0\nmcat_version\n")
             .await?;
         let commands = read_response(&mut local).await?;
         assert!(commands.contains("command: mcat_dupes_trash\n"));
         assert!(commands.contains("command: config\n"));
+        assert!(commands.contains("command: mcat_version\n"));
         assert_eq!(
             read_response(&mut local).await?,
             format!("music_directory: {}\nOK\n", temp.path().display())
         );
         assert!(!read_response(&mut local).await?.starts_with("ACK [4@"));
+        let version = read_response(&mut local).await?;
+        assert!(version.starts_with(&format!("version: {}\n", mcat_version::VERSION)));
+        assert!(version.contains(&format!("built: {}\n", mcat_version::BUILT)));
+        assert!(version.contains(&format!("pid: {}\n", std::process::id())));
+        assert!(version.ends_with("config: config  file.toml\nOK\n"));
 
         let mut browser = connect(&server);
         browser.read_line(&mut String::new()).await?;

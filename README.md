@@ -24,6 +24,8 @@ This installs the programs in `~/.local/bin` and starts `mcatd` as a user servic
 `~/.config/music-cat/config.toml`; every option is in [config.toml.example](deploy/config.toml.example).
 The default port is 6600, the same as MPD.
 
+Run `mcat status` to see which daemon is running, its build and executable path, and the library size.
+
 The MPD port has no password. By default it only accepts connections from your own computer.
 
 ## Development

@@ -14,6 +14,7 @@ use serde::Deserialize;
 use tokio::net::TcpListener;
 
 #[derive(Parser)]
+#[command(version = mcat_version::LONG)]
 struct Args {
     #[arg(long)]
     config: Option<PathBuf>,
@@ -69,11 +70,13 @@ async fn main() -> Result<()> {
         )
         .init();
     let args = Args::parse();
+    tracing::info!("music-cat {}", mcat_version::LONG);
     let dirs =
         ProjectDirs::from("", "", "music-cat").context("cannot locate project directories")?;
-    let config_path = args
-        .config
-        .unwrap_or_else(|| dirs.config_dir().join("config.toml"));
+    let config_path = std::path::absolute(
+        args.config
+            .unwrap_or_else(|| dirs.config_dir().join("config.toml")),
+    )?;
     let contents = fs::read_to_string(&config_path)
         .with_context(|| format!("reading {}", config_path.display()))?;
     let config: Config =
@@ -109,6 +112,7 @@ async fn main() -> Result<()> {
             db_path,
             music_dir,
             playlist_dir,
+            config_path: Some(config_path),
             musicbrainz: Some(musicbrainz),
         },
         None,

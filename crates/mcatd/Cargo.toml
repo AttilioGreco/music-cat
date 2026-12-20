@@ -16,6 +16,7 @@ http-body-util = "0.1"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 lofty.workspace = true
 mcat-core.workspace = true
+mcat-version.workspace = true
 notify.workspace = true
 quick-xml = "0.42"
 rtrb.workspace = true

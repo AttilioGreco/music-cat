@@ -701,6 +701,7 @@ pub(super) mod tests {
                     db_path,
                     music_dir: music.clone(),
                     playlist_dir: playlists.clone(),
+                    config_path: None,
                     musicbrainz: None,
                 },
                 None,

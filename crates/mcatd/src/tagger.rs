@@ -592,6 +592,7 @@ mod tests {
                 db_path,
                 music_dir: music,
                 playlist_dir: temp.path().join("playlists"),
+                config_path: None,
                 musicbrainz,
             },
             None,
