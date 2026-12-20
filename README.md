@@ -15,6 +15,7 @@ It is an early version.
 ## Install
 
 Packages are on the [releases page](https://github.com/AttilioGreco/music-cat/releases/latest).
+The [installation guide](https://music-cat.crazylinux.it/install/) has every step, including updates and removal.
 
 - **Windows**: run `music-cat-windows-x86_64-setup.exe`. The program is not signed, so SmartScreen may stop it:
   choose "More info", then "Run anyway".

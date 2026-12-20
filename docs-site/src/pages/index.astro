@@ -6,7 +6,11 @@ import artist from '../assets/artist.png';
 import queue from '../assets/queue.png';
 
 const repo = 'https://github.com/AttilioGreco/music-cat';
-const download = `${repo}/releases/latest/download`;
+const downloads = [
+	['Windows', 'music-cat-windows-x86_64-setup.exe'],
+	['Mac (Apple Silicon)', 'music-cat-macos-arm64.dmg'],
+	['Debian, Ubuntu', 'music-cat-linux-x86_64.deb'],
+];
 const widths = [640, 960, 1280];
 const features = [
 	['Keeps playing with the window closed', 'A small background service owns the library, the queue and the sound. The window is only a view on top of it: open it, close it, the music goes on.'],
@@ -57,32 +61,17 @@ const features = [
 
 	<section id="install" class="max-w-2xl py-10">
 		<h2 class="text-2xl font-bold tracking-tight">Install</h2>
-		<dl class="mt-5 space-y-5 text-muted">
-			<div>
-				<dt class="font-semibold text-ink">Windows</dt>
-				<dd class="mt-1"><a href={`${download}/music-cat-windows-x86_64-setup.exe`} class="text-accent underline">Download the installer</a> and run it. It is not signed: if SmartScreen stops it, choose “More info”, then “Run anyway”.</dd>
-			</div>
-			<div>
-				<dt class="font-semibold text-ink">Mac with Apple Silicon</dt>
-				<dd class="mt-1"><a href={`${download}/music-cat-macos-arm64.dmg`} class="text-accent underline">Download the disk image</a> and drag music-cat to Applications. It is not notarized by Apple, so the first launch is blocked: go to System Settings, Privacy &amp; Security, and choose “Open Anyway”.</dd>
-			</div>
-			<div>
-				<dt class="font-semibold text-ink">Debian and Ubuntu</dt>
-				<dd class="mt-1">Download the .deb for <a href={`${download}/music-cat-linux-x86_64.deb`} class="text-accent underline">x86_64</a> or <a href={`${download}/music-cat-linux-aarch64.deb`} class="text-accent underline">arm64</a> and install it with <code class="text-ink">apt install</code>.</dd>
-			</div>
-			<div>
-				<dt class="font-semibold text-ink">Other Linux</dt>
-				<dd class="mt-1">This installs it in <code class="text-ink">~/.local</code>, for your user only:</dd>
-			</div>
-		</dl>
-		<pre class="mt-3 overflow-x-auto rounded-lg border border-line bg-surface p-4 font-mono text-sm"><code>curl -fsSL {download}/install.sh | sh</code></pre>
+		<p class="mt-3 text-muted">Ready-made packages, with everything inside:</p>
+		<ul class="mt-5 flex flex-wrap gap-3">
+			{downloads.map(([name, file]) => (
+				<li><a href={`${repo}/releases/latest/download/${file}`} class="block rounded-full border border-line bg-surface px-5 py-2.5 font-semibold hover:border-accent">{name}</a></li>
+			))}
+			<li><a href="/install/#linux" class="block rounded-full border border-line bg-surface px-5 py-2.5 font-semibold hover:border-accent">Other Linux</a></li>
+		</ul>
 		<p class="mt-5 text-muted">
-			Then open music-cat. The first time, it sets up the background service and looks in your Music folder. The
-			About box shows where the settings file goes, if you want to use another folder.
-		</p>
-		<p class="mt-3 text-muted">
-			music-cat listens on port 6600, the same as MPD. If an MPD server is already running there, the window uses
-			that one. To build from source, see <a href={`${repo}#from-source`} class="text-accent underline">the instructions on GitHub</a>.
+			Windows and macOS stop the first launch, because the packages are not signed with a paid certificate.
+			<a href="/install/" class="text-accent underline">The installation guide</a> shows what to do, step by step, and how to
+			choose your music folder.
 		</p>
 	</section>
 

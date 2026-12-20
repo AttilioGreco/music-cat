@@ -13,3 +13,19 @@
 }
 
 html { background: var(--color-paper); color: var(--color-ink); color-scheme: dark; }
+
+/* The installation guide is plain text: style its elements instead of every tag. */
+@layer components {
+	.guide { @apply text-muted; }
+	.guide h1, .guide b, .guide dt, .guide code { @apply text-ink; }
+	.guide h2 { @apply mt-14 scroll-mt-6 text-2xl font-bold tracking-tight text-ink; }
+	.guide b, .guide dt, .guide .label { @apply font-semibold; }
+	.guide p, .guide ul, .guide ol, .guide dl { @apply mt-4; }
+	.guide a { @apply text-accent underline; }
+	.guide ol { @apply list-decimal space-y-2 pl-6; }
+	.guide .list { @apply list-disc space-y-3 pl-6; }
+	.guide dl { @apply space-y-3; }
+	.guide code { @apply font-mono text-sm wrap-anywhere; }
+	.guide pre { @apply mt-3 overflow-x-auto rounded-lg border border-line bg-surface p-4; }
+	.guide pre code { overflow-wrap: normal; }
+}

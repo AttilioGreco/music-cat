@@ -1,0 +1,98 @@
+---
+import Base from '../layouts/Base.astro';
+
+const repo = 'https://github.com/AttilioGreco/music-cat';
+const download = `${repo}/releases/latest/download`;
+const systems = [['windows', 'Windows'], ['mac', 'Mac'], ['debian', 'Debian and Ubuntu'], ['linux', 'Other Linux'], ['settings', 'Music folder and settings'], ['problems', 'If something does not work']];
+const uninstallLinux = `curl -fsSL ${download}/install.sh | sh -s -- --uninstall`;
+const settings = [
+	['Windows', '%APPDATA%\\music-cat\\config\\config.toml'],
+	['Mac', '~/Library/Application Support/music-cat/config.toml'],
+	['Linux', '~/.config/music-cat/config.toml'],
+];
+const restart = [
+	['Windows (PowerShell)', '& "$env:LOCALAPPDATA\\music-cat\\mcatd.exe" service stop\n& "$env:LOCALAPPDATA\\music-cat\\mcatd.exe" service start'],
+	['Mac (Terminal)', '/Applications/music-cat.app/Contents/MacOS/mcatd service stop\n/Applications/music-cat.app/Contents/MacOS/mcatd service start'],
+	['Linux', 'mcatd service stop\nmcatd service start'],
+];
+---
+<Base title="Install music-cat on Windows, Mac and Linux" description="Step by step: how to install, update and remove music-cat on Windows, Mac and Linux, and how to choose the music folder.">
+	<div class="guide max-w-2xl py-10">
+		<h1 class="text-4xl font-bold tracking-tight">Install music-cat</h1>
+		<p>
+			Every package has the same three programs: the window, the background service that plays the music, and the
+			<code>mcat</code> command. You only have to open the window: the first time, it sets up the service for you,
+			without administrator rights.
+		</p>
+		<ul class="flex flex-wrap gap-x-5 gap-y-2">
+			{systems.map(([id, name]) => <li><a href={`#${id}`}>{name}</a></li>)}
+		</ul>
+
+		<h2 id="windows">Windows</h2>
+		<p>For 64-bit PCs.</p>
+		<ol>
+			<li><a href={`${download}/music-cat-windows-x86_64-setup.exe`}>Download the installer</a> and open it.</li>
+			<li>The installer is not signed, so Windows may show “Windows protected your PC”. Choose <b>More info</b>, then <b>Run anyway</b>.</li>
+			<li>Follow the steps, then open <b>music-cat</b> from the Start menu.</li>
+			<li>If the firewall asks about <code>mcatd</code>, allow it on private networks to play on Sonos. Without Sonos you can refuse.</li>
+		</ol>
+		<p><b>Update:</b> run the new installer over the old version.</p>
+		<p><b>Remove:</b> Settings, Apps, Installed apps, music-cat. This also removes the background service.</p>
+
+		<h2 id="mac">Mac</h2>
+		<p>For Macs with Apple Silicon (M1 or later). There is no package for Intel Macs.</p>
+		<ol>
+			<li><a href={`${download}/music-cat-macos-arm64.dmg`}>Download the disk image</a> and open it.</li>
+			<li>Drag <b>music-cat</b> to <b>Applications</b>. Do not open it from the disk image: the service could not start from there.</li>
+			<li>Open it from Applications. Apple has not checked this app, so macOS blocks it the first time: close the message.</li>
+			<li>Go to <b>System Settings</b>, <b>Privacy &amp; Security</b>, scroll down to the message about music-cat and choose <b>Open Anyway</b>.</li>
+			<li>If macOS asks about devices on your local network, allow it to play on Sonos.</li>
+		</ol>
+		<p><b>Update:</b> quit music-cat, stop the service with the command <a href="#restart">below</a>, replace the app in Applications, then open it again.</p>
+		<p><b>Remove:</b> run this in Terminal, then move the app to the trash.</p>
+		<pre><code>/Applications/music-cat.app/Contents/MacOS/mcatd service uninstall</code></pre>
+
+		<h2 id="debian">Debian and Ubuntu</h2>
+		<p>For Debian 12, Ubuntu 22.04 and later. On a 64-bit ARM computer, write <code>aarch64</code> in place of <code>x86_64</code>.</p>
+		<pre><code>{`curl -fLO ${download}/music-cat-linux-x86_64.deb\nsudo apt install ./music-cat-linux-x86_64.deb`}</code></pre>
+		<p>Then open <b>music-cat</b> from the applications menu.</p>
+		<p><b>Update:</b> repeat the two commands, then restart the service with the commands <a href="#restart">below</a>.</p>
+		<p><b>Remove:</b></p>
+		<pre><code>mcatd service uninstall
+sudo apt remove music-cat</code></pre>
+
+		<h2 id="linux">Other Linux</h2>
+		<p>
+			This installs music-cat in <code>~/.local</code>, for your user only, and starts the service. It needs glibc 2.35
+			or later, ALSA and systemd. It checks the download before installing it.
+		</p>
+		<pre><code>{`curl -fsSL ${download}/install.sh | sh`}</code></pre>
+		<p>Then open <b>music-cat</b> from the applications menu. You can <a href={`${repo}/blob/main/deploy/install.sh`}>read the script</a> first.</p>
+		<p><b>Update:</b> run the same command again.</p>
+		<p><b>Remove:</b></p>
+		<pre><code>{uninstallLinux}</code></pre>
+		<p>To build it yourself, see <a href={`${repo}#from-source`}>the instructions on GitHub</a>.</p>
+
+		<h2 id="settings">Music folder and settings</h2>
+		<p>
+			music-cat plays what is in your user's Music folder. To use another one, create this text file, or edit it if
+			it is already there:
+		</p>
+		<dl>
+			{settings.map(([name, path]) => <div><dt>{name}</dt><dd><code>{path}</code></dd></div>)}
+		</dl>
+		<p>Write the folder in it. On Windows use single quotes, as here:</p>
+		<pre><code>music_dir = 'D:\Music'</code></pre>
+		<p id="restart">Then restart the service:</p>
+		{restart.map(([name, commands]) => <><p class="label">{name}</p><pre><code>{commands}</code></pre></>)}
+		<p>The <a href={`${repo}/blob/main/deploy/config.toml.example`}>example file</a> lists every setting. Removing music-cat as described here leaves your music files where they are.</p>
+
+		<h2 id="problems">If something does not work</h2>
+		<ul class="list">
+			<li><b>No music found.</b> The page says which folder music-cat looks in. Check that your files are there, or choose another folder as above.</li>
+			<li><b>Disconnected.</b> The service is not running. The window shows the reason when it cannot start it, with a “Try again” button.</li>
+			<li><b>You already use MPD.</b> Both use port 6600. If MPD is running, the window connects to it and does not start its own service.</li>
+			<li><b>Anything else.</b> Open About, with the “i” at the bottom left, choose Copy, and paste the text in <a href={`${repo}/issues`}>an issue on GitHub</a>. It has the version and the paths of the programs, which can include your user name.</li>
+		</ul>
+	</div>
+</Base>
