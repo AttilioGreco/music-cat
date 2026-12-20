@@ -5,6 +5,7 @@ use std::{
     future::poll_fn,
     io,
     net::IpAddr,
+    panic,
     path::PathBuf,
     str::FromStr,
     sync::{Arc, LazyLock, Mutex},
@@ -93,9 +94,12 @@ const COMMANDS: &[(&str, usize, usize)] = &[
     ("mcat_editions_songs", 3, 3),
     ("mcat_editions_trash", 3, 3),
     ("mcat_tag", 0, 1),
+    ("mcat_tag_apply", 2, 2),
     ("mcat_tag_cancel", 1, 1),
+    ("mcat_tag_changes", 0, 1),
     ("mcat_tag_search", 1, 9),
     ("mcat_tag_tracks", 2, 2),
+    ("mcat_tag_undo", 1, 1),
     ("mcat_version", 0, 0),
     ("move", 2, 2),
     ("moveid", 2, 2),
@@ -175,6 +179,7 @@ struct State {
     last_scan: Option<SystemTime>,
     scanning: bool,
     pending_scan: Option<bool>,
+    tag_change: Option<i64>,
 }
 
 struct OutputSlot {
@@ -407,7 +412,7 @@ pub async fn serve_with_paths(
 }
 
 fn create_server(
-    library: Library,
+    mut library: Library,
     paths: ServerPaths,
     last_scan: Option<SystemTime>,
     output_config: OutputsConfig,
@@ -420,6 +425,9 @@ fn create_server(
         config_path,
         musicbrainz,
     } = paths;
+    if let Err(error) = library.recover_retags() {
+        tracing::error!(%error, "Cannot recover tag changes");
+    }
     let musicbrainz = match musicbrainz {
         Some(client) => client,
         None => {
@@ -479,6 +487,7 @@ fn create_server(
             last_scan,
             scanning: false,
             pending_scan: None,
+            tag_change: None,
         }),
         dupes: Mutex::default(),
         editions: Mutex::default(),
@@ -507,9 +516,12 @@ fn local_only(command: &str) -> bool {
             | "mcat_dupes_trash"
             | "mcat_editions_trash"
             | "mcat_tag"
+            | "mcat_tag_apply"
             | "mcat_tag_cancel"
+            | "mcat_tag_changes"
             | "mcat_tag_search"
             | "mcat_tag_tracks"
+            | "mcat_tag_undo"
             | "mcat_version"
     )
 }
@@ -905,9 +917,12 @@ impl Server {
             "mcat_editions_songs" => self.list_edition_songs(&args, out)?,
             "mcat_editions_trash" => self.trash_editions(&args)?,
             "mcat_tag" => self.list_tag_search(&args, out)?,
+            "mcat_tag_apply" => self.apply_tag_change(&args, out)?,
             "mcat_tag_cancel" => self.cancel_tag_search(&args[0])?,
+            "mcat_tag_changes" => self.list_tag_changes(&args, out)?,
             "mcat_tag_search" => self.start_tag_search(&args, out)?,
             "mcat_tag_tracks" => self.list_tag_tracks(&args, out)?,
+            "mcat_tag_undo" => self.undo_tag_change(&args[0], out)?,
             "mcat_version" => self.write_version(out),
             "albumart" | "readpicture" => {
                 self.artwork(command, &args, *binary_limit, out).await?;
@@ -1189,18 +1204,28 @@ impl Server {
         state.scanning = true;
         let _ = self.events.send("update");
         let server = Arc::clone(self);
-        tokio::task::spawn_blocking(move || server.scan(force));
+        tokio::task::spawn_blocking(move || server.scan(force, None));
     }
 
-    fn scan(&self, mut force: bool) {
+    fn scan(&self, mut force: bool, mut tag_change: Option<i64>) {
+        let (db_path, music_dir) = (&self.db_path, &self.music_dir);
         loop {
-            let result = Library::open(&self.db_path, &self.music_dir).and_then(|mut library| {
+            let result = panic::catch_unwind(|| {
+                let mut library = Library::open(db_path, music_dir)?;
                 if force {
                     library.rescan()
                 } else {
                     library.update()
                 }
-            });
+            })
+            .unwrap_or_else(|_| Err(io::Error::other("library scan panicked").into()));
+            if let Err(error) = &result
+                && let Some(id) = tag_change.take()
+            {
+                tracing::error!(change = id, %error, "Tag change scan failed, retrying");
+                self.recover_tag_changes();
+                continue;
+            }
             let mut state = self.state.lock().unwrap();
             match result {
                 Ok(stats) => {

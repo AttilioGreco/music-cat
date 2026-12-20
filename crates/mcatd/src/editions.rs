@@ -160,6 +160,12 @@ impl Search {
     pub(super) fn busy(&self) -> Result<()> {
         match self.state {
             State::Scanning(_) => Err(Error(56, "edition search already running")),
+            _ => self.trash_busy(),
+        }
+    }
+
+    pub(super) fn trash_busy(&self) -> Result<()> {
+        match self.state {
             State::Trashing { .. } => Err(Error(56, "edition trash already running")),
             _ => Ok(()),
         }
@@ -379,6 +385,7 @@ impl Server {
         let (snapshot, removed) = {
             let dupes = self.dupes.lock().unwrap();
             let mut search = self.editions.lock().unwrap();
+            self.tag_change_busy()?;
             search.busy()?;
             if let Some(dupes) = dupes.as_ref() {
                 dupes.busy()?;

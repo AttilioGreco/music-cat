@@ -1,6 +1,8 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
+    fs::Metadata,
     io::Write as _,
+    panic::{self, AssertUnwindSafe},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -9,7 +11,8 @@ use std::{
 };
 
 use mcat_core::{
-    Track,
+    Library, Track,
+    retag::{self, Field, RetagChange, Values},
     tagger::{
         Confidence, Match, Ranking, Release, SearchTerms, Song, rank, read_song, search_terms,
     },
@@ -30,6 +33,8 @@ const MAX_EXTRA_EDITIONS: usize = 3;
 // Distances are compared before rounding similarity for display.
 const AMBIGUOUS_GAP: f64 = 0.05;
 const NO_SEARCH: Error = Error(50, "no such search");
+const NO_CHANGE: Error = Error(50, "no such change");
+const CHANGE_BUSY: Error = Error(56, "a tag change is already running");
 
 #[derive(Default)]
 struct Options {
@@ -89,9 +94,17 @@ enum State {
 struct Proposals {
     paths: Vec<String>,
     songs: Vec<Song>,
+    frozen: Vec<Frozen>,
     releases: Vec<Release>,
     ranking: Ranking,
 }
+
+struct Frozen {
+    metadata: Metadata,
+    values: std::result::Result<Values, String>,
+}
+
+type Expected = HashMap<String, (Metadata, Option<String>)>;
 
 impl Server {
     pub(super) fn start_tag_search(
@@ -219,6 +232,7 @@ impl Server {
         let root = self.music_dir.canonicalize().ok();
         let mut paths = Vec::new();
         let mut songs = Vec::new();
+        let mut frozen = Vec::new();
         let mut skipped = 0;
         for track in tracks {
             if cancel.load(Ordering::Relaxed) {
@@ -228,13 +242,16 @@ impl Server {
                 && let Some(metadata) = library_file_metadata(root, &track)
                 && let Some(file) = VerifiedFile::from_metadata(root, &track.path, &metadata)
                 && let Ok(song) = read_song(&file.path)
-                && file.unchanged()
             {
-                paths.push(track.path);
-                songs.push(song);
-            } else {
-                skipped += 1;
+                let values = retag::read_values(&file.path).map_err(|error| error.to_string());
+                if file.unchanged() {
+                    paths.push(track.path);
+                    songs.push(song);
+                    frozen.push(Frozen { metadata, values });
+                    continue;
+                }
             }
+            skipped += 1;
         }
         self.update_tag_search(|search| search.skipped = skipped);
         musicbrainz::check_cancel(cancel)?;
@@ -259,6 +276,7 @@ impl Server {
             return Ok(Proposals {
                 paths,
                 songs,
+                frozen,
                 releases,
                 ranking,
             });
@@ -342,6 +360,7 @@ impl Server {
         Ok(Proposals {
             paths,
             songs,
+            frozen,
             releases,
             ranking,
         })
@@ -398,23 +417,302 @@ impl Server {
     pub(super) fn list_tag_tracks(&self, args: &[String], out: &mut Vec<u8>) -> Result<()> {
         let (id, index): (u64, usize) = (number(&args[0])?, number(&args[1])?);
         let slot = self.tag_search.lock().unwrap();
-        let search = slot
-            .as_ref()
-            .filter(|search| search.id == id)
-            .ok_or(NO_SEARCH)?;
-        if let State::Done(proposals) = &search.state
-            && let Some((release, matched)) = proposals
-                .ranking
-                .albums
-                .iter()
-                .flat_map(|album| &album.releases)
-                .nth(index)
-        {
-            proposals.list_tracks(&proposals.releases[*release], matched, out);
-            return Ok(());
-        }
-        Err(Error(50, "no such proposal"))
+        let (proposals, release, matched) = proposal(slot.as_ref(), id, index)?;
+        proposals.list_tracks(release, matched, out);
+        Ok(())
     }
+
+    pub(super) fn apply_tag_change(
+        self: &Arc<Self>,
+        args: &[String],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let (id, index) = (number(&args[0])?, number(&args[1])?);
+        let (release_id, label, edits, expected) = {
+            let slot = self.tag_search.lock().unwrap();
+            let (proposals, release, matched) = proposal(slot.as_ref(), id, index)?;
+            let mut edits = Vec::new();
+            let mut expected = Expected::new();
+            for &(song, track) in &matched.pairs {
+                let path = &proposals.paths[song];
+                let frozen = &proposals.frozen[song];
+                let (values, refusal) = match &frozen.values {
+                    Ok(old) => {
+                        let new = retag::changes(old, release, &release.tracks[track]);
+                        if new.is_empty() {
+                            continue;
+                        }
+                        (new, None)
+                    }
+                    Err(reason) => (Values::new(), Some(reason.clone())),
+                };
+                edits.push((path.clone(), values));
+                expected.insert(path.clone(), (frozen.metadata.clone(), refusal));
+            }
+            (
+                release.id.clone(),
+                format!("{} - {}", release.artist, release.title),
+                edits,
+                expected,
+            )
+        };
+        self.start_tag_change(out, expected, |library| {
+            if edits.is_empty() {
+                return Err(Error(50, "nothing to change"));
+            }
+            Ok(library.create_retag(&release_id, &label, &edits)?)
+        })
+    }
+
+    pub(super) fn undo_tag_change(self: &Arc<Self>, id: &str, out: &mut Vec<u8>) -> Result<()> {
+        let id = number(id)?;
+        self.start_tag_change(out, Expected::new(), |library| {
+            library.retag_change(id)?.ok_or(NO_CHANGE)?;
+            match library.undo_retag(id) {
+                Err(mcat_core::Error::Retag(reason)) if reason == "nothing to undo" => {
+                    Err(Error(50, "nothing to undo"))
+                }
+                result => Ok(result?),
+            }
+        })
+    }
+
+    pub(super) fn tag_change_busy(&self) -> Result<()> {
+        if self.state.lock().unwrap().tag_change.is_some() {
+            return Err(CHANGE_BUSY);
+        }
+        Ok(())
+    }
+
+    fn start_tag_change(
+        self: &Arc<Self>,
+        out: &mut Vec<u8>,
+        expected: Expected,
+        create: impl FnOnce(&mut Library) -> Result<i64>,
+    ) -> Result<()> {
+        let id = {
+            // Mutation admission takes dupes, editions, then state. Playback takes
+            // transitions before state and never needs the search locks.
+            let dupes = self.dupes.lock().unwrap();
+            let editions = self.editions.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            if state.tag_change.is_some() {
+                return Err(CHANGE_BUSY);
+            }
+            if let Some(dupes) = dupes.as_ref() {
+                dupes.trash_busy()?;
+            }
+            editions.trash_busy()?;
+            if state.scanning {
+                return Err(Error(56, "the library is being updated, try again"));
+            }
+            let id = create(&mut state.library)?;
+            state.tag_change = Some(id);
+            state.scanning = true;
+            let _ = self.events.send("update");
+            let _ = self.tag_events.send(());
+            id
+        };
+        let _ = writeln!(out, "change: {id}");
+        let server = Arc::clone(self);
+        tokio::task::spawn_blocking(move || server.run_tag_change(id, &expected));
+        Ok(())
+    }
+
+    fn run_tag_change(self: &Arc<Self>, id: i64, expected: &Expected) {
+        match panic::catch_unwind(AssertUnwindSafe(|| self.write_tag_change(id, expected))) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::error!(change = id, %error, "Tag change failed");
+                self.recover_tag_changes();
+            }
+            Err(_) => {
+                tracing::error!(change = id, "Tag change worker panicked");
+                self.recover_tag_changes();
+            }
+        }
+        self.scan(false, Some(id));
+        let mut state = self.state.lock().unwrap();
+        state.tag_change = None;
+        let _ = self.tag_events.send(());
+    }
+
+    pub(super) fn recover_tag_changes(&self) {
+        match panic::catch_unwind(AssertUnwindSafe(|| {
+            Library::open(&self.db_path, &self.music_dir)
+                .and_then(|mut library| library.recover_retags())
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::error!(%error, "Cannot recover tag changes"),
+            Err(_) => tracing::error!("Tag change recovery panicked"),
+        }
+    }
+
+    fn write_tag_change(&self, id: i64, expected: &Expected) -> mcat_core::Result<()> {
+        let mut library = Library::open(&self.db_path, &self.music_dir)?;
+        let mut interrupted = false;
+        for file in library.retag_files(id)? {
+            let frozen = expected.get(&file.path);
+            let result = if let Some((_, Some(reason))) = frozen {
+                library.skip_unstaged_retag(id, &file.path, reason)
+            } else {
+                self.write_tag_file(&mut library, id, &file.path, frozen.map(|(meta, _)| meta))
+            };
+            let _ = self.tag_events.send(());
+            if let Err(mcat_core::Error::Io(error)) = result {
+                // Recovery can tell whether replacement already happened.
+                tracing::warn!(change = id, path = %file.path, %error, "Tag file change failed");
+                interrupted = true;
+            } else {
+                result?;
+            }
+        }
+        if interrupted {
+            library.recover_retags()?;
+        }
+        library.finish_retag(id)
+    }
+
+    fn write_tag_file(
+        &self,
+        library: &mut Library,
+        id: i64,
+        path: &str,
+        expected: Option<&Metadata>,
+    ) -> mcat_core::Result<()> {
+        let Some(staged) = library.stage_retag(id, path, expected)? else {
+            return Ok(());
+        };
+        let transition = self.transitions.lock().unwrap();
+        let in_use = {
+            let mut state = self.state.lock().unwrap();
+            panic::catch_unwind(AssertUnwindSafe(|| {
+                let _callback = self.sync_output(&mut state);
+                state.player.uses_path(path)
+            }))
+        };
+        let result = in_use.and_then(|in_use| {
+            panic::catch_unwind(AssertUnwindSafe(|| {
+                if in_use {
+                    library.skip_retag(staged, "in use")
+                } else {
+                    library.commit_retag(staged)
+                }
+            }))
+        });
+        drop(transition);
+        result.unwrap_or_else(|error| panic::resume_unwind(error))
+    }
+
+    pub(super) fn list_tag_changes(&self, args: &[String], out: &mut Vec<u8>) -> Result<()> {
+        let id = args.first().map(|arg| number(arg)).transpose()?;
+        let state = self.state.lock().unwrap();
+        let library = &state.library;
+        if let Some(id) = id {
+            let change = library.retag_change(id)?.ok_or(NO_CHANGE)?;
+            list_change(&change, state.tag_change, out);
+            for file in library.retag_files(id)? {
+                text(out, "file", &file.path);
+                text(out, "status", &file.status);
+                optional_text(out, "reason", file.reason.as_deref());
+                for (field, key) in TAG_FIELDS {
+                    if file.new_tags.contains_key(&field)
+                        || (field == Field::Date && file.new_tags.contains_key(&Field::Year))
+                    {
+                        let old = file
+                            .original_tags
+                            .as_ref()
+                            .and_then(|old| tag_value(old, field));
+                        let new = tag_value(&file.new_tags, field);
+                        optional_text(out, &format!("old_{key}"), old.as_deref());
+                        optional_text(out, &format!("new_{key}"), new.as_deref());
+                    }
+                }
+            }
+        } else {
+            for change in library.retag_changes(20)? {
+                list_change(&change, state.tag_change, out);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn proposal(
+    search: Option<&Search>,
+    id: u64,
+    index: usize,
+) -> Result<(&Proposals, &Release, &Match)> {
+    let search = search.filter(|search| search.id == id).ok_or(NO_SEARCH)?;
+    if let State::Done(proposals) = &search.state
+        && let Some((release, matched)) = proposals
+            .ranking
+            .albums
+            .iter()
+            .flat_map(|album| &album.releases)
+            .nth(index)
+    {
+        return Ok((proposals, &proposals.releases[*release], matched));
+    }
+    Err(Error(50, "no such proposal"))
+}
+
+const TAG_FIELDS: [(Field, &str); 11] = [
+    (Field::Title, "title"),
+    (Field::Artist, "artist"),
+    (Field::Album, "album"),
+    (Field::AlbumArtist, "albumartist"),
+    (Field::Date, "year"),
+    (Field::Track, "track"),
+    (Field::Disc, "disc"),
+    (Field::ReleaseId, "release"),
+    (Field::ReleaseGroupId, "releasegroup"),
+    (Field::RecordingId, "recording"),
+    (Field::ReleaseTrackId, "releasetrack"),
+];
+
+fn tag_value(values: &Values, field: Field) -> Option<String> {
+    let join = |field| {
+        values.get(&field).and_then(|values| {
+            let value = values
+                .iter()
+                .map(String::as_str)
+                .filter(|value| !value.is_empty())
+                .collect::<Vec<_>>()
+                .join("; ");
+            (!value.is_empty()).then_some(value)
+        })
+    };
+    join(field).or_else(|| {
+        if field == Field::Date {
+            join(Field::Year)
+        } else {
+            None
+        }
+    })
+}
+
+fn list_change(change: &RetagChange, active: Option<i64>, out: &mut Vec<u8>) {
+    // The journal can finish before the scan has published the new tags.
+    let running = active == Some(change.id);
+    let _ = writeln!(out, "change: {}\ncreated: {}", change.id, change.created_at);
+    text(
+        out,
+        "state",
+        if running { "running" } else { &change.status },
+    );
+    text(out, "label", &change.label);
+    optional_number(out, "undo_of", change.undo_of);
+    let done = change.written + change.skipped + change.conflict;
+    let _ = write!(
+        out,
+        "total: {}\ndone: {done}\nwritten: {}\nskipped: {}\nconflict: {}\ncan_undo: {}\n",
+        change.pending + done,
+        change.written,
+        change.skipped,
+        change.conflict,
+        u8::from(change.can_undo && !running),
+    );
 }
 
 fn text(out: &mut Vec<u8>, key: &str, value: &str) {
@@ -487,11 +785,20 @@ impl Proposals {
         pairs.sort_unstable_by_key(|&(_, track)| track);
         for (song, track) in pairs {
             text(out, "file", &self.paths[song]);
+            let frozen = &self.frozen[song].values;
             let (song, track) = (&self.songs[song], &release.tracks[track]);
-            text(out, "old_title", &song.title);
-            text(out, "old_artist", &song.artist);
-            text(out, "old_album", &song.album);
-            text(out, "old_albumartist", &song.album_artist);
+            let old = |field, fallback: Option<&str>| match frozen {
+                Ok(values) => tag_value(values, field),
+                Err(_) => fallback.map(str::to_owned),
+            };
+            for (field, key, fallback) in [
+                (Field::Title, "old_title", &song.title),
+                (Field::Artist, "old_artist", &song.artist),
+                (Field::Album, "old_album", &song.album),
+                (Field::AlbumArtist, "old_albumartist", &song.album_artist),
+            ] {
+                text(out, key, &old(field, Some(fallback)).unwrap_or_default());
+            }
             optional_number(out, "old_year", song.year);
             optional_number(out, "old_track", song.track);
             optional_number(out, "old_disc", song.disc);
@@ -505,10 +812,50 @@ impl Proposals {
                 "new_track: {}\nnew_disc: {}\n",
                 track.number, track.disc
             );
-            text(out, "new_release", &release.id);
-            text(out, "new_releasegroup", &release.group_id);
-            text(out, "new_recording", &track.recording_id);
-            text(out, "new_releasetrack", &track.release_track_id);
+            for (field, key, new, fallback) in [
+                (
+                    Field::ReleaseId,
+                    "release",
+                    &release.id,
+                    song.release_id.as_deref(),
+                ),
+                (
+                    Field::ReleaseGroupId,
+                    "releasegroup",
+                    &release.group_id,
+                    None,
+                ),
+                (
+                    Field::RecordingId,
+                    "recording",
+                    &track.recording_id,
+                    song.recording_id.as_deref(),
+                ),
+                (
+                    Field::ReleaseTrackId,
+                    "releasetrack",
+                    &track.release_track_id,
+                    song.release_track_id.as_deref(),
+                ),
+            ] {
+                optional_text(out, &format!("old_{key}"), old(field, fallback).as_deref());
+                text(out, &format!("new_{key}"), new);
+            }
+            let count = match frozen {
+                Ok(values) => {
+                    let changes = retag::changes(values, release, track);
+                    changes.len()
+                        - usize::from(
+                            changes.contains_key(&Field::Year)
+                                && changes.contains_key(&Field::Date),
+                        )
+                }
+                Err(reason) => {
+                    text(out, "refused", reason);
+                    0
+                }
+            };
+            let _ = writeln!(out, "changes: {count}");
         }
         for &song in &matched.extra_songs {
             text(out, "extra", &self.paths[song]);
@@ -532,7 +879,7 @@ mod tests {
 
     use lofty::{
         config::WriteOptions,
-        tag::{Accessor, ItemKey, Tag, TagExt, TagType},
+        tag::{Accessor, ItemKey, ItemValue, Tag, TagExt, TagItem, TagType},
     };
     use mcat_core::Library;
     use serde_json::{Value, json};
@@ -564,16 +911,33 @@ mod tests {
         fs::create_dir_all(music.join("records")).unwrap();
         for &(name, title, album, track) in songs {
             let path = music.join("records").join(name);
-            let mut wav = b"RIFF".to_vec();
-            wav.extend(16_036_u32.to_le_bytes());
-            wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
-            wav.extend(8_000_u32.to_le_bytes());
-            wav.extend(16_000_u32.to_le_bytes());
-            wav.extend(b"\x02\0\x10\0data");
-            wav.extend(16_000_u32.to_le_bytes());
-            wav.resize(16_044, 0);
-            fs::write(&path, wav).unwrap();
-            let mut tag = Tag::new(TagType::Id3v2);
+            let kind = if name.ends_with(".flac") {
+                fs::write(
+                    &path,
+                    include_bytes!("../../mcat-core/tests/data/fixture.flac"),
+                )
+                .unwrap();
+                TagType::VorbisComments
+            } else if name.ends_with(".mp3") {
+                fs::write(
+                    &path,
+                    include_bytes!("../../mcat-core/tests/data/id3v24.mp3"),
+                )
+                .unwrap();
+                TagType::Id3v2
+            } else {
+                let mut wav = b"RIFF".to_vec();
+                wav.extend(16_036_u32.to_le_bytes());
+                wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+                wav.extend(8_000_u32.to_le_bytes());
+                wav.extend(16_000_u32.to_le_bytes());
+                wav.extend(b"\x02\0\x10\0data");
+                wav.extend(16_000_u32.to_le_bytes());
+                wav.resize(16_044, 0);
+                fs::write(&path, wav).unwrap();
+                TagType::Id3v2
+            };
+            let mut tag = Tag::new(kind);
             tag.set_title(title.into());
             tag.set_artist("The Beatles".into());
             if !album.is_empty() {
@@ -581,17 +945,41 @@ mod tests {
             }
             tag.set_track(track);
             tag.insert_text(ItemKey::AlbumArtist, "The Beatles".into());
+            if kind == TagType::VorbisComments {
+                tag.push(TagItem::new(
+                    ItemKey::TrackArtist,
+                    ItemValue::Text("Guest".into()),
+                ));
+                for key in [
+                    ItemKey::MusicBrainzReleaseId,
+                    ItemKey::MusicBrainzReleaseGroupId,
+                    ItemKey::MusicBrainzRecordingId,
+                    ItemKey::MusicBrainzTrackId,
+                ] {
+                    tag.insert_text(key, NEAREST.into());
+                }
+            }
             tag.save_to_path(&path, WriteOptions::default()).unwrap();
         }
         let db_path = temp.path().join("library.db");
         let mut library = Library::open(&db_path, &music).unwrap();
         library.update().unwrap();
-        let server = create_server(
+        (temp, fixture_server(library, db_path, music, musicbrainz))
+    }
+
+    fn fixture_server(
+        library: Library,
+        db_path: std::path::PathBuf,
+        music: std::path::PathBuf,
+        musicbrainz: Option<musicbrainz::Client>,
+    ) -> Arc<Server> {
+        let playlist_dir = db_path.with_file_name("playlists");
+        create_server(
             library,
             ServerPaths {
                 db_path,
                 music_dir: music,
-                playlist_dir: temp.path().join("playlists"),
+                playlist_dir,
                 config_path: None,
                 musicbrainz,
             },
@@ -599,8 +987,7 @@ mod tests {
             OutputConfig::Null.into(),
             None,
         )
-        .unwrap();
-        (temp, server)
+        .unwrap()
     }
 
     async fn greet(client: &mut Client) {
@@ -659,6 +1046,368 @@ mod tests {
 
     fn ok(body: Value) -> (&'static str, &'static str, String) {
         ("200 OK", "", body.to_string())
+    }
+
+    async fn search_release(client: &mut Client) -> u64 {
+        let id = start(
+            client,
+            &format!("mcat_tag_search records release {RELEASE_ID}"),
+        )
+        .await;
+        let status = finished(client, id).await;
+        assert!(status.contains("state: done\n"), "{status}");
+        id
+    }
+
+    async fn change(client: &mut Client, line: &str) -> i64 {
+        let response = command(client, line).await;
+        let (id, rest) = response
+            .strip_prefix("change: ")
+            .and_then(|response| response.split_once('\n'))
+            .unwrap_or_else(|| panic!("{response}"));
+        assert_eq!(rest, "OK\n");
+        id.parse().unwrap()
+    }
+
+    async fn change_finished(client: &mut Client, id: i64) -> String {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                assert_eq!(
+                    command(client, "idle mcat_tag").await,
+                    "changed: mcat_tag\nOK\n"
+                );
+                let detail = command(client, &format!("mcat_tag_changes {id}")).await;
+                if detail.contains("\nstate: done\n") {
+                    return detail;
+                }
+                assert!(detail.contains("\nstate: running\n"), "{detail}");
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn hold_transitions(server: &Arc<Server>) -> tokio::sync::oneshot::Sender<()> {
+        let (held, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let server = Arc::clone(server);
+        tokio::task::spawn_blocking(move || {
+            let _guard = server.transitions.lock().unwrap();
+            held.send(()).unwrap();
+            let _ = wait.blocking_recv();
+        });
+        ready.await.unwrap();
+        release
+    }
+
+    #[tokio::test]
+    async fn tag_change_writes_preview_updates_library_and_undoes() {
+        let stub = Stub::with_bodies(vec![ok(release(RELEASE_ID, 3))]);
+        let (_temp, server) = fixture(
+            &[
+                ("one.flac", "Come Togethr", "Abbey Road", 1),
+                ("two.mp3", "Somethin", "Abbey Road", 2),
+                ("three.wav", "Maxwell’s Silver Hammer", "Abbey Road", 3),
+            ],
+            Some(stub.client()),
+        );
+        let mut client = connect(&server);
+        greet(&mut client).await;
+        let files = ["one.flac", "two.mp3", "three.wav"].map(|name| format!("records/{name}"));
+        let paths = files.each_ref().map(|name| server.music_dir.join(name));
+        let before = paths[..2]
+            .iter()
+            .map(|path| retag::read_values(path).unwrap())
+            .collect::<Vec<_>>();
+        let wav = fs::read(&paths[2]).unwrap();
+        let search = search_release(&mut client).await;
+        let preview = command(&mut client, &format!("mcat_tag_tracks {search} 0")).await;
+        assert!(
+            preview.contains("old_artist: The Beatles; Guest\n"),
+            "{preview}"
+        );
+        for key in ["release", "releasegroup", "recording", "releasetrack"] {
+            assert!(
+                preview.contains(&format!("old_{key}: {NEAREST}\n")),
+                "{preview}"
+            );
+        }
+        assert!(
+            preview.contains("refused: Unsupported audio format\nchanges: 0\n"),
+            "{preview}"
+        );
+        assert_eq!(
+            command(&mut client, &format!("mcat_tag_apply {search} 1")).await,
+            "ACK [50@0] {mcat_tag_apply} no such proposal\n"
+        );
+        let apply = format!("mcat_tag_apply {search} 0");
+        let id = change(&mut client, &apply).await;
+        let detail = change_finished(&mut client, id).await;
+        assert!(detail.contains("label: The Beatles - Abbey Road\ntotal: 3\ndone: 3\nwritten: 2\nskipped: 1\nconflict: 0\ncan_undo: 1\n"), "{detail}");
+        assert!(
+            detail.contains(
+                "file: records/three.wav\nstatus: skipped\nreason: Unsupported audio format\n"
+            ),
+            "{detail}"
+        );
+        assert_eq!(fs::read(&paths[2]).unwrap(), wav);
+        for (file, path) in files[..2].iter().zip(&paths) {
+            let preview = preview.split_once(&format!("file: {file}\n")).unwrap().1;
+            let preview = preview.split("file: ").next().unwrap();
+            let values = retag::read_values(path).unwrap();
+            for (field, key) in TAG_FIELDS {
+                let (_, tail) = preview.split_once(&format!("\nnew_{key}: ")).unwrap();
+                assert_eq!(
+                    tag_value(&values, field).as_deref(),
+                    tail.lines().next(),
+                    "{file} {key}"
+                );
+            }
+            let title = tag_value(&values, Field::Title).unwrap();
+            let info = command(&mut client, &format!("lsinfo {file}")).await;
+            assert!(info.contains(&format!("Title: {title}\n")), "{info}");
+            assert!(info.contains("Date: 1969\n"), "{info}");
+        }
+
+        let after = paths.each_ref().map(|path| fs::read(path).unwrap());
+        let repeated = change(&mut client, &apply).await;
+        let detail = change_finished(&mut client, repeated).await;
+        assert!(detail.contains("written: 0\nskipped: 3\n"), "{detail}");
+        assert_eq!(
+            detail.matches("reason: changed since the search\n").count(),
+            2
+        );
+        assert_eq!(after, paths.each_ref().map(|path| fs::read(path).unwrap()));
+
+        let held = hold_transitions(&server).await;
+        let undo = change(&mut client, &format!("mcat_tag_undo {id}")).await;
+        assert_eq!(
+            command(&mut client, &format!("mcat_tag_undo {id}")).await,
+            "ACK [56@0] {mcat_tag_undo} a tag change is already running\n"
+        );
+        for trash in ["mcat_dupes_trash", "mcat_editions_trash"] {
+            assert_eq!(
+                command(&mut client, &format!("{trash} 1 0 0")).await,
+                format!("ACK [56@0] {{{trash}}} a tag change is already running\n")
+            );
+        }
+        server.start_scan(true);
+        assert_eq!(server.state.lock().unwrap().pending_scan, Some(true));
+        held.send(()).unwrap();
+        let detail = change_finished(&mut client, undo).await;
+        assert!(
+            detail.contains(&format!("undo_of: {id}\ntotal: 2\ndone: 2\nwritten: 2\n")),
+            "{detail}"
+        );
+        assert!(!server.state.lock().unwrap().scanning);
+        for (path, old) in paths.iter().zip(before) {
+            assert_eq!(retag::read_values(path).unwrap(), old);
+        }
+        let info = command(&mut client, "lsinfo records/one.flac").await;
+        assert!(info.contains("Title: Come Togethr\n"), "{info}");
+        assert_eq!(
+            command(&mut client, &format!("mcat_tag_undo {id}")).await,
+            "ACK [50@0] {mcat_tag_undo} nothing to undo\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn tag_change_skips_loaded_file_and_later_applies_it() {
+        let stub = Stub::with_bodies(vec![ok(release(RELEASE_ID, 2))]);
+        let (_temp, server) = fixture(
+            &[
+                ("one.flac", "Come Togethr", "Abbey Road", 1),
+                ("two.mp3", "Somethin", "Abbey Road", 2),
+            ],
+            Some(stub.client()),
+        );
+        let mut client = connect(&server);
+        greet(&mut client).await;
+        let search = search_release(&mut client).await;
+        let apply = format!("mcat_tag_apply {search} 0");
+        server.state.lock().unwrap().scanning = true;
+        assert_eq!(
+            command(&mut client, &apply).await,
+            "ACK [56@0] {mcat_tag_apply} the library is being updated, try again\n"
+        );
+        server.state.lock().unwrap().scanning = false;
+        for line in ["add records/one.flac", "play", "pause 1"] {
+            assert_eq!(command(&mut client, line).await, "OK\n");
+        }
+        let path = server.music_dir.join("records/one.flac");
+        let before = fs::read(&path).unwrap();
+        let id = change(&mut client, &apply).await;
+        let detail = change_finished(&mut client, id).await;
+        assert!(detail.contains("written: 1\nskipped: 1\n"), "{detail}");
+        assert!(
+            detail.contains("file: records/one.flac\nstatus: skipped\nreason: in use\n"),
+            "{detail}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(command(&mut client, "stop").await, "OK\n");
+
+        let next = search_release(&mut client).await;
+        assert_eq!(
+            command(&mut client, &apply).await,
+            "ACK [50@0] {mcat_tag_apply} no such search\n"
+        );
+        let id = change(&mut client, &format!("mcat_tag_apply {next} 0")).await;
+        let detail = change_finished(&mut client, id).await;
+        assert!(
+            detail.contains("total: 1\ndone: 1\nwritten: 1\nskipped: 0\n"),
+            "{detail}"
+        );
+        assert_eq!(
+            retag::read_values(&path).unwrap()[&Field::Title],
+            ["Come Together"]
+        );
+        let current = search_release(&mut client).await;
+        assert_eq!(
+            command(&mut client, &format!("mcat_tag_apply {current} 0")).await,
+            "ACK [50@0] {mcat_tag_apply} nothing to change\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn tag_change_skips_external_edit_after_preview() {
+        let stub = Stub::with_bodies(vec![ok(release(RELEASE_ID, 1))]);
+        let (_temp, server) = fixture(
+            &[("one.mp3", "Come Togethr", "Abbey Road", 1)],
+            Some(stub.client()),
+        );
+        let mut client = connect(&server);
+        greet(&mut client).await;
+        let search = search_release(&mut client).await;
+        let path = server.music_dir.join("records/one.mp3");
+        let mut external = Tag::new(TagType::Id3v2);
+        external.set_title("External edit".into());
+        external
+            .save_to_path(&path, WriteOptions::default())
+            .unwrap();
+        let edited = fs::read(&path).unwrap();
+        let id = change(&mut client, &format!("mcat_tag_apply {search} 0")).await;
+        let detail = change_finished(&mut client, id).await;
+        assert!(detail.contains("written: 0\nskipped: 1\n"), "{detail}");
+        assert!(
+            detail.contains("reason: changed since the search\n"),
+            "{detail}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), edited);
+    }
+
+    #[tokio::test]
+    async fn tag_change_refuses_while_duplicate_trash_is_running() {
+        let fixture = super::super::dupes::tests::Fixture::new(&[
+            ("A/one.wav", 16_000),
+            ("B/one.wav", 16_000),
+        ]);
+        let mut client = connect(&fixture.server);
+        greet(&mut client).await;
+        for line in ["add B/one.wav", "play", "pause 1"] {
+            assert_eq!(command(&mut client, line).await, "OK\n");
+        }
+        let held = hold_transitions(&fixture.server).await;
+        fixture
+            .server
+            .start_trash(&["1".into(), "0".into(), "0".into()], |_| {
+                panic!("a loaded song must not reach the trash")
+            })
+            .unwrap();
+        assert_eq!(
+            command(&mut client, "mcat_tag_undo 1").await,
+            "ACK [56@0] {mcat_tag_undo} duplicate trash already running\n"
+        );
+        held.send(()).unwrap();
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let progress = command(&mut client, "mcat_dupes").await;
+                if progress.contains("state: done\n") {
+                    assert!(progress.contains("reason: in use\n"), "{progress}");
+                    break;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+            while fixture.server.state.lock().unwrap().scanning {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tag_change_recovers_pending_file_on_startup() {
+        let (_temp, server) = fixture(&[("one.flac", "Come Togethr", "Abbey Road", 1)], None);
+        let (db, music) = (server.db_path.clone(), server.music_dir.clone());
+        drop(server);
+        let file = "records/one.flac";
+        let before = fs::read(music.join(file)).unwrap();
+        let mut library = Library::open(&db, &music).unwrap();
+        let edits = [(
+            file.to_owned(),
+            [(Field::Title, vec!["Changed".into()])].into(),
+        )];
+        let id = library.create_retag(RELEASE_ID, "Pending", &edits).unwrap();
+        assert!(library.stage_retag(id, file, None).unwrap().is_some());
+        assert_eq!(fs::read_dir(music.join("records")).unwrap().count(), 2);
+        let server = fixture_server(library, db, music, None);
+        let mut client = connect(&server);
+        greet(&mut client).await;
+        let detail = command(&mut client, &format!("mcat_tag_changes {id}")).await;
+        assert!(detail.contains("state: done\n"), "{detail}");
+        assert!(
+            detail.contains("status: skipped\nreason: interrupted\n"),
+            "{detail}"
+        );
+        assert_eq!(fs::read(server.music_dir.join(file)).unwrap(), before);
+        assert_eq!(
+            fs::read_dir(server.music_dir.join("records"))
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn tag_change_history_limits_list_and_escapes_text() {
+        let (_temp, server) = fixture(&[], None);
+        let edits = [("records/one.flac".to_owned(), Values::new())];
+        let oldest = {
+            let mut state = server.state.lock().unwrap();
+            let library = &mut state.library;
+            let oldest = library
+                .create_retag(RELEASE_ID, "label\nchange: 99", &edits)
+                .unwrap();
+            library
+                .skip_unstaged_retag(oldest, &edits[0].0, "reason\r\nstatus: written")
+                .unwrap();
+            library.finish_retag(oldest).unwrap();
+            for _ in 0..20 {
+                let id = library.create_retag(RELEASE_ID, "Other", &edits).unwrap();
+                library
+                    .skip_unstaged_retag(id, &edits[0].0, "Other")
+                    .unwrap();
+                library.finish_retag(id).unwrap();
+            }
+            oldest
+        };
+        let mut client = connect(&server);
+        greet(&mut client).await;
+        let list = command(&mut client, "mcat_tag_changes").await;
+        assert_eq!(list.matches("change: ").count(), 20);
+        assert!(
+            list.starts_with(&format!("change: {}\ncreated: ", oldest + 20)),
+            "{list}"
+        );
+        assert!(!list.contains(&format!("change: {oldest}\n")));
+        let detail = command(&mut client, &format!("mcat_tag_changes {oldest}")).await;
+        assert!(detail.contains("label: label change: 99\n"), "{detail}");
+        assert!(
+            detail.contains("reason: reason  status: written\n"),
+            "{detail}"
+        );
+        assert!(!detail.contains("\nchange: 99\n"));
+        assert!(!detail.contains("\nstatus: written\n"));
     }
 
     #[tokio::test]
@@ -862,13 +1611,29 @@ mod tests {
         assert!(!commands.contains("mcat_tag"));
         for (name, args) in [
             ("mcat_tag", ""),
+            ("mcat_tag_apply", "1 0"),
             ("mcat_tag_cancel", "1"),
+            ("mcat_tag_changes", "1"),
             ("mcat_tag_search", "records"),
             ("mcat_tag_tracks", "1 0"),
+            ("mcat_tag_undo", "1"),
         ] {
             assert_eq!(
                 command(&mut remote, &format!("{name} {args}")).await,
                 format!("ACK [4@0] {{{name}}} permission denied\n")
+            );
+        }
+        let commands = command(&mut local, "commands").await;
+        for name in ["mcat_tag_apply", "mcat_tag_changes", "mcat_tag_undo"] {
+            assert!(
+                commands.contains(&format!("command: {name}\n")),
+                "{commands}"
+            );
+        }
+        for name in ["mcat_tag_changes", "mcat_tag_undo"] {
+            assert_eq!(
+                command(&mut local, &format!("{name} 1")).await,
+                format!("ACK [50@0] {{{name}}} no such change\n")
             );
         }
 

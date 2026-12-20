@@ -461,6 +461,26 @@ impl Library {
         self.resolve_retag(staged, Some(reason))
     }
 
+    pub fn skip_unstaged_retag(
+        &mut self,
+        operation: i64,
+        path: &str,
+        reason: &str,
+    ) -> LibraryResult<()> {
+        if self.conn.execute(
+            "UPDATE retag_files SET status = 'skipped', reason = ?3
+             WHERE operation_id = ?1 AND path = ?2 AND status = 'pending' AND hash_after IS NULL
+                 AND EXISTS (SELECT 1 FROM retag_operations WHERE id = ?1 AND status = 'running')",
+            params![operation, path, reason],
+        )? == 0
+        {
+            return Err(Error::Retag(
+                "retag file is not waiting to be staged".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn resolve_retag(&mut self, staged: Staged, reason: Option<&str>) -> LibraryResult<()> {
         if self.root.canonicalize()?.join(&staged.path) != staged.source {
             return Err(Error::Retag(
@@ -583,6 +603,14 @@ impl Library {
     }
 
     pub fn recover_retags(&mut self) -> LibraryResult<()> {
+        // Starting must not wait for the write lock when there is nothing to recover.
+        if !self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM retag_operations WHERE status = 'running')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(());
+        }
         let root = match self.root.canonicalize() {
             Ok(root) if root.is_dir() => root,
             Ok(_) => return Ok(()),
@@ -665,6 +693,18 @@ impl Library {
     }
 
     pub fn retag_changes(&self, limit: usize) -> LibraryResult<Vec<RetagChange>> {
+        self.query_retag_changes(None, limit)
+    }
+
+    pub fn retag_change(&self, id: i64) -> LibraryResult<Option<RetagChange>> {
+        Ok(self.query_retag_changes(Some(id), 1)?.pop())
+    }
+
+    fn query_retag_changes(
+        &self,
+        id: Option<i64>,
+        limit: usize,
+    ) -> LibraryResult<Vec<RetagChange>> {
         let mut query = self.conn.prepare(
             "SELECT o.id, o.created_at, o.status, o.release_mbid, o.label, o.undo_of,
                     count(*) FILTER (WHERE f.status = 'pending'),
@@ -678,23 +718,31 @@ impl Library {
                             WHERE undo.undo_of = o.id AND u.path = f.path AND u.status = 'written'
                         ) THEN 1 ELSE 0 END)
              FROM retag_operations o LEFT JOIN retag_files f ON f.operation_id = o.id
+             WHERE o.id BETWEEN ?2 AND ?3
              GROUP BY o.id ORDER BY o.id DESC LIMIT ?1",
         )?;
-        let rows = query.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
-            Ok(RetagChange {
-                id: row.get(0)?,
-                created_at: row.get(1)?,
-                status: row.get(2)?,
-                release_mbid: row.get(3)?,
-                label: row.get(4)?,
-                undo_of: row.get(5)?,
-                pending: row.get::<_, i64>(6)? as usize,
-                written: row.get::<_, i64>(7)? as usize,
-                skipped: row.get::<_, i64>(8)? as usize,
-                conflict: row.get::<_, i64>(9)? as usize,
-                can_undo: row.get(10)?,
-            })
-        })?;
+        let rows = query.query_map(
+            params![
+                i64::try_from(limit).unwrap_or(i64::MAX),
+                id.unwrap_or(i64::MIN),
+                id.unwrap_or(i64::MAX),
+            ],
+            |row| {
+                Ok(RetagChange {
+                    id: row.get(0)?,
+                    created_at: row.get(1)?,
+                    status: row.get(2)?,
+                    release_mbid: row.get(3)?,
+                    label: row.get(4)?,
+                    undo_of: row.get(5)?,
+                    pending: row.get::<_, i64>(6)? as usize,
+                    written: row.get::<_, i64>(7)? as usize,
+                    skipped: row.get::<_, i64>(8)? as usize,
+                    conflict: row.get::<_, i64>(9)? as usize,
+                    can_undo: row.get(10)?,
+                })
+            },
+        )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

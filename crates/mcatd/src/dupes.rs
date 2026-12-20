@@ -117,6 +117,12 @@ impl Search {
     pub(super) fn busy(&self) -> Result<()> {
         match self.state {
             SearchState::Scanning(_) => Err(Error(56, "duplicate search already running")),
+            _ => self.trash_busy(),
+        }
+    }
+
+    pub(super) fn trash_busy(&self) -> Result<()> {
+        match self.state {
             SearchState::Trashing { .. } => Err(Error(56, "duplicate trash already running")),
             _ => Ok(()),
         }
@@ -263,7 +269,7 @@ impl Server {
         self.start_trash(args, trash_path)
     }
 
-    fn start_trash(
+    pub(super) fn start_trash(
         self: &Arc<Self>,
         args: &[String],
         trash: impl Fn(&Path) -> io::Result<()> + Send + 'static,
@@ -273,6 +279,7 @@ impl Server {
         let keep: usize = number(&args[2])?;
         let (group, removed) = {
             let mut search = self.dupes.lock().unwrap();
+            self.tag_change_busy()?;
             if let Some(search) = search.as_ref() {
                 search.busy()?;
             }
