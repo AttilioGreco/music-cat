@@ -14,7 +14,7 @@ use lofty::{
     probe::Probe,
     tag::{ItemKey, ItemValue, Tag, TagExt, TagItem, TagType},
 };
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use symphonia::{
     core::{codecs::CodecParameters, formats::probe::Hint, io::MediaSourceStream},
@@ -363,7 +363,7 @@ impl Library {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (new_tags, undo_hash, position) = tx.query_row(
+        let (new_tags, mut undo_hash, position) = tx.query_row(
             "SELECT f.new_tags, f.hash_before,
                     (SELECT count(*) FROM retag_files
                      WHERE operation_id = f.operation_id AND rowid < f.rowid)
@@ -403,7 +403,9 @@ impl Library {
         };
         if let Some(expected_hash) = undo_hash {
             match hash_file(&source) {
-                Ok(actual) if actual == expected_hash => {}
+                Ok(actual) if undone_to(&tx, path, actual, expected_hash)? => {
+                    undo_hash = Some(actual);
+                }
                 Ok(_) => return refuse(tx, "conflict", conflict),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     return refuse(tx, "conflict", conflict);
@@ -770,6 +772,37 @@ impl Library {
         }
         Ok(files)
     }
+}
+
+/// Undoing restores tags, not bytes, so after later changes are undone the file has the
+/// tags of an earlier state under another hash. The journal links the two.
+fn undone_to(
+    conn: &Connection,
+    path: &str,
+    mut actual: [u8; 32],
+    wanted: [u8; 32],
+) -> rusqlite::Result<bool> {
+    let mut query = conn.prepare(
+        "SELECT undone.hash_before, o.undo_of
+         FROM retag_files u JOIN retag_operations o ON o.id = u.operation_id
+         JOIN retag_files undone ON undone.operation_id = o.undo_of AND undone.path = u.path
+         WHERE u.path = ?1 AND u.hash_after = ?2 AND u.status = 'written' AND o.id < ?3
+         ORDER BY o.id DESC LIMIT 1",
+    )?;
+    // Each step moves to an older operation, so this ends.
+    let mut before = i64::MAX;
+    while actual != wanted {
+        let step = query
+            .query_row(params![path, actual, before], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        let Some(step) = step else {
+            return Ok(false);
+        };
+        (actual, before) = step;
+    }
+    Ok(true)
 }
 
 fn encode_tags(values: &Values) -> LibraryResult<String> {
@@ -2301,6 +2334,34 @@ mod tests {
     fn write_retag(db: &mut Library, operation: i64, path: &str) {
         let staged = db.stage_retag(operation, path, None).unwrap().unwrap();
         db.commit_retag(staged).unwrap();
+    }
+
+    #[test]
+    fn retag_journal_undoes_stacked_changes_in_reverse() {
+        for (kind, bytes) in FIXTURES {
+            let name = "song";
+            let dir = tempfile::tempdir().unwrap();
+            let (mut db, root) = open_journal(&dir);
+            let song = root.join(name);
+            fs::write(&song, bytes).unwrap();
+            let original = read_values(&song).unwrap();
+            let apply = |db: &mut Library, values: Values| {
+                let files = [(name.to_owned(), values)];
+                let id = db.create_retag("release-id", "Album", &files).unwrap();
+                write_retag(db, id, name);
+                db.finish_retag(id).unwrap();
+                id
+            };
+            let first = apply(&mut db, replacement());
+            let second = apply(&mut db, [(Field::Title, list(&["Second title"]))].into());
+            let third = apply(&mut db, [(Field::Album, list(&["Third album"]))].into());
+            for id in [third, second, first] {
+                let undo = db.undo_retag(id).unwrap();
+                write_retag(&mut db, undo, name);
+                db.finish_retag(undo).unwrap();
+            }
+            assert_eq!(read_values(&song).unwrap(), original, "{kind:?}");
+        }
     }
 
     #[cfg(unix)]
