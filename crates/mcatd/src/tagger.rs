@@ -751,7 +751,7 @@ mod tests {
     async fn tag_search_fails_when_busy_and_can_cancel_a_retrying_request() {
         let stub = Stub::start(
             [
-                vec![BUSY; 4],
+                vec![BUSY; 5],
                 vec![("429 Too Many Requests", "Retry-After: 1\r\n", "")],
             ]
             .concat(),
@@ -769,7 +769,7 @@ mod tests {
             failed.contains("state: failed\nerror: MusicBrainz is busy, try again later\n"),
             "{failed}"
         );
-        for _ in 0..4 {
+        for _ in 0..5 {
             stub.request();
         }
         let id = start(&mut client, request).await;

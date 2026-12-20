@@ -186,6 +186,8 @@ pub fn search_terms(songs: &[Song]) -> SearchTerms {
     let artist = album_artist
         .or_else(|| most_common(songs.iter().filter_map(|song| nonempty(&song.artist))))
         .unwrap_or_default();
+    let credited = songs.iter().filter(|song| !song.artist.is_empty()).count();
+    let by_artist = songs.iter().filter(|song| song.artist == artist).count();
     let release_id = songs
         .first()
         .and_then(|song| song.release_id.as_deref().and_then(nonempty))
@@ -201,7 +203,8 @@ pub fn search_terms(songs: &[Song]) -> SearchTerms {
             .unwrap_or_default()
             .to_owned(),
         various_artists: VA_ARTISTS.contains(&artist.to_lowercase().as_str())
-            || (album_artist.is_none() && songs.iter().any(|song| song.artist != artist)),
+            // Unlike beets, a guest or an untagged song does not make a compilation.
+            || (album_artist.is_none() && by_artist * 2 < credited),
     }
 }
 
@@ -894,9 +897,15 @@ mod tests {
                 release_id: Some("R".into()),
                 artist: "Earlier".into(),
                 album: "Album".into(),
-                various_artists: true,
+                various_artists: false,
             }
         );
+
+        let mut compilation = songs.clone();
+        for (index, song) in compilation.iter_mut().enumerate() {
+            song.artist = format!("Artist {index}");
+        }
+        assert!(search_terms(&compilation).various_artists);
 
         songs[0].release_id = None;
         assert_eq!(search_terms(&songs).release_id, None);
@@ -908,6 +917,14 @@ mod tests {
         let terms = search_terms(&songs);
         assert_eq!(terms.artist, "Album Artist");
         assert!(!terms.various_artists);
+
+        for song in &mut songs {
+            song.artist = "Band".into();
+            song.album_artist.clear();
+        }
+        songs[0].album_artist = "Bnad".into();
+        songs[0].artist.clear();
+        assert!(!search_terms(&songs).various_artists);
 
         for song in &mut songs {
             song.artist = "VA".into();

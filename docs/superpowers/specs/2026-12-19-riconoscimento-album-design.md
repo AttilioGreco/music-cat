@@ -1,6 +1,6 @@
 # Riconoscere gli album e sistemare i tag
 
-Stato: fatte le fasi 1, 2 e 3 (abbinamento, ricerca su MusicBrainz, `mcat tag` in sola lettura). In corso: il confronto con beets (fase 4).
+Stato: fatte le fasi 1-4 (abbinamento, ricerca su MusicBrainz, `mcat tag` in sola lettura, confronto con beets). Prossima: la GUI in sola lettura (fase 5).
 
 ## Perché
 Una parte della libreria ha tag mancanti o sbagliati. beets risolve il problema
@@ -88,6 +88,28 @@ Nessuna proposta "forte" con l'album sbagliato. Cosa ne ricaviamo:
   risulta 2003, l'edizione 2004). Va mostrato come ogni altra modifica.
 
 Non ancora provato: tag presenti ma sbagliati.
+
+## Confronto del 20 dicembre
+Gli stessi 30 gruppi cercati con `mcat tag`, in sola lettura e senza modificare file.
+Dopo le due correzioni sotto, ripetendo le ricerche fallite per server occupato:
+
+| Esito | Gruppi |
+|---|---|
+| Stesso album trovato da beets | 24 |
+| Album giusto dove beets aveva fallito (*Houses of the Holy*, server occupato) | 1 |
+| Niente da confrontare: cartella mista, nomi di album assenti o senza riscontro | 5 |
+
+- Nessuna proposta "forte" con l'album sbagliato. Nei 5 casi senza riscontro la fiducia
+  è sempre "bassa" o "nessuna".
+- *The Who Sell Out* (23 brani) e *Warren Zevon* (26) hanno ora l'edizione completa:
+  da 82% e 74% con beets a oltre 99%.
+- **Corretto:** un artista sbagliato o mancante in un brano faceva cercare l'album fra le
+  raccolte (*Thirty Years of Maximum R&B*). Ora conta come raccolta solo se nessun
+  artista ha almeno metà dei brani.
+- **Corretto:** MusicBrainz risponde spesso 503; aggiunto un quarto tentativo dopo 24 s.
+
+Pesi e soglie restano quelli di beets. Il campione è lo stesso usato per progettare la
+ricerca: non prova che vada bene su tutta la libreria.
 
 # Parte 2: come lo implementerei
 

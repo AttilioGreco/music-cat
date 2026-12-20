@@ -50,7 +50,7 @@ pub struct Client {
     last_end: Mutex<Option<Instant>>,
     cache: Mutex<HashMap<String, Release>>,
     spacing: Duration,
-    backoff: [Duration; 3],
+    backoff: [Duration; 4],
 }
 
 impl Client {
@@ -102,7 +102,7 @@ impl Client {
             last_end: Mutex::new(None),
             cache: Mutex::new(HashMap::new()),
             spacing: Duration::from_secs(1),
-            backoff: [3, 6, 12].map(Duration::from_secs),
+            backoff: [3, 6, 12, 24].map(Duration::from_secs),
         })
     }
 
@@ -613,7 +613,7 @@ pub(crate) mod tests {
             )
             .unwrap();
             client.spacing = Duration::ZERO;
-            client.backoff = [Duration::from_millis(5); 3];
+            client.backoff = [Duration::from_millis(5); 4];
             client
         }
 
@@ -795,14 +795,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn permanent_busy_stops_after_three_retries() {
-        let stub = Stub::start(vec![BUSY; 4]);
+    fn permanent_busy_stops_retrying() {
+        let stub = Stub::start(vec![BUSY; 5]);
         let client = stub.client();
         assert_eq!(
             client.search("", "Abbey Road", false, &AtomicBool::new(false)),
             Err(Error::Busy)
         );
-        for _ in 0..4 {
+        for _ in 0..5 {
             stub.request();
         }
         assert!(stub.requests.try_recv().is_err());
