@@ -81,7 +81,8 @@ impl Args {
                 writeln!(out, "There is nothing left to undo.")?;
                 return Ok(true);
             }
-            let files = print_undo(out, &change)?;
+            let mut files = print_undo(out, &change)?;
+            files.sort_unstable();
             let count = files.len();
             return write_tags(
                 connection,
@@ -92,13 +93,15 @@ impl Args {
                 count > 0,
                 |connection| {
                     let after = connection.command(&format!("mcat_tag_changes {id}"))?;
-                    if value(&after, "state") == "running"
-                        || number::<u8>(&after, "can_undo")? == 0
-                        || undoable_files(&after)
-                            .map(|file| value(file, "file"))
-                            .collect::<BTreeSet<_>>()
-                            != files
+                    if value(&after, "state") == "running" || number::<u8>(&after, "can_undo")? == 0
                     {
+                        return Ok(true);
+                    }
+                    let mut after_files = undoable_files(&after)
+                        .map(|file| value(file, "file"))
+                        .collect::<Vec<_>>();
+                    after_files.sort_unstable();
+                    if after_files != files {
                         return Ok(true);
                     }
                     let history = connection.command("mcat_tag_changes")?;
@@ -658,20 +661,19 @@ fn print_changes(out: &mut impl Write, lines: &[String]) -> Result<Preview> {
         } else {
             number(song, "changes")?
         };
-        let fields_match = song
-            .iter()
-            .find_map(|line| line.strip_prefix("fields: "))
-            .is_none_or(|fields| {
-                let expected = fields.split_whitespace().collect::<BTreeSet<_>>();
-                let displayed = TAGS
-                    .iter()
-                    .zip(&changes)
-                    .filter_map(|((_, old, _), change)| {
-                        change.is_some().then_some(old.trim_start_matches("old_"))
-                    })
-                    .collect::<BTreeSet<_>>();
-                expected == displayed && count == shown
-            });
+        let fields = song.iter().find_map(|line| line.strip_prefix("fields: "));
+        preview.complete &= fields.is_some();
+        let fields_match = fields.is_none_or(|fields| {
+            let expected = fields.split_whitespace().collect::<BTreeSet<_>>();
+            let displayed = TAGS
+                .iter()
+                .zip(&changes)
+                .filter_map(|((_, old, _), change)| {
+                    change.is_some().then_some(old.trim_start_matches("old_"))
+                })
+                .collect::<BTreeSet<_>>();
+            expected == displayed && count == shown
+        });
         if count == 0 && fields_match {
             unchanged += 1;
             continue;
@@ -785,11 +787,11 @@ fn undoable_files(change: &[String]) -> impl Iterator<Item = &[String]> {
     })
 }
 
-fn print_undo<'a>(out: &mut impl Write, change: &'a [String]) -> Result<BTreeSet<&'a str>> {
-    let mut files = BTreeSet::new();
+fn print_undo<'a>(out: &mut impl Write, change: &'a [String]) -> Result<Vec<&'a str>> {
+    let mut files = Vec::new();
     for file in undoable_files(change) {
         let path = value(file, "file");
-        files.insert(path);
+        files.push(path);
         writeln!(out, "{}", escape_controls(path))?;
         for (label, old, new) in TAGS {
             let (old, new) = (value(file, old), value(file, new));
@@ -970,10 +972,10 @@ mod tests {
     fn tag_previews_full_changed_numbers_and_keeps_unchanged_dates_short() {
         let lines = reply(concat!(
             "file: first.flac\nold_year: 1999-12-31\nnew_year: 2000\n",
-            "old_track: 3/12; 3/12\nnew_track: 3\nchanges: 2\n",
+            "old_track: 3/12; 3/12\nnew_track: 3\nchanges: 2\nfields: year track\n",
             "file: second.flac\nold_year: 1999-12-31\nnew_year: 1999\n",
-            "old_title: Second\nnew_title: Corrected\nchanges: 1\n",
-            "file: unchanged.flac\nold_year: 1999-12-31\nnew_year: 1999\nchanges: 0\n",
+            "old_title: Second\nnew_title: Corrected\nchanges: 1\nfields: title\n",
+            "file: unchanged.flac\nold_year: 1999-12-31\nnew_year: 1999\nchanges: 0\nfields: \n",
         ));
         let mut out = Vec::new();
         let preview = print_changes(&mut out, &lines).unwrap();
@@ -1000,6 +1002,18 @@ mod tests {
     }
 
     #[test]
+    fn tag_undo_counts_duplicate_display_names_and_rechecks_multiplicity() {
+        let file = "file: same.flac\nstatus: written\ncan_undo: 1\n";
+        let before = reply(&file.repeat(2));
+        let after = reply(file);
+        let mut out = Vec::new();
+        let before = print_undo(&mut out, &before).unwrap();
+        assert_eq!(before.len(), 2);
+        assert_eq!(out, b"same.flac\nsame.flac\n");
+        assert_ne!(before, print_undo(&mut Vec::new(), &after).unwrap());
+    }
+
+    #[test]
     fn tag_undo_reports_running_changes() {
         let (result, out, seen) =
             run_tag(&["--undo", "20"], (true, true), |command| match command {
@@ -1013,16 +1027,17 @@ mod tests {
     }
 
     #[test]
-    fn tag_undo_rechecks_file_set_and_running_changes_after_confirmation() {
+    fn tag_undo_rechecks_file_rows_and_running_changes_after_confirmation() {
         let first = "file: first.flac\nstatus: written\ncan_undo: 1\n";
         let second = "file: second.flac\nstatus: written\ncan_undo: 1\n";
-        let before = format!("change: 20\nstate: done\ncan_undo: 1\n{first}{second}");
+        let before = format!("change: 20\nstate: done\ncan_undo: 1\n{first}{second}{first}");
         for (detail, history, should_undo) in [
             (before.replace("second.flac", "third.flac"), "", false),
+            (before.replacen(first, "", 1), "", false),
             (before.replace("state: done", "state: running"), "", false),
             (before.clone(), "change: 21\nstate: running\n", false),
             (
-                format!("change: 20\nstate: done\ncan_undo: 1\n{second}{first}"),
+                format!("change: 20\nstate: done\ncan_undo: 1\n{second}{first}{first}"),
                 "",
                 true,
             ),
@@ -1042,7 +1057,7 @@ mod tests {
                     "mcat_tag_changes" => history.into(),
                     "mcat_tag_undo 20" => "change: 30\n".into(),
                     "mcat_tag_changes 30" => {
-                        "change: 30\nstate: done\nwritten: 2\nskipped: 0\nconflict: 0\n".into()
+                        "change: 30\nstate: done\nwritten: 3\nskipped: 0\nconflict: 0\n".into()
                     }
                     _ => panic!("unexpected command {command}"),
                 });
@@ -1064,7 +1079,7 @@ mod tests {
 
     #[test]
     fn tag_apply_and_undo_require_both_terminals() {
-        let tracks = "file: song.flac\nold_title: Old\nnew_title: New\nchanges: 1\n";
+        let tracks = "file: song.flac\nold_title: Old\nnew_title: New\nchanges: 1\nfields: title\n";
         for args in [
             &["__mcat_tag_test_records__", "--apply", "0"][..],
             &["--undo", "20"],
@@ -1096,7 +1111,7 @@ mod tests {
 
     #[test]
     fn tag_apply_rechecks_history_after_confirmation() {
-        let tracks = "file: song.flac\nold_title: Old\nnew_title: New\nchanges: 1\n";
+        let tracks = "file: song.flac\nold_title: Old\nnew_title: New\nchanges: 1\nfields: title\n";
         for (before, after) in [
             ("", "change: 25\nstate: done\n"),
             ("change: 24\nstate: done\n", "change: 25\nstate: done\n"),
@@ -1139,7 +1154,7 @@ mod tests {
     #[test]
     fn tag_apply_reports_omitted_songs_and_fails_even_after_successful_writes() {
         let refused = "file: refused.flac\nrefused: unsupported\nchanges: 0\n";
-        let writable = "file: ready.flac\nnew_title: New\nchanges: 1\n";
+        let writable = "file: ready.flac\nnew_title: New\nchanges: 1\nfields: title\n";
         for (skipped, refusal, edit) in [
             (2, "", ""),
             (0, refused, ""),
@@ -1280,12 +1295,12 @@ mod tests {
             "old_album: Album\nnew_album: The Album\nnew_albumartist: The Band\n",
             "old_year: 1969-10-19\nnew_year: 1969\nold_track: 01\nnew_track: 1\nnew_disc: 1\n",
             "old_release: prior\nnew_release: release\nnew_releasegroup: group\n",
-            "new_recording: rec-a\nnew_releasetrack: track-a\nchanges: 8\n",
+            "new_recording: rec-a\nnew_releasetrack: track-a\nchanges: 8\nfields: title album albumartist disc release releasegroup recording releasetrack\n",
             "file: records/b.flac\nold_artist: Band\nnew_artist: The Band\n",
             "old_album: Album\nnew_album: The Album\nnew_albumartist: The Band\n",
             "old_release: prior\nnew_release: release\nnew_releasegroup: group\n",
-            "new_recording: rec-b\nnew_releasetrack: track-b\nchanges: 7\n",
-            "file: records/unchanged.flac\nold_disc: 01 / 3\nnew_disc: 1\nchanges: 0\n",
+            "new_recording: rec-b\nnew_releasetrack: track-b\nchanges: 7\nfields: artist album albumartist release releasegroup recording releasetrack\n",
+            "file: records/unchanged.flac\nold_disc: 01 / 3\nnew_disc: 1\nchanges: 0\nfields: \n",
             "file: records/refused\x1b.flac\nnew_title: Unwritable\nrefused: unsupported\tformat\nchanges: 0\n",
             "extra: records/c\x1b.flac\nmissing: 1-3 Third/Fourth\n",
         ));
@@ -1363,11 +1378,18 @@ mod tests {
         for (fields, complete) in [
             ("fields: title\n", false),
             ("fields: year\n", true),
-            ("", true),
+            ("", false),
         ] {
             let lines = reply(&format!("{tracks}{fields}"));
-            let preview = print_changes(&mut Vec::new(), &lines).unwrap();
+            let mut out = Vec::new();
+            let preview = print_changes(&mut out, &lines).unwrap();
             assert_eq!(preview.complete, complete, "{fields:?}");
+            if fields.is_empty() {
+                assert!(String::from_utf8_lossy(&out).contains("year: 1999 -> 2000"));
+                assert!(
+                    confirm_write(&mut out, &b"y\n"[..], true, "Write?", preview.complete).is_err()
+                );
+            }
         }
         let unchanged = reply("file: song.flac\nchanges: 0\nfields: \n");
         assert!(print_changes(&mut Vec::new(), &unchanged).unwrap().complete);
@@ -1376,9 +1398,9 @@ mod tests {
     #[test]
     fn tag_confirms_writes_only_on_a_terminal() {
         let lines = reply(concat!(
-            "file: first.flac\nnew_title: First\nchanges: 1\n",
-            "file: second.flac\nnew_title: Second\nchanges: 1\n",
-            "file: third.flac\nold_title: Third\nnew_title: Third\nchanges: 0\n",
+            "file: first.flac\nnew_title: First\nchanges: 1\nfields: title\n",
+            "file: second.flac\nnew_title: Second\nchanges: 1\nfields: title\n",
+            "file: third.flac\nold_title: Third\nnew_title: Third\nchanges: 0\nfields: \n",
             "file: fourth.flac\nnew_title: Fourth\nrefused: unsupported\nchanges: 0\n",
         ));
         let mut out = Vec::new();

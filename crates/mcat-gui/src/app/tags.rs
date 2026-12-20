@@ -1310,9 +1310,7 @@ impl Preview {
                         && fields.len() == shown
                         && shown_fields.all(|key| fields.contains(key))
                 }
-                None => song
-                    .changes
-                    .is_some_and(|count| count == 0 || count == shown),
+                None => false,
             };
             if count > 0
                 && changes[FIRST_ID..SHARED_FIELDS]
@@ -1779,6 +1777,7 @@ mod tests {
         };
         let mut song = TagSong {
             changes: Some(1),
+            fields: Some([String::from("album")].into()),
             ..TagSong::default()
         };
         song.new.album = "Renamed".into();
@@ -2143,6 +2142,7 @@ mod tests {
         tracks.songs.push(TagSong {
             file: "records/matches.flac".into(),
             changes: Some(0),
+            fields: Some(Default::default()),
             ..TagSong::default()
         });
         let search = model.tag_search.as_ref().unwrap();
@@ -2195,7 +2195,9 @@ mod tests {
         tracks.songs[0].changes = Some(0);
         assert!(!Preview::count(&tracks).complete);
         tracks.songs[0].fields = None;
-        assert!(Preview::count(&tracks).complete);
+        assert!(!Preview::count(&tracks).complete);
+        tracks.songs[0].changes = Some(2);
+        assert!(!Preview::count(&tracks).writable());
     }
 
     #[test]
@@ -2209,6 +2211,7 @@ mod tests {
         };
         identified.new.recording = "new-id".into();
         identified.changes = Some(1);
+        identified.fields = Some([String::from("recording")].into());
         assert!(song_changes(identified, &[None; SHARED_FIELDS]).is_empty());
         matching.old.track = " 01/9".into();
         matching.new.track = "1".into();
@@ -2216,6 +2219,7 @@ mod tests {
         matching.new.year = "2000".into();
         assert!(song_changes(matching, &[None; SHARED_FIELDS]).is_empty());
         matching.changes = Some(0);
+        matching.fields = Some(Default::default());
         refused.refused = "unsupported".into();
         refused.changes = Some(0);
         let counts = Preview::count(&tracks);

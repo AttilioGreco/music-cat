@@ -255,25 +255,36 @@ fn prepare_copy(
             Metadata::Raw(tag, audio) => {
                 let mut input = File::open(&source)?;
                 if !new.is_empty() {
+                    let edited = tag.edited(new)?;
                     tag.check_restore_size(&original)?;
-                    tag.edited(new)?.write(&mut copy)?;
+                    edited.write(&mut copy)?;
                     input.seek(SeekFrom::Start(audio))?;
                 }
                 io::copy(&mut input, &mut copy)?;
                 let Metadata::Raw(after, new_audio) = read(temp)? else {
                     return Err(Refusal::Verification);
                 };
-                if (!new.is_empty()
-                    && after
-                        .edited(&original)
-                        .map_err(|_| Refusal::Verification)?
-                        .values()
-                        != before)
-                    || !tag.preserves(&after, new)?
+                if !tag.preserves(&after, new)?
                     || !same_audio(&source, audio, temp, new_audio)?
-                    || !independent_text(&source, temp, &tag, new)
+                    || !independent_text(&source, File::open(temp)?, &tag, new)
                 {
                     return Err(Refusal::Verification);
+                }
+                if !new.is_empty() {
+                    let restored = after.edited(&original).map_err(|_| Refusal::Verification)?;
+                    let mut bytes = Vec::new();
+                    restored
+                        .write(&mut bytes)
+                        .map_err(|_| Refusal::Verification)?;
+                    if matches!(restored, RawTag::Id3(_)) {
+                        // The independent MPEG reader seeks back for footer tags even without audio properties.
+                        bytes.extend([0; 131]);
+                    }
+                    if restored.values() != before
+                        || !independent_text(temp, Cursor::new(bytes), &restored, &original)
+                    {
+                        return Err(Refusal::Verification);
+                    }
                 }
                 after.values()
             }
@@ -748,39 +759,27 @@ impl Library {
                 let source = root.join(&path);
                 let temp = retag_temp(&source, operation, position);
                 let resolve = || -> io::Result<_> {
-                    let (actual, missing) = if after.is_some() {
-                        match recovery_hash(&source) {
-                            Ok(hash) => (hash, false),
-                            Err(error) if error.kind() == io::ErrorKind::NotFound => (None, true),
-                            Err(error) => return Err(error),
+                    let reason = match recovery_hash(&source, after.is_some()) {
+                        Ok((true, hash)) => {
+                            let result = if after.is_some() && hash == after {
+                                sync_retag_parent(&source)?;
+                                ("written", None)
+                            } else if after.is_none() || (before.is_some() && hash == before) {
+                                ("skipped", Some("interrupted"))
+                            } else {
+                                ("conflict", Some("changed during interruption"))
+                            };
+                            remove_retag_temp(&temp)?;
+                            return Ok(result);
                         }
-                    } else if temp
-                        .symlink_metadata()
-                        .is_ok_and(|metadata| metadata.is_file())
-                        && temp.canonicalize()? == temp
-                    {
-                        match source.symlink_metadata() {
-                            Ok(_) => (None, false),
-                            Err(error) if error.kind() == io::ErrorKind::NotFound => (None, true),
-                            Err(error) => return Err(error),
+                        Ok((false, _)) => "changed during interruption",
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            MISSING_AFTER_INTERRUPTION
                         }
-                    } else {
-                        (None, false)
+                        Err(error) => return Err(error),
                     };
-                    if missing {
-                        tracing::warn!(path, temp = %temp.display(), "Source missing during retag recovery; retaining temporary copy");
-                        return Ok(("conflict", Some(MISSING_AFTER_INTERRUPTION)));
-                    }
-                    let result = if after.is_some() && actual == after {
-                        sync_retag_parent(&source)?;
-                        ("written", None)
-                    } else if after.is_none() || (before.is_some() && actual == before) {
-                        ("skipped", Some("interrupted"))
-                    } else {
-                        ("conflict", Some("changed during interruption"))
-                    };
-                    remove_retag_temp(&temp)?;
-                    Ok(result)
+                    tracing::warn!(path, temp = %temp.display(), reason, "Retaining temporary copy during retag recovery");
+                    Ok(("conflict", Some(reason)))
                 };
                 match resolve() {
                     Ok((status, reason)) => {
@@ -978,11 +977,11 @@ fn remove_retag_temp(temp: &Path) -> io::Result<()> {
     }
 }
 
-fn recovery_hash(source: &Path) -> io::Result<Option<[u8; 32]>> {
+fn recovery_hash(source: &Path, needed: bool) -> io::Result<(bool, Option<[u8; 32]>)> {
     if !source.symlink_metadata()?.is_file() || source.canonicalize()? != source {
-        return Ok(None);
+        return Ok((false, None));
     }
-    hash_file(source).map(Some)
+    Ok((true, needed.then(|| hash_file(source)).transpose()?))
 }
 
 fn sync_retag_parent(source: &Path) -> io::Result<()> {
@@ -1103,6 +1102,20 @@ impl RawTag {
         Ok(match self {
             Self::Id3(tag) => Self::Id3(tag.edited(new)?),
             Self::Flac(prefix, tag) => {
+                if tag.0.iter().any(|block| {
+                    let FlacBlock::Comments(tag) = block else {
+                        return false;
+                    };
+                    tag.items
+                        .iter()
+                        .filter_map(|item| vorbis_field(item))
+                        .any(|(field, value)| new.contains_key(&field) && value.contains('\0'))
+                }) {
+                    return Err(Refusal::UnsupportedTag);
+                }
+                if new.values().flatten().any(|value| value.contains('\0')) {
+                    return Err(Refusal::UnsupportedTag);
+                }
                 if !prefix.is_empty() && !new.is_empty() {
                     if !matches!(prefix[3..6], [3 | 4, 0, 0]) {
                         return Err(Refusal::UnsupportedTag);
@@ -1155,7 +1168,7 @@ impl RawTag {
         Ok(projection(self)? == projection(after)?)
     }
 
-    fn write(&self, file: &mut File) -> Result<(), Refusal> {
+    fn write(&self, file: &mut impl Write) -> Result<(), Refusal> {
         match self {
             Self::Id3(tag) => tag.write(file),
             Self::Flac(prefix, tag) => {
@@ -1190,7 +1203,12 @@ fn same_audio(source: &Path, start: u64, temp: &Path, new_start: u64) -> Result<
     Ok(true)
 }
 
-fn independent_text(source: &Path, temp: &Path, tag: &RawTag, new: &Values) -> bool {
+fn independent_text(
+    source: &Path,
+    mut output: impl Read + Seek,
+    tag: &RawTag,
+    new: &Values,
+) -> bool {
     if matches!(tag, RawTag::Id3(_)) {
         use lofty::{id3::v2::Frame, mpeg::MpegFile};
 
@@ -1200,7 +1218,7 @@ fn independent_text(source: &Path, temp: &Path, tag: &RawTag, new: &Values) -> b
         if parse(source).is_none() {
             return true;
         }
-        let Some(after) = parse(temp) else {
+        let Ok(after) = MpegFile::read_from(&mut output, strict().read_properties(false)) else {
             return false;
         };
         // The generic tag conversion maps TXXX descriptions through the standard frame IDs.
@@ -1229,17 +1247,23 @@ fn independent_text(source: &Path, temp: &Path, tag: &RawTag, new: &Values) -> b
             })
         });
     }
-    let parse = |path: &Path| {
-        Probe::new(File::open(path).ok()?)
-            .set_file_type(FileType::Flac)
-            .options(strict().read_properties(false))
-            .read()
-            .ok()
-    };
-    if parse(source).is_none() {
+    let options = strict().read_properties(false);
+    if File::open(source)
+        .ok()
+        .and_then(|file| {
+            Probe::with_file_type(file, FileType::Flac)
+                .options(options)
+                .read()
+                .ok()
+        })
+        .is_none()
+    {
         return true;
     }
-    let Some(after) = parse(temp) else {
+    let Ok(after) = Probe::with_file_type(output, FileType::Flac)
+        .options(options)
+        .read()
+    else {
         return false;
     };
     [Field::Title, Field::Artist, Field::Album]
@@ -1553,7 +1577,7 @@ impl Id3Tag {
         }
         for (&field, strings) in new {
             if strings.iter().any(|text| text.contains('\0')) {
-                return Err(Refusal::Write);
+                return Err(Refusal::UnsupportedTag);
             }
             let name = field.key().map_key(TagType::Id3v2);
             match field {
@@ -1665,7 +1689,7 @@ impl Id3Tag {
         Ok(())
     }
 
-    fn write(&self, file: &mut File) -> Result<(), Refusal> {
+    fn write(&self, file: &mut impl Write) -> Result<(), Refusal> {
         let size = self.frames.iter().map(Vec::len).sum::<usize>();
         let padding = &[0; 64][..64.min(((1 << 28) - 1_usize).saturating_sub(size))];
         file.write_all(b"ID3")?;
@@ -1690,7 +1714,7 @@ fn encode_syncsafe(size: usize) -> Result<[u8; 4], Refusal> {
     Ok([21, 14, 7, 0].map(|shift| ((size >> shift) & 127) as u8))
 }
 
-fn id3_txxx(frame: &[u8], version: u8) -> Option<(&[u8], String)> {
+fn id3_txxx(frame: &[u8], version: u8) -> Option<(String, Option<String>)> {
     let flags = frame[9];
     let grouping = if version == 4 { 0x40 } else { 0x20 };
     let length = if version == 4 { 0x01 } else { 0 };
@@ -1715,7 +1739,22 @@ fn id3_txxx(frame: &[u8], version: u8) -> Option<(&[u8], String)> {
     } else {
         data.iter().position(|&byte| byte == 0)
     };
-    Some((body, id3_text(&body[..1 + end.unwrap_or(data.len())])?))
+    let name = id3_text_data(encoding, &data[..end.unwrap_or(data.len())])?;
+    let value = end.and_then(|end| {
+        let width = if matches!(encoding, 1 | 2) { 2 } else { 1 };
+        let value = &data[end + width..];
+        let mut text = if encoding == 1 && !matches!(value, [0xff, 0xfe, ..] | [0xfe, 0xff, ..]) {
+            // A value without a BOM can share the description's byte order.
+            id3_text(body)?.split_once('\0')?.1.to_owned()
+        } else {
+            id3_text_data(encoding, value)?
+        };
+        if text.ends_with('\0') {
+            text.pop();
+        }
+        Some(text)
+    });
+    Some((name, value))
 }
 
 fn id3_value(frame: &[u8], version: u8) -> Option<(Field, &[u8; 4], Option<String>)> {
@@ -1735,16 +1774,12 @@ fn id3_value(frame: &[u8], version: u8) -> Option<(Field, &[u8; 4], Option<Strin
     }
     let key = match id {
         b"TXXX" => {
-            let (body, name) = id3_txxx(frame, version)?;
+            let (name, value) = id3_txxx(frame, version)?;
             let field = field_for(ItemKey::from_key(TagType::Id3v2, &name))?;
             let mapped = field.key().map_key(TagType::Id3v2)?;
             if field == Field::RecordingId || (mapped.len() == 4 && mapped.starts_with('T')) {
                 return None;
             }
-            let value = id3_text(body).and_then(|text| {
-                let (_, value) = text.split_once('\0')?;
-                Some(value.strip_suffix('\0').unwrap_or(value).to_owned())
-            });
             return Some((field, id, value));
         }
         b"TYER" | b"TDAT" | b"TIME" if version == 3 => ItemKey::RecordingDate,
@@ -1767,6 +1802,10 @@ fn id3_value(frame: &[u8], version: u8) -> Option<(Field, &[u8; 4], Option<Strin
 
 fn id3_text(body: &[u8]) -> Option<String> {
     let (&encoding, data) = body.split_first()?;
+    id3_text_data(encoding, data)
+}
+
+fn id3_text_data(encoding: u8, data: &[u8]) -> Option<String> {
     Some(match encoding {
         0 => data.iter().copied().map(char::from).collect(),
         3 => std::str::from_utf8(data).ok()?.to_owned(),
@@ -1894,7 +1933,7 @@ impl FlacTag {
         result
     }
 
-    fn write(&self, file: &mut File) -> Result<(), Refusal> {
+    fn write(&self, file: &mut impl Write) -> Result<(), Refusal> {
         file.write_all(b"fLaC")?;
         for (index, block) in self.0.iter().enumerate() {
             let encoded;
@@ -2362,7 +2401,34 @@ fn mp4_layout(
                     key.starts_with("/moov/udta/meta/") && &atom.code == b"free",
                 )? => {}
             _ => {
-                let payload = range_hash(file, atom.body, atom.end, &atom.code != b"mdat")?;
+                let opaque = !matches!(
+                    &atom.code,
+                    b"mdat"
+                        | b"hdlr"
+                        | b"mvhd"
+                        | b"tkhd"
+                        | b"mdhd"
+                        | b"smhd"
+                        | b"vmhd"
+                        | b"elst"
+                        | b"dref"
+                        | b"stsd"
+                        | b"stts"
+                        | b"stss"
+                        | b"stsc"
+                        | b"stsz"
+                        | b"stz2"
+                        | b"ctts"
+                        | b"stco"
+                        | b"co64"
+                        | b"sgpd"
+                        | b"sbgp"
+                        | b"chpl"
+                        | b"data"
+                        | b"mean"
+                        | b"name"
+                );
+                let payload = range_hash(file, atom.body, atom.end, opaque)?;
                 record_structure(layout, key.as_bytes(), &payload);
             }
         }
@@ -2513,7 +2579,7 @@ fn check_mp4_item(
                             return Err(Refusal::UnsupportedTag);
                         }
                     }
-                } else if !matches!(kind, 1 | 2) {
+                } else if !matches!(kind, 1 | 2) || (&atom.code == b"----" && size == 8) {
                     return Err(Refusal::UnsupportedTag);
                 }
             }
@@ -2962,6 +3028,35 @@ mod tests {
         assert!(db.undo_retag(write).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn retag_journal_keeps_copy_when_source_is_dangling_symlink() {
+        for staged in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut db, root) = open_journal(&dir);
+            let path = "song.flac";
+            let song = root.join(path);
+            fs::write(&song, FIXTURES[0].1).unwrap();
+            let write = create_titles(&mut db, &[path]);
+            let temp = retag_temp(&song, write, 0);
+            if staged {
+                db.stage_retag(write, path, None).unwrap().unwrap();
+            } else {
+                fs::write(&temp, FIXTURES[0].1).unwrap();
+            }
+            let copy = fs::read(&temp).unwrap();
+            fs::remove_file(&song).unwrap();
+            std::os::unix::fs::symlink("missing.flac", &song).unwrap();
+
+            db.recover_retags().unwrap();
+
+            let row = db.retag_files(write).unwrap().pop().unwrap();
+            assert_eq!(row.status, "conflict", "staged={staged}");
+            assert_eq!(row.reason.as_deref(), Some("changed during interruption"));
+            assert_eq!(fs::read(&temp).unwrap(), copy);
+        }
+    }
+
     #[test]
     fn retag_journal_keeps_copy_when_source_missing_before_hashes() {
         let dir = tempfile::tempdir().unwrap();
@@ -3122,7 +3217,7 @@ mod tests {
         fs::write(&external_temp, b"also keep").unwrap();
 
         db.recover_retags().unwrap();
-        assert_eq!(db.retag_changes(1).unwrap()[0].skipped, 3);
+        assert_eq!(db.retag_changes(1).unwrap()[0].conflict, 3);
         assert!(link.symlink_metadata().unwrap().is_symlink());
         assert!(directory.is_dir());
         assert_eq!(fs::read(external.join("data")).unwrap(), b"keep");
@@ -3628,6 +3723,72 @@ mod tests {
     }
 
     #[test]
+    fn retag_id3_utf16_txxx_decodes_each_bom_after_length_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let uuid = "99a4e952-aeaf-4a05-a3cb-ba3a14f96c70";
+        let mut body = vec![1, 0xff, 0xfe];
+        body.extend(
+            "MusicBrainz Album Id"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        );
+        body.extend([0, 0, 0xfe, 0xff]);
+        body.extend(uuid.encode_utf16().flat_map(u16::to_be_bytes));
+        let mut frame = encode_syncsafe(body.len()).unwrap().to_vec();
+        frame.extend(body);
+        let mut tag = Id3Tag {
+            version: 4,
+            frames: Vec::new(),
+        };
+        tag.push(b"TXXX", &frame).unwrap();
+        tag.frames[0][9] = 1;
+        let mut file = File::create(&source).unwrap();
+        tag.write(&mut file).unwrap();
+        file.write_all(&FIXTURES[1].1[269..]).unwrap();
+        drop(file);
+
+        assert_eq!(read_values(&source).unwrap()[&Field::ReleaseId], [uuid]);
+        round_trip(
+            &dir,
+            &Values::from([(
+                Field::ReleaseId,
+                list(&["2d912d07-897f-44de-9f4f-4e8d4ed27a8b"]),
+            )]),
+        );
+    }
+
+    #[test]
+    fn retag_flac_refuses_nul_in_edited_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let temp = dir.path().join("new.tmp");
+        let clean = FIXTURES[0].1;
+        fs::write(&source, clean).unwrap();
+        let Metadata::Raw(RawTag::Flac(prefix, tag), audio) = read(&source).unwrap() else {
+            panic!("expected FLAC");
+        };
+        let title = |value| Values::from([(Field::Title, list(&[value]))]);
+        let mut file = File::create(&source).unwrap();
+        file.write_all(&prefix).unwrap();
+        tag.edited(&title("Old\0")).write(&mut file).unwrap();
+        file.write_all(&clean[audio as usize..]).unwrap();
+        drop(file);
+        assert!(matches!(
+            prepare(&source, &temp, &title("New")),
+            Err(Refusal::UnsupportedTag)
+        ));
+        assert!(!temp.exists());
+
+        fs::write(&source, clean).unwrap();
+        assert!(matches!(
+            prepare(&source, &temp, &title("New\0")),
+            Err(Refusal::UnsupportedTag)
+        ));
+        assert!(!temp.exists());
+    }
+
+    #[test]
     fn retag_id3_txxx_with_body_prefixes() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
@@ -3800,6 +3961,59 @@ mod tests {
             }
         }
         assert!(accepted.is_empty(), "{accepted:?}");
+    }
+
+    #[test]
+    fn retag_mp4_accepts_metadata_handler_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let mut bytes = FIXTURES[3].1.to_vec();
+        let name = bytes
+            .windows(b"SoundHandler".len())
+            .position(|name| name == b"SoundHandler")
+            .unwrap();
+        bytes.splice(name..name + 12, *b"metadata handler");
+        for code in [b"moov", b"trak", b"mdia", b"hdlr"] {
+            let start = bytes.windows(4).position(|name| name == code).unwrap() - 4;
+            let size = u32::from_be_bytes(bytes[start..start + 4].try_into().unwrap());
+            bytes[start..start + 4].copy_from_slice(&(size + 4).to_be_bytes());
+        }
+        let offset = bytes.windows(4).position(|code| code == b"stco").unwrap() + 12;
+        let chunk = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        bytes[offset..offset + 4].copy_from_slice(&(chunk + 4).to_be_bytes());
+        fs::write(&source, bytes).unwrap();
+        round_trip(&dir, &Values::from([(Field::Title, list(&["New title"]))]));
+    }
+
+    #[test]
+    fn retag_mp4_refuses_freeform_with_empty_text_child() {
+        use lofty::mp4::{Atom, AtomData};
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let temp = dir.path().join("new.tmp");
+        fs::write(&source, FIXTURES[3].1).unwrap();
+        let mut tag = read_mp4(&source).unwrap().remove_ilst().unwrap();
+        let mut atom = Atom::new(
+            AtomIdent::Freeform {
+                mean: "com.apple.iTunes".into(),
+                name: "MusicBrainz Album Id".into(),
+            },
+            AtomData::UTF8("99a4e952-aeaf-4a05-a3cb-ba3a14f96c70".into()),
+        );
+        atom.push_data(AtomData::UTF8(String::new()));
+        tag.insert(atom);
+        tag.save_to_path(&source, WriteOptions::default()).unwrap();
+
+        let new = Values::from([(
+            Field::ReleaseId,
+            list(&["2d912d07-897f-44de-9f4f-4e8d4ed27a8b"]),
+        )]);
+        assert!(matches!(
+            prepare(&source, &temp, &new),
+            Err(Refusal::UnsupportedTag)
+        ));
+        assert!(!temp.exists());
     }
 
     #[test]
