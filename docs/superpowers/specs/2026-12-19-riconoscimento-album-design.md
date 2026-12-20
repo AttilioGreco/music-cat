@@ -298,8 +298,8 @@ user_key = "..."                      # senza chiave l'impronta audio è spenta
 - Chiave applicazione di music-cat, già registrata: `3Uwj89O5pI`. Va in una costante
   del codice nella fase 8. Non è un segreto: AcoustID chiede di distribuirla col
   programma. Chi pubblica una versione derivata deve registrare la propria.
-- Se `contact` manca, lo User-Agent porta l'indirizzo del progetto quando sarà
-  pubblico. La ricerca funziona anche senza configurazione.
+- Se `contact` manca, lo User-Agent porta l'indirizzo del progetto,
+  `https://music-cat.crazylinux.it`. La ricerca funziona anche senza configurazione.
 - Il limite di una richiesta al secondo non si può togliere per `musicbrainz.org`.
 - La chiave utente viaggia nell'header `Acoustid-User-Key`, mai nell'URL, e resta nel daemon: non compare nei log, nei messaggi di errore o nelle
   risposte ai client. La GUI sa solo se è presente, e in caso spiega come averla.
