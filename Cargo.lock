@@ -1793,6 +1793,7 @@ dependencies = [
  "rusqlite",
  "sha2",
  "strsim",
+ "symphonia",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
