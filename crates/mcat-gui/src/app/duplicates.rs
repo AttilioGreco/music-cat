@@ -197,7 +197,8 @@ impl App {
         };
         let mut actions = Vec::new();
         let editions_busy = self.editions_busy();
-        if status.state.busy() {
+        let busy = status.state.busy();
+        if busy {
             let text = if status.state == DupeState::Scanning {
                 format!(
                     "Comparing files… {:.1} of {:.1} GB",
@@ -216,7 +217,8 @@ impl App {
                 self.duplicates.job.pending = true;
                 actions.push(Action::CancelDuplicates);
             }
-        } else {
+        }
+        ui.add_enabled_ui(!busy, |ui| {
             if status.state == DupeState::Done || !status.groups.is_empty() {
                 let copies: u64 = status.groups.iter().map(extra_copies).sum();
                 let bytes: u64 = status.groups.iter().map(|group| group.bytes).sum();
@@ -283,7 +285,7 @@ impl App {
                         }
                     }
                 });
-        }
+        });
         for action in actions {
             self.dispatch(action);
         }
@@ -314,9 +316,12 @@ impl App {
         let key = (dialog.scan, dialog.group);
         let songs = self.duplicates.songs.get(&key);
         let mut retry = false;
-        let response = egui::Modal::new(egui::Id::unique("duplicates-dialog")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("duplicates-dialog"))
+            .frame(theme::dialog_frame(&ctx.global_style()));
+        let response = modal.show(ctx, |ui| {
             ui.set_width(theme::DIALOG_WIDTH);
             ui.label(theme::bold("Move copies to trash?").size(theme::DIALOG_TITLE_SIZE));
+            ui.add_space(theme::PLAYER_GAP);
             match songs {
                 Some(Songs::Loaded(songs)) => {
                     let copies: usize = songs
@@ -460,11 +465,13 @@ pub(super) fn confirmation_buttons(
     can_trash: bool,
 ) -> (bool, bool) {
     ui.label("You can restore them from the trash. Disk space is freed when you empty it.");
+    ui.add_space(theme::PLAYER_GAP);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         let accepted = ui
             .add_enabled(
                 can_trash,
-                Button::new(RichText::new("Move to trash").color(theme::ERROR)),
+                Button::new(RichText::new("Move to trash").color(egui::Color32::WHITE))
+                    .fill(theme::ERROR_FILL),
             )
             .clicked();
         let cancel = ui.button("Cancel");

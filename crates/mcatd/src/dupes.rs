@@ -107,6 +107,26 @@ impl Search {
             .filter(|path| !self.removed.contains(*path))
     }
 
+    fn write_groups(&self, out: &mut Vec<u8>) {
+        for (index, group) in self.groups.iter().enumerate() {
+            let (mut songs, mut bytes) = (0, 0);
+            for song in &group.songs {
+                let copies = self.copies(song).count();
+                if copies > 1 {
+                    songs += 1;
+                    bytes += song.size * (copies as u64 - 1);
+                }
+            }
+            if songs == 0 {
+                continue;
+            }
+            let _ = write!(out, "group: {index}\nsongs: {songs}\nbytes: {bytes}\n");
+            for root in &group.roots {
+                let _ = writeln!(out, "root: {root}");
+            }
+        }
+    }
+
     fn group(&self, index: usize) -> Result<&Arc<Group>> {
         self.groups
             .get(index)
@@ -208,6 +228,8 @@ impl Server {
             }
             SearchState::Trashing { done, total, .. } => {
                 let _ = write!(out, "state: trashing\ndone: {done}\ntotal: {total}\n");
+                // Clients keep drawing the list while files move instead of blanking the page.
+                search.write_groups(out);
             }
             SearchState::Done | SearchState::Failed => {
                 let state = if matches!(search.state, SearchState::Done) {
@@ -219,23 +241,7 @@ impl Server {
                 if let Some(report) = &search.report {
                     report.write_to(out);
                 }
-                for (index, group) in search.groups.iter().enumerate() {
-                    let (mut songs, mut bytes) = (0, 0);
-                    for song in &group.songs {
-                        let copies = search.copies(song).count();
-                        if copies > 1 {
-                            songs += 1;
-                            bytes += song.size * (copies as u64 - 1);
-                        }
-                    }
-                    if songs == 0 {
-                        continue;
-                    }
-                    let _ = write!(out, "group: {index}\nsongs: {songs}\nbytes: {bytes}\n");
-                    for root in &group.roots {
-                        let _ = writeln!(out, "root: {root}");
-                    }
-                }
+                search.write_groups(out);
             }
             SearchState::Cancelled => {
                 let _ = writeln!(out, "state: cancelled");
@@ -1140,7 +1146,7 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(
             fixture.listing(),
-            "scan: 1\nstate: trashing\ndone: 0\ntotal: 2\n"
+            "scan: 1\nstate: trashing\ndone: 0\ntotal: 2\ngroup: 0\nsongs: 2\nbytes: 272\nroot: A\nroot: B\nroot: C\n"
         );
         assert_eq!(fixture.server.start_dupes().unwrap_err().0, 56);
         assert_eq!(request(&["1", "0", "0"]).unwrap_err().0, 56);

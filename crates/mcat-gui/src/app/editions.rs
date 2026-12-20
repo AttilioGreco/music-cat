@@ -129,7 +129,9 @@ impl App {
         if !self.model.can_trash_editions {
             ui.label("Editions can be moved only from the computer running the daemon.");
         }
-        if status.state.busy() {
+        let mut actions = Vec::new();
+        let busy = status.state.busy();
+        if busy {
             let text = if status.state == DupeState::Scanning {
                 "Comparing albums…".into()
             } else if status.done == 0 {
@@ -141,62 +143,72 @@ impl App {
                 (status.state == DupeState::Trashing).then_some((status.done, status.total));
             if progress(ui, &text, counts, !self.editions.job.pending) {
                 self.editions.job.pending = true;
-                self.dispatch(Action::CancelEditions);
+                actions.push(Action::CancelEditions);
             }
-            return;
         }
 
-        if status.state == DupeState::Done || !status.groups.is_empty() {
-            let extra: usize = status
-                .groups
-                .iter()
-                .map(|group| group.editions.len().saturating_sub(1))
-                .sum();
-            let frees = status
-                .groups
-                .iter()
-                .filter_map(|group| self.editions.kept(group))
-                .map(|edition| edition.frees)
-                .sum();
-            ui.label(
-                RichText::new(format!(
-                    "{extra} extra editions · {} to free",
-                    format_gb(frees)
-                ))
-                .weak(),
-            );
-        }
-        ui.add_space(theme::PLAYER_GAP);
-        let mut actions = Vec::new();
         let show_trash = self.model.can_trash_editions;
         let can_trash = show_trash
             && status.state == DupeState::Done
             && !self.editions.job.pending
             && !self.duplicates_busy();
-        ScrollArea::vertical().id_salt("edition-groups").show(ui, |ui| {
-            if let Some(moved) = status.moved {
-                let damaged = moved == 0 && status.skipped.iter().any(|(_, reason)| reason == "kept file does not play to the end");
-                trash_result(ui, moved, &status.skipped, damaged.then_some(
-                    "Nothing was moved: the edition to keep has damaged songs. Choose another edition.",
-                ));
+        ui.add_enabled_ui(!busy, |ui| {
+            if status.state == DupeState::Done || !status.groups.is_empty() {
+                let extra: usize = status
+                    .groups
+                    .iter()
+                    .map(|group| group.editions.len().saturating_sub(1))
+                    .sum();
+                let frees = status
+                    .groups
+                    .iter()
+                    .filter_map(|group| self.editions.kept(group))
+                    .map(|edition| edition.frees)
+                    .sum();
+                ui.label(
+                    RichText::new(format!(
+                        "{extra} extra editions · {} to free",
+                        format_gb(frees)
+                    ))
+                    .weak(),
+                );
             }
-            let message = match status.state {
-                DupeState::Idle => "Finds albums you own in several pressings. The search only reads the library.",
-                DupeState::Done if status.groups.is_empty() => "No repeated editions found.",
-                DupeState::Cancelled => "Edition search cancelled.",
-                DupeState::Failed => "The edition job failed.",
-                _ => "",
-            };
-            if !message.is_empty() {
-                ui.label(message);
-            }
-            if let Some(scan) = status.scan {
-                for group in &status.groups {
-                    if let Some(action) = self.editions.group(ui, scan, group, show_trash, can_trash, status.state == DupeState::Done) {
-                        actions.push(action);
+            ui.add_space(theme::PLAYER_GAP);
+            ScrollArea::vertical().id_salt("edition-groups").show(ui, |ui| {
+                if let Some(moved) = status.moved {
+                    let damaged = moved == 0
+                        && status.skipped.iter().any(|(_, reason)| {
+                            reason == "kept file does not play to the end"
+                        });
+                    trash_result(ui, moved, &status.skipped, damaged.then_some(
+                        "Nothing was moved: the edition to keep has damaged songs. Choose another edition.",
+                    ));
+                }
+                let message = match status.state {
+                    DupeState::Idle => "Finds albums you own in several pressings. The search only reads the library.",
+                    DupeState::Done if status.groups.is_empty() => "No repeated editions found.",
+                    DupeState::Cancelled => "Edition search cancelled.",
+                    DupeState::Failed => "The edition job failed.",
+                    _ => "",
+                };
+                if !message.is_empty() {
+                    ui.label(message);
+                }
+                if let Some(scan) = status.scan {
+                    for group in &status.groups {
+                        if let Some(action) = self.editions.group(
+                            ui,
+                            scan,
+                            group,
+                            show_trash,
+                            can_trash,
+                            status.state == DupeState::Done,
+                        ) {
+                            actions.push(action);
+                        }
                     }
                 }
-            }
+            });
         });
         for action in actions {
             self.dispatch(action);
@@ -226,9 +238,12 @@ impl App {
             self.editions.job.dialog = None;
             return;
         };
-        let response = egui::Modal::new(egui::Id::unique("editions-dialog")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("editions-dialog"))
+            .frame(theme::dialog_frame(&ctx.global_style()));
+        let response = modal.show(ctx, |ui| {
             ui.set_width(theme::DIALOG_WIDTH);
             ui.label(theme::bold("Move other editions to trash?").size(theme::DIALOG_TITLE_SIZE));
+            ui.add_space(theme::PLAYER_GAP);
             ui.label(theme::semibold("Edition kept"));
             for folder in &kept.folders {
                 ui.add(Label::new(root_label(folder)).wrap());

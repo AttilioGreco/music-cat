@@ -1,4 +1,6 @@
-use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Margin, RichText, Stroke};
+use eframe::egui::{
+    self, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, RichText, Stroke,
+};
 
 pub const BACKGROUND: Color32 = Color32::from_rgb(0x14, 0x16, 0x1B);
 pub const SURFACE: Color32 = Color32::from_rgb(0x1C, 0x1F, 0x26);
@@ -6,6 +8,7 @@ pub const ELEVATED: Color32 = Color32::from_rgb(0x25, 0x29, 0x33);
 pub const TEXT: Color32 = Color32::from_rgb(0xF2, 0xF3, 0xF5);
 pub const SECONDARY: Color32 = Color32::from_rgb(0x9A, 0xA0, 0xAA);
 pub const ERROR: Color32 = Color32::from_rgb(0xFF, 0x6B, 0x6B);
+pub const ERROR_FILL: Color32 = Color32::from_rgb(0xC9, 0x3C, 0x3C);
 pub const ACCENT: Color32 = Color32::from_rgb(0xFF, 0x8A, 0x3D);
 pub const CARD: CornerRadius = CornerRadius::same(8);
 // egui stores radii as u8 and clamps them to fit the shape.
@@ -53,6 +56,7 @@ pub const PAGE_MARGIN: i8 = 32;
 pub const PAGE_TITLE_SIZE: f32 = 36.0;
 pub const NOTICE_MARGIN: Margin = Margin::symmetric(12, 8);
 pub const TOAST_TEXT_WIDTH: f32 = 240.0;
+pub const DIALOG_MARGIN: Margin = Margin::same(20);
 pub const DIALOG_WIDTH: f32 = 300.0;
 pub const ABOUT_WIDTH: f32 = 480.0;
 pub const ABOUT_LABEL_WIDTH: f32 = 96.0;
@@ -137,6 +141,12 @@ pub mod icons {
     pub const VOLUME_OFF: &str = "\u{e1ac}";
     pub const VINYL: &str = "\u{e494}";
     pub const X: &str = "\u{e1b2}";
+}
+
+pub fn dialog_frame(style: &egui::Style) -> egui::Frame {
+    Frame::popup(style)
+        .inner_margin(DIALOG_MARGIN)
+        .corner_radius(CARD)
 }
 
 pub fn apply(ctx: &egui::Context) {

@@ -291,9 +291,9 @@ impl Server {
             State::Cancelled => "cancelled",
         };
         let _ = write!(out, "scan: {}\nstate: {state}\n", search.id);
+        // Groups are listed while files move too, so clients keep drawing them.
         if let State::Trashing { done, total, .. } = search.state {
             let _ = write!(out, "done: {done}\ntotal: {total}\n");
-            return;
         }
         if let Some(report) = &search.report {
             report.write_to(out);

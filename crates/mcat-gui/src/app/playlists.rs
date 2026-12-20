@@ -526,7 +526,9 @@ impl App {
         };
         let existing = &self.model.playlists;
         let connected = self.model.connected;
-        let response = egui::Modal::new(egui::Id::unique("playlist-dialog")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("playlist-dialog"))
+            .frame(theme::dialog_frame(&ctx.global_style()));
+        let response = modal.show(ctx, |ui| {
             ui.set_width(theme::DIALOG_WIDTH);
             let (title, confirm) = match dialog {
                 Dialog::Delete(name) => {

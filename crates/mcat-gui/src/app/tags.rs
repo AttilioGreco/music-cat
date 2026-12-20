@@ -539,7 +539,9 @@ impl App {
             TagMutation::Apply { .. } => "tag-write-dialog",
             TagMutation::Undo { .. } => "tag-undo-dialog",
         };
-        let response = egui::Modal::new(egui::Id::unique(id)).show(ctx, |ui| {
+        let modal =
+            egui::Modal::new(egui::Id::unique(id)).frame(theme::dialog_frame(&ctx.global_style()));
+        let response = modal.show(ctx, |ui| {
             ui.set_width(theme::DIALOG_WIDTH);
             ui.label(theme::bold(&dialog.heading).size(theme::DIALOG_TITLE_SIZE));
             ui.add(Label::new(&dialog.album).wrap());
@@ -579,14 +581,17 @@ impl App {
                 TagMutation::Undo { .. } => "Audio, covers and other tags stay as they are.",
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let accepted = match dialog.mutation {
-                    TagMutation::Apply { .. } => ui.button("Write tags"),
-                    TagMutation::Undo { .. } => ui.add_enabled(
-                        matches!(dialog.undo_detail, Some(Ok(_))),
-                        Button::new("Undo"),
-                    ),
-                }
-                .clicked();
+                let (confirm, can_confirm) = match dialog.mutation {
+                    TagMutation::Apply { .. } => ("Write tags", true),
+                    TagMutation::Undo { .. } => ("Undo", matches!(dialog.undo_detail, Some(Ok(_)))),
+                };
+                let accepted = ui
+                    .add_enabled(
+                        can_confirm,
+                        Button::new(RichText::new(confirm).color(theme::BACKGROUND))
+                            .fill(theme::ACCENT),
+                    )
+                    .clicked();
                 let cancel = ui.button("Cancel");
                 if std::mem::take(&mut dialog.focus_cancel) {
                     cancel.request_focus();
