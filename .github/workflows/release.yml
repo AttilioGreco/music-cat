@@ -137,7 +137,8 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          awk -v version="${GITHUB_REF_NAME#v}" '/^## /{inside = $2 == version; next} inside' CHANGELOG.md > notes.md
           cp deploy/install.sh out/
           cd out
           sha256sum * > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "music-cat $GITHUB_REF_NAME" --generate-notes *
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "music-cat $GITHUB_REF_NAME" --notes-file ../notes.md *

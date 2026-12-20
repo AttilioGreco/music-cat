@@ -57,3 +57,7 @@ install: build-release
     cp deploy/mcatd.service ~/.config/systemd/user/
     systemctl --user daemon-reload
     systemctl --user enable --now mcatd
+
+# pubblica una versione: just release 0.2.0
+release version:
+    scripts/release.sh {{version}}
