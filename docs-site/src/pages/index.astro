@@ -6,6 +6,7 @@ import artist from '../assets/artist.png';
 import queue from '../assets/queue.png';
 
 const repo = 'https://github.com/AttilioGreco/music-cat';
+const download = `${repo}/releases/latest/download`;
 const widths = [640, 960, 1280];
 const features = [
 	['Keeps playing with the window closed', 'A small background service owns the library, the queue and the sound. The window is only a view on top of it: open it, close it, the music goes on.'],
@@ -14,7 +15,7 @@ const features = [
 	['Notices new music', 'Copy an album into your music folder and it appears in the library a few seconds later. There is nothing to launch.'],
 ];
 ---
-<Base title="music-cat: a music player for the files you own" description="A music player for Linux, for the music files you own. It runs in the background, plays on your computer or on Sonos, and works with MPD clients.">
+<Base title="music-cat: a music player for the files you own" description="A music player for Linux, Windows and Mac, for the music files you own. It runs in the background, plays on your computer or on Sonos, and works with MPD clients.">
 	<section class="py-10">
 		<h1 class="max-w-3xl text-4xl font-bold tracking-tight sm:text-5xl">A music player for the files you own.</h1>
 		<p class="mt-5 max-w-2xl text-lg text-muted">
@@ -23,7 +24,7 @@ const features = [
 		</p>
 		<p class="mt-7 flex flex-wrap items-center gap-4">
 			<a href="#install" class="rounded-full bg-accent px-5 py-2.5 font-semibold text-paper hover:opacity-90">Install music-cat</a>
-			<span class="text-sm text-muted">Early version · Linux · MIT</span>
+			<span class="text-sm text-muted">Early version · Linux, Windows, Mac · MIT</span>
 		</p>
 		<Image src={albums} widths={widths} sizes="(min-width: 1024px) 984px, 100vw" loading="eager" alt="The music-cat window showing a grid of album covers, with the playing song at the bottom" class="mt-10 rounded-xl border border-line" />
 	</section>
@@ -56,22 +57,32 @@ const features = [
 
 	<section id="install" class="max-w-2xl py-10">
 		<h2 class="text-2xl font-bold tracking-tight">Install</h2>
-		<p class="mt-3 text-muted">
-			There are no ready-made packages yet, so you build it from source. You need a recent stable Rust, a C compiler,
-			the ALSA development files, <a href="https://just.systems" class="text-accent underline">just</a> and the fish shell.
-		</p>
-		<pre class="mt-5 overflow-x-auto rounded-lg border border-line bg-surface p-4 font-mono text-sm"><code>git clone {repo}
-cd music-cat
-just install</code></pre>
+		<dl class="mt-5 space-y-5 text-muted">
+			<div>
+				<dt class="font-semibold text-ink">Windows</dt>
+				<dd class="mt-1"><a href={`${download}/music-cat-windows-x86_64-setup.exe`} class="text-accent underline">Download the installer</a> and run it. It is not signed: if SmartScreen stops it, choose “More info”, then “Run anyway”.</dd>
+			</div>
+			<div>
+				<dt class="font-semibold text-ink">Mac with Apple Silicon</dt>
+				<dd class="mt-1"><a href={`${download}/music-cat-macos-arm64.dmg`} class="text-accent underline">Download the disk image</a> and drag music-cat to Applications. It is not notarized by Apple, so the first launch is blocked: go to System Settings, Privacy &amp; Security, and choose “Open Anyway”.</dd>
+			</div>
+			<div>
+				<dt class="font-semibold text-ink">Debian and Ubuntu</dt>
+				<dd class="mt-1">Download the .deb for <a href={`${download}/music-cat-linux-x86_64.deb`} class="text-accent underline">x86_64</a> or <a href={`${download}/music-cat-linux-aarch64.deb`} class="text-accent underline">arm64</a> and install it with <code class="text-ink">apt install</code>.</dd>
+			</div>
+			<div>
+				<dt class="font-semibold text-ink">Other Linux</dt>
+				<dd class="mt-1">This installs it in <code class="text-ink">~/.local</code>, for your user only:</dd>
+			</div>
+		</dl>
+		<pre class="mt-3 overflow-x-auto rounded-lg border border-line bg-surface p-4 font-mono text-sm"><code>curl -fsSL {download}/install.sh | sh</code></pre>
 		<p class="mt-5 text-muted">
-			This installs the programs in <code class="text-ink">~/.local/bin</code> and starts the background service for
-			your user. If your music is not in <code class="text-ink">~/Music</code>, change
-			<code class="text-ink">music_dir</code> in <code class="text-ink">~/.config/music-cat/config.toml</code> and run
-			<code class="text-ink">systemctl --user restart mcatd</code>. Then open music-cat from your applications menu.
+			Then open music-cat. The first time, it sets up the background service and looks in your Music folder. The
+			About box shows where the settings file goes, if you want to use another folder.
 		</p>
 		<p class="mt-3 text-muted">
-			music-cat listens on port 6600, the same as MPD. If MPD is already running, stop it first or change
-			<code class="text-ink">bind</code> in the same file.
+			music-cat listens on port 6600, the same as MPD. If an MPD server is already running there, the window uses
+			that one. To build from source, see <a href={`${repo}#from-source`} class="text-accent underline">the instructions on GitHub</a>.
 		</p>
 	</section>
 
@@ -79,7 +90,7 @@ just install</code></pre>
 		<h2 class="text-2xl font-bold tracking-tight">Where it is today</h2>
 		<p class="mt-3 text-muted">
 			music-cat is young. Playback, queue, playlists, search, covers, Sonos and the duplicate clean-up work today.
-			Next comes fixing wrong or missing tags with data from MusicBrainz. It is developed and used on Linux.
+			Next comes fixing wrong or missing tags with data from MusicBrainz. It is developed and used on Linux; Windows and Mac are new.
 		</p>
 	</section>
 

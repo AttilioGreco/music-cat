@@ -1,6 +1,6 @@
 # music-cat
 
-A music player for the files you own, for Linux. Site: <https://music-cat.crazylinux.it>
+A music player for the files you own, for Linux, Windows and Mac. Site: <https://music-cat.crazylinux.it>
 
 ![The music-cat window](docs-site/src/assets/albums.png)
 
@@ -14,17 +14,33 @@ It is an early version.
 
 ## Install
 
+Packages are on the [releases page](https://github.com/AttilioGreco/music-cat/releases/latest).
+
+- **Windows**: run `music-cat-windows-x86_64-setup.exe`. The program is not signed, so SmartScreen may stop it:
+  choose "More info", then "Run anyway".
+- **Mac with Apple Silicon**: open `music-cat-macos-arm64.dmg` and drag music-cat to Applications, then open it from
+  there. The app is not notarized by Apple, so the first launch is blocked: go to System Settings, Privacy & Security,
+  and choose "Open Anyway".
+- **Debian and Ubuntu**: `sudo apt install ./music-cat-linux-x86_64.deb` (or `aarch64`).
+- **Other Linux**, for your user only:
+
+  ```sh
+  curl -fsSL https://github.com/AttilioGreco/music-cat/releases/latest/download/install.sh | sh
+  ```
+
+Open music-cat: the first time, it sets up the background service, which then starts at login. It plays what is in your
+Music folder. To use another folder, set `music_dir` in the settings file and restart the service with
+`mcatd service stop` and `mcatd service start`. The About box shows where the settings file goes; it may not exist yet.
+Every option is in [config.toml.example](deploy/config.toml.example).
+
+The default port is 6600, the same as MPD. If an MPD server is already running there, the window uses that one.
+
+Run `mcat status`, or open the About box, to see which daemon is running, its build and where it is installed.
+
+### From source
+
 You need a recent stable Rust, a C compiler, the ALSA development files, [just](https://just.systems) and the fish shell.
-
-```sh
-just install
-```
-
-This installs the programs in `~/.local/bin` and starts `mcatd` as a user service. Settings are in
-`~/.config/music-cat/config.toml`; every option is in [config.toml.example](deploy/config.toml.example).
-The default port is 6600, the same as MPD.
-
-Run `mcat status` to see which daemon is running, its build and executable path, and the library size.
+On Linux, `just install` puts the programs in `~/.local/bin` and starts `mcatd` as a user service.
 
 The MPD port has no password. By default it only accepts connections from your own computer.
 
