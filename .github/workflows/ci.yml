@@ -38,3 +38,33 @@ jobs:
       # Keep going after a failed test: each system should report everything at once.
       - if: always()
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # The only place where the service commands really run: they would replace a
+      # developer's own daemon.
+      - name: Install, query and remove the service
+        shell: bash
+        run: |
+          set -x
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo loginctl enable-linger "$USER"
+            export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+            timeout 30 sh -c 'until systemctl --user list-units >/dev/null 2>&1; do sleep 1; done'
+          fi
+          mkdir -p ~/Music
+          cargo build -p mcatd -p mcat
+          mcatd=target/debug/mcatd mcat=target/debug/mcat
+          status() { $mcatd service status && code=0 || code=$?; [ "$code" = "$1" ]; }
+          status 2
+          $mcatd service install
+          for _ in $(seq 30); do $mcat status && break; sleep 1; done
+          $mcat status | tee status.txt
+          grep 'service   starts at login, running' status.txt
+          status 0
+          $mcatd service install
+          $mcatd service stop
+          status 1
+          $mcatd service start
+          for _ in $(seq 30); do $mcat status && break; sleep 1; done
+          status 0
+          $mcatd service uninstall
+          status 2
+          $mcatd service uninstall

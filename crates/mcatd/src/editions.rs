@@ -18,7 +18,7 @@ use mcat_core::{
 
 use super::{
     Error, Result, Server,
-    dupes::{TrashReport, VerifiedFile, companion_tree, gio_trash, move_to_trash, real_dir},
+    dupes::{TrashReport, VerifiedFile, companion_tree, move_to_trash, real_dir, trash_path},
     number,
 };
 use crate::local::verify_audio;
@@ -367,7 +367,7 @@ impl Server {
     }
 
     pub(super) fn trash_editions(self: &Arc<Self>, args: &[String]) -> Result<()> {
-        self.start_edition_trash(args, gio_trash)
+        self.start_edition_trash(args, trash_path)
     }
 
     fn start_edition_trash(

@@ -1,4 +1,9 @@
-use std::io::{self, Write};
+use std::{
+    env, fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use anyhow::{Result, ensure};
 
@@ -9,13 +14,110 @@ pub(super) fn run() -> Result<bool> {
     let address = display_address(&host, port);
     let mut out = io::stdout().lock();
     writeln!(out, "mcat      {}", mcat_version::LONG)?;
-    let Ok(mut connection) = Connection::connect_to(&host, port) else {
-        writeln!(out, "daemon    not running at {address}")?;
-        return Ok(false);
+    let daemon = match Connection::connect_to(&host, port) {
+        Ok(mut connection) => {
+            let reply = connection.command("mcat_version");
+            write_daemon(&mut out, &address, reply, || connection.command("stats"))
+                .map(|exe| (true, exe))
+        }
+        Err(_) => {
+            writeln!(out, "daemon    not running at {address}")?;
+            Ok((false, None))
+        }
     };
-    let reply = connection.command("mcat_version");
-    write_daemon(&mut out, &address, reply, || connection.command("stats"))?;
-    Ok(true)
+    let running_exe = daemon.as_ref().ok().and_then(|(_, exe)| exe.as_deref());
+    let service = installed_service();
+    let different_exe = service
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .is_some_and(|service| {
+            running_exe.is_some_and(|running| different_executables(running, &service.exe))
+        });
+    write_service(&mut out, service, different_exe)?;
+    daemon.map(|(connected, _)| connected)
+}
+
+struct RegisteredService {
+    exe: PathBuf,
+    enabled: bool,
+    running: bool,
+}
+
+fn installed_service() -> Result<Option<RegisteredService>> {
+    let daemon = env::current_exe()?.with_file_name(format!("mcatd{}", env::consts::EXE_SUFFIX));
+    let mut command = Command::new(daemon);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let output = command.args(["service", "status"]).output()?;
+    parse_service_status(output.status.code(), std::str::from_utf8(&output.stdout)?)
+}
+
+fn parse_service_status(code: Option<i32>, text: &str) -> Result<Option<RegisteredService>> {
+    let value = |key| {
+        text.lines()
+            .filter_map(|line| line.split_once('='))
+            .find_map(|(name, value)| (name == key).then_some(value))
+    };
+    match (
+        code,
+        value("registered"),
+        value("enabled"),
+        value("running"),
+        value("exe"),
+    ) {
+        (Some(2), Some("no"), Some("no"), Some("no"), None) => Ok(None),
+        (Some(0), Some("yes"), Some("yes"), Some("yes"), Some(exe))
+        | (Some(1), Some("yes"), Some("yes"), Some("no"), Some(exe))
+        | (Some(2), Some("yes"), Some("no"), Some("yes" | "no"), Some(exe))
+            if !exe.is_empty() =>
+        {
+            Ok(Some(RegisteredService {
+                exe: exe.into(),
+                enabled: code != Some(2),
+                running: value("running") == Some("yes"),
+            }))
+        }
+        _ => anyhow::bail!("Invalid daemon service status"),
+    }
+}
+
+fn write_service(
+    out: &mut impl Write,
+    service: Result<Option<RegisteredService>>,
+    different_exe: bool,
+) -> io::Result<()> {
+    let service = match service {
+        Ok(service) => service,
+        Err(_) => return writeln!(out, "service   unknown"),
+    };
+    let description = match &service {
+        Some(service) if service.enabled && service.running => "starts at login, running",
+        Some(service) if service.enabled => "starts at login, stopped",
+        _ => "not installed",
+    };
+    writeln!(out, "service   {description}")?;
+    if let Some(service) = service {
+        writeln!(
+            out,
+            "installed {}",
+            escape_controls(&service.exe.to_string_lossy())
+        )?;
+        if different_exe {
+            writeln!(out, "The running daemon is not the installed one.")?;
+        }
+    }
+    Ok(())
+}
+
+fn different_executables(running: &Path, installed: &Path) -> bool {
+    match (fs::canonicalize(running), fs::canonicalize(installed)) {
+        (Ok(running), Ok(installed)) => running != installed,
+        _ => running != installed,
+    }
 }
 
 fn write_daemon(
@@ -23,12 +125,12 @@ fn write_daemon(
     address: &str,
     reply: Result<Vec<String>>,
     stats: impl FnOnce() -> Result<Vec<String>>,
-) -> Result<()> {
+) -> Result<Option<PathBuf>> {
     let reply = match reply {
         Err(error) if error.downcast_ref::<Ack>().is_some_and(|ack| ack.code(5)) => {
             writeln!(out, "daemon    another MPD server, or an older music-cat")?;
             writeln!(out, "address   {address}")?;
-            return Ok(());
+            return Ok(None);
         }
         reply => reply?,
     };
@@ -67,7 +169,7 @@ fn write_daemon(
             "The daemon is a different build from this program: restart it after an update."
         )?;
     }
-    Ok(())
+    Ok((!exe.is_empty()).then(|| PathBuf::from(exe)))
 }
 
 fn format_uptime(seconds: u64) -> String {
@@ -84,6 +186,47 @@ fn format_uptime(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_status_parsing_and_output() -> Result<()> {
+        let running =
+            "registered=yes\r\nenabled=yes\r\nrunning=yes\r\nexe=/opt/music & cat/mcatd\r\n";
+        let stopped = running.replace("running=yes", "running=no");
+        let disabled = stopped.replace("enabled=yes", "enabled=no");
+        let absent = "registered=no\nenabled=no\nrunning=no\n";
+        for (code, text, different_exe, expected) in [
+            (
+                0,
+                running,
+                true,
+                "service   starts at login, running\ninstalled /opt/music & cat/mcatd\nThe running daemon is not the installed one.\n",
+            ),
+            (
+                1,
+                stopped.as_str(),
+                false,
+                "service   starts at login, stopped\ninstalled /opt/music & cat/mcatd\n",
+            ),
+            (
+                2,
+                disabled.as_str(),
+                false,
+                "service   not installed\ninstalled /opt/music & cat/mcatd\n",
+            ),
+            (2, absent, false, "service   not installed\n"),
+            (3, running, false, "service   unknown\n"),
+            (0, "", false, "service   unknown\n"),
+        ] {
+            let mut out = Vec::new();
+            write_service(
+                &mut out,
+                parse_service_status(Some(code), text),
+                different_exe,
+            )?;
+            assert_eq!(String::from_utf8(out)?, expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn status_output_reports_different_build() -> Result<()> {

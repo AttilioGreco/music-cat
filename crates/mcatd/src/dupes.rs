@@ -4,7 +4,6 @@ use std::{
     io::{self, Write as _},
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
-    process::Command,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -261,7 +260,7 @@ impl Server {
     }
 
     pub(super) fn trash_dupes(self: &Arc<Self>, args: &[String]) -> Result<()> {
-        self.start_trash(args, gio_trash)
+        self.start_trash(args, trash_path)
     }
 
     fn start_trash(
@@ -624,8 +623,9 @@ fn identical_files(path: &Path, kept: &Path) -> bool {
     path != kept && files() == Some(true)
 }
 
-pub(super) fn gio_trash(path: &Path) -> io::Result<()> {
-    let output = Command::new("gio")
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(super) fn trash_path(path: &Path) -> io::Result<()> {
+    let output = std::process::Command::new("gio")
         .arg("trash")
         .arg("--")
         .arg(path)
@@ -639,6 +639,20 @@ pub(super) fn gio_trash(path: &Path) -> io::Result<()> {
             String::from_utf8_lossy(&output.stderr).trim(),
         )))
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn trash_path(path: &Path) -> io::Result<()> {
+    use trash::macos::{DeleteMethod, TrashContextExtMacos};
+
+    let mut context = trash::TrashContext::new();
+    context.set_delete_method(DeleteMethod::NsFileManager);
+    context.delete(path).map_err(io::Error::other)
+}
+
+#[cfg(windows)]
+pub(super) fn trash_path(path: &Path) -> io::Result<()> {
+    trash::delete(path).map_err(io::Error::other)
 }
 
 pub(super) fn move_to_trash(
