@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, Metadata as FileMetadata, OpenOptions},
-    io::{self, BufReader, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -109,6 +109,11 @@ pub enum Refusal {
     UnsupportedMp4Metadata,
     #[error("Source must be a regular file with one link")]
     UnsafeSource,
+    #[error("read-only file")]
+    ReadOnly,
+    #[cfg(unix)]
+    #[error("cannot keep the file's owner")]
+    Owner,
     #[error("Unreadable tags or audio")]
     Unreadable,
     #[error("Tag write failed")]
@@ -164,6 +169,9 @@ fn read(path: &Path) -> Result<Metadata, Refusal> {
     let kind = if (&magic == b"RIFF" && riff_mp3(&mut file, len)?)
         || (end != 0 && !matches!(&magic, b"MAC " | b"MPCK" | b"OggS" | b"RIFF"))
     {
+        if end == 0 {
+            return Err(Refusal::UnsupportedFormat);
+        }
         FileType::Mpeg
     } else {
         file.rewind()?;
@@ -214,8 +222,11 @@ fn prepare_copy(
     new: &Values,
 ) -> Result<(Prepared, FileMetadata), Refusal> {
     let source = resolve_parent(source)?;
-    let temp = &resolve_parent(temp)?;
     let metadata = file_metadata(&source)?.ok_or(Refusal::UnsafeSource)?;
+    if metadata.permissions().readonly() {
+        return Err(Refusal::ReadOnly);
+    }
+    let temp = &resolve_parent(temp)?;
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(true);
     #[cfg(unix)]
@@ -265,18 +276,58 @@ fn prepare_copy(
         {
             return Err(Refusal::Verification);
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, fchown};
+            use xattr::FileExt;
+
+            let current = copy.metadata()?;
+            if (metadata.uid(), metadata.gid()) != (current.uid(), current.gid()) {
+                fchown(&copy, Some(metadata.uid()), Some(metadata.gid()))
+                    .map_err(|_| Refusal::Owner)?;
+            }
+            let input = File::open(&source)?;
+            match input.list_xattr() {
+                Ok(names) => {
+                    for name in names {
+                        let result = input.get_xattr(&name).and_then(|value| {
+                            let value = value.ok_or(io::ErrorKind::NotFound)?;
+                            copy.set_xattr(&name, &value)
+                        });
+                        let required = if cfg!(target_os = "macos") {
+                            name != "com.apple.provenance" && name != "com.apple.quarantine"
+                        } else {
+                            name.as_encoded_bytes().starts_with(b"user.")
+                        };
+                        if required {
+                            result?;
+                        }
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Unsupported => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        // Changing ownership can clear mode bits, and copying an ACL can change them.
         copy.set_permissions(metadata.permissions())?;
         copy.sync_all()?;
-        let metadata = copy.metadata()?;
+        let copied = copy.metadata()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if copied.mode() != metadata.mode() {
+                return Err(Refusal::Verification);
+            }
+        }
         let prepared = Prepared {
             original,
             hash_before,
             hash_after: hash_file(temp)?,
         };
-        if !unchanged(temp, &metadata) {
+        if !unchanged(temp, &copied) {
             return Err(Refusal::Verification);
         }
-        Ok((prepared, metadata))
+        Ok((prepared, copied))
     })();
     drop(copy);
     if result.is_err() {
@@ -310,6 +361,7 @@ pub struct RetagChange {
     pub skipped: usize,
     pub conflict: usize,
     pub can_undo: bool,
+    pub undoable: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -321,7 +373,19 @@ pub struct RetagFile {
     pub hash_after: Option<[u8; 32]>,
     pub status: String,
     pub reason: Option<String>,
+    pub can_undo: bool,
 }
+
+const MISSING_AFTER_INTERRUPTION: &str = "missing after interruption";
+const RETAG_UNDOABLE: &str =
+    "o.status = 'done' AND f.hash_after IS NOT NULL AND f.original_tags IS NOT NULL
+     AND (f.status = 'written'
+          OR (f.status = 'conflict' AND f.reason = 'missing after interruption'))
+     AND NOT EXISTS (
+         SELECT 1 FROM retag_operations undo
+         JOIN retag_files u ON u.operation_id = undo.id
+         WHERE undo.undo_of = o.id AND u.path = f.path AND u.status = 'written'
+     )";
 
 impl Library {
     pub fn create_retag(
@@ -363,11 +427,14 @@ impl Library {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (new_tags, mut undo_hash, position) = tx.query_row(
+        let (new_tags, mut undo_hash, position, undo_source_reason) = tx.query_row(
             "SELECT f.new_tags, f.hash_before,
                     (SELECT count(*) FROM retag_files
-                     WHERE operation_id = f.operation_id AND rowid < f.rowid)
+                     WHERE operation_id = f.operation_id AND rowid < f.rowid),
+                    original.reason
              FROM retag_files f JOIN retag_operations o ON o.id = f.operation_id
+             LEFT JOIN retag_files original ON original.operation_id = o.undo_of
+                                           AND original.path = f.path
              WHERE o.id = ?1 AND f.path = ?2 AND o.status = 'running'
                  AND f.status = 'pending' AND f.hash_after IS NULL",
             params![operation, path],
@@ -376,6 +443,7 @@ impl Library {
                     row.get::<_, String>(0)?,
                     row.get::<_, Option<[u8; 32]>>(1)?,
                     row.get::<_, i64>(2)?,
+                    row.get::<_, Option<String>>(3)?,
                 ))
             },
         )?;
@@ -403,7 +471,11 @@ impl Library {
         };
         if let Some(expected_hash) = undo_hash {
             match hash_file(&source) {
-                Ok(actual) if undone_to(&tx, path, actual, expected_hash)? => {
+                Ok(actual)
+                    if actual == expected_hash
+                        || (undo_source_reason.as_deref() != Some(MISSING_AFTER_INTERRUPTION)
+                            && undone_to(&tx, path, actual, expected_hash)?) =>
+                {
                     undo_hash = Some(actual);
                 }
                 Ok(_) => return refuse(tx, "conflict", conflict),
@@ -569,16 +641,12 @@ impl Library {
         )?;
         let undo = tx.last_insert_rowid();
         let files = {
-            let mut query = tx.prepare(
+            let mut query = tx.prepare(&format!(
                 "SELECT f.path, f.original_tags, f.hash_after
-                 FROM retag_files f WHERE f.operation_id = ?1 AND f.status = 'written'
-                     AND NOT EXISTS (
-                         SELECT 1 FROM retag_operations o
-                         JOIN retag_files u ON u.operation_id = o.id
-                         WHERE o.undo_of = ?1 AND u.path = f.path AND u.status = 'written'
-                     )
+                 FROM retag_files f JOIN retag_operations o ON o.id = f.operation_id
+                 WHERE o.id = ?1 AND {RETAG_UNDOABLE}
                  ORDER BY f.rowid",
-            )?;
+            ))?;
             query
                 .query_map([operation], |row| {
                     Ok((
@@ -656,20 +724,22 @@ impl Library {
                 let source = root.join(&path);
                 let temp = retag_temp(&source, operation, position);
                 let resolve = || -> io::Result<_> {
-                    let actual = if after.is_some() {
+                    let (actual, missing) = if after.is_some() {
                         match recovery_hash(&source) {
-                            Ok(hash) => hash,
-                            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                            Ok(hash) => (hash, false),
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => (None, true),
                             Err(error) => return Err(error),
                         }
                     } else {
-                        None
+                        (None, false)
                     };
                     let result = if after.is_some() && actual == after {
                         sync_retag_parent(&source)?;
                         ("written", None)
                     } else if after.is_none() || (before.is_some() && actual == before) {
                         ("skipped", Some("interrupted"))
+                    } else if missing {
+                        ("conflict", Some(MISSING_AFTER_INTERRUPTION))
                     } else {
                         ("conflict", Some("changed during interruption"))
                     };
@@ -707,22 +777,17 @@ impl Library {
         id: Option<i64>,
         limit: usize,
     ) -> LibraryResult<Vec<RetagChange>> {
-        let mut query = self.conn.prepare(
+        let mut query = self.conn.prepare(&format!(
             "SELECT o.id, o.created_at, o.status, o.release_mbid, o.label, o.undo_of,
                     count(*) FILTER (WHERE f.status = 'pending'),
                     count(*) FILTER (WHERE f.status = 'written'),
                     count(*) FILTER (WHERE f.status = 'skipped'),
                     count(*) FILTER (WHERE f.status = 'conflict'),
-                    o.status = 'done' AND max(CASE WHEN f.status = 'written'
-                        AND NOT EXISTS (
-                            SELECT 1 FROM retag_operations undo
-                            JOIN retag_files u ON u.operation_id = undo.id
-                            WHERE undo.undo_of = o.id AND u.path = f.path AND u.status = 'written'
-                        ) THEN 1 ELSE 0 END)
+                    count(*) FILTER (WHERE {RETAG_UNDOABLE})
              FROM retag_operations o LEFT JOIN retag_files f ON f.operation_id = o.id
              WHERE o.id BETWEEN ?2 AND ?3
              GROUP BY o.id ORDER BY o.id DESC LIMIT ?1",
-        )?;
+        ))?;
         let rows = query.query_map(
             params![
                 i64::try_from(limit).unwrap_or(i64::MAX),
@@ -730,6 +795,7 @@ impl Library {
                 id.unwrap_or(i64::MAX),
             ],
             |row| {
+                let undoable = row.get::<_, i64>(10)? as usize;
                 Ok(RetagChange {
                     id: row.get(0)?,
                     created_at: row.get(1)?,
@@ -741,7 +807,8 @@ impl Library {
                     written: row.get::<_, i64>(7)? as usize,
                     skipped: row.get::<_, i64>(8)? as usize,
                     conflict: row.get::<_, i64>(9)? as usize,
-                    can_undo: row.get(10)?,
+                    can_undo: undoable > 0,
+                    undoable,
                 })
             },
         )?;
@@ -749,10 +816,12 @@ impl Library {
     }
 
     pub fn retag_files(&self, operation: i64) -> LibraryResult<Vec<RetagFile>> {
-        let mut query = self.conn.prepare(
-            "SELECT path, original_tags, new_tags, hash_before, hash_after, status, reason
-             FROM retag_files WHERE operation_id = ?1 ORDER BY rowid",
-        )?;
+        let mut query = self.conn.prepare(&format!(
+            "SELECT f.path, f.original_tags, f.new_tags, f.hash_before, f.hash_after,
+                    f.status, f.reason, coalesce(({RETAG_UNDOABLE}), 0)
+             FROM retag_files f JOIN retag_operations o ON o.id = f.operation_id
+             WHERE o.id = ?1 ORDER BY f.rowid",
+        ))?;
         let mut rows = query.query([operation])?;
         let mut files = Vec::new();
         while let Some(row) = rows.next()? {
@@ -768,6 +837,7 @@ impl Library {
                 hash_after: row.get(4)?,
                 status: row.get(5)?,
                 reason: row.get(6)?,
+                can_undo: row.get(7)?,
             });
         }
         Ok(files)
@@ -996,7 +1066,17 @@ impl RawTag {
     fn edited(&self, new: &Values) -> Result<Self, Refusal> {
         Ok(match self {
             Self::Id3(tag) => Self::Id3(tag.edited(new)?),
-            Self::Flac(prefix, tag) => Self::Flac(prefix.clone(), tag.edited(new)),
+            Self::Flac(prefix, tag) => {
+                if !prefix.is_empty() && !new.is_empty() {
+                    if !matches!(prefix[3..6], [3 | 4, 0, 0]) {
+                        return Err(Refusal::UnsupportedTag);
+                    }
+                    let mut frames = Cursor::new(&prefix[10..]);
+                    Id3Tag::read(&mut frames, prefix[3], (prefix.len() - 10) as u64)?
+                        .check_offsets()?;
+                }
+                Self::Flac(prefix.clone(), tag.edited(new))
+            }
         })
     }
 
@@ -1075,13 +1155,47 @@ fn same_audio(source: &Path, start: u64, temp: &Path, new_start: u64) -> Result<
 }
 
 fn independent_text(source: &Path, temp: &Path, tag: &RawTag, new: &Values) -> bool {
-    let kind = match tag {
-        RawTag::Id3(_) => FileType::Mpeg,
-        RawTag::Flac(..) => FileType::Flac,
-    };
+    if matches!(tag, RawTag::Id3(_)) {
+        use lofty::{id3::v2::Frame, mpeg::MpegFile};
+
+        let parse = |path: &Path| {
+            MpegFile::read_from(&mut File::open(path).ok()?, strict().read_properties(false)).ok()
+        };
+        if parse(source).is_none() {
+            return true;
+        }
+        let Some(after) = parse(temp) else {
+            return false;
+        };
+        // The generic tag conversion maps TXXX descriptions through the standard frame IDs.
+        return [
+            (Field::Title, "TIT2"),
+            (Field::Artist, "TPE1"),
+            (Field::Album, "TALB"),
+        ]
+        .into_iter()
+        .all(|(field, id)| {
+            new.get(&field).is_none_or(|expected| {
+                after
+                    .id3v2()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|frame| match frame {
+                        Frame::Text(frame) if frame.id().as_str() == id => Some(&frame.value),
+                        _ => None,
+                    })
+                    .flat_map(|text| text.split('\0'))
+                    .filter(|text| !text.is_empty())
+                    .eq(expected
+                        .iter()
+                        .filter(|text| !text.is_empty())
+                        .map(String::as_str))
+            })
+        });
+    }
     let parse = |path: &Path| {
         Probe::new(File::open(path).ok()?)
-            .set_file_type(kind)
+            .set_file_type(FileType::Flac)
             .options(strict().read_properties(false))
             .read()
             .ok()
@@ -1181,7 +1295,7 @@ struct Id3Tag {
 const MB_OWNER: &[u8] = b"http://musicbrainz.org\0";
 
 impl Id3Tag {
-    fn read(file: &mut BufReader<File>, version: u8, end: u64) -> Result<Self, Refusal> {
+    fn read(file: &mut (impl Read + Seek), version: u8, end: u64) -> Result<Self, Refusal> {
         let size = end - file.stream_position()?;
         let bytes = read_bytes(file, size as usize)?;
         let mut rest = bytes.as_slice();
@@ -1213,13 +1327,47 @@ impl Id3Tag {
         Ok(Self { version, frames })
     }
 
+    fn check_offsets(&self) -> Result<(), Refusal> {
+        for frame in &self.frames {
+            match &frame[..4] {
+                b"ASPI" => return Err(Refusal::UnsupportedTag),
+                b"CHAP" => {
+                    let body = &frame[10..];
+                    let end = body
+                        .iter()
+                        .position(|&byte| byte == 0)
+                        .filter(|&end| end != 0)
+                        .ok_or(Refusal::UnsupportedTag)?;
+                    if frame[9] != 0 || body.get(end + 9..end + 17) != Some(&[255; 8]) {
+                        return Err(Refusal::UnsupportedTag);
+                    }
+                    let subframes = &body[end + 17..];
+                    let subframes = Self::read(
+                        &mut Cursor::new(subframes),
+                        self.version,
+                        subframes.len() as u64,
+                    )
+                    .map_err(|_| Refusal::UnsupportedTag)?;
+                    if subframes
+                        .frames
+                        .iter()
+                        .any(|frame| matches!(&frame[..4], b"CHAP" | b"ASPI"))
+                    {
+                        return Err(Refusal::UnsupportedTag);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn values(&self) -> Values {
         let mut values = blank_values();
-        for (field, _, text) in self
-            .frames
-            .iter()
-            .filter_map(|frame| id3_value(frame, self.version))
-        {
+        for frame in &self.frames {
+            let Some((field, _, Some(text))) = id3_value(frame, self.version) else {
+                continue;
+            };
             if field == Field::Date && self.version == 3 {
                 continue;
             }
@@ -1246,11 +1394,10 @@ impl Id3Tag {
 
     fn legacy_date(&self) -> Result<Option<String>, Refusal> {
         let (mut year, mut date, mut time, mut modern) = (None, None, None, None);
-        for (field, id, text) in self
-            .frames
-            .iter()
-            .filter_map(|frame| id3_value(frame, self.version))
-        {
+        for frame in &self.frames {
+            let Some((field, id, Some(text))) = id3_value(frame, self.version) else {
+                continue;
+            };
             // iTunes leaves empty TDAT and TIME frames.
             if field != Field::Date || text.is_empty() {
                 continue;
@@ -1287,41 +1434,57 @@ impl Id3Tag {
     }
 
     fn edited(&self, new: &Values) -> Result<Self, Refusal> {
+        if !new.is_empty() {
+            self.check_offsets()?;
+        }
         if new.contains_key(&Field::Year) {
             return Err(Refusal::Write);
-        }
-        if new.contains_key(&Field::RecordingId)
-            && self
-                .frames
-                .iter()
-                .filter_map(|frame| id3_value(frame, self.version))
-                .filter(|(field, _, _)| *field == Field::RecordingId)
-                .take(2)
-                .count()
-                > 1
-        {
-            return Err(Refusal::UnsupportedTag);
-        }
-        if self.version == 3 && new.contains_key(&Field::Date) {
-            self.legacy_date()?;
         }
         let mut result = Self {
             version: self.version,
             frames: Vec::new(),
         };
-        let mut totals: BTreeMap<Field, Vec<String>> = BTreeMap::new();
+        let mut totals: BTreeMap<Field, Vec<(char, String)>> = BTreeMap::new();
+        let mut seen = BTreeSet::new();
         for frame in &self.frames {
-            if let Some((field, _, text)) = id3_value(frame, self.version)
+            if frame[9] != 0
+                && ((&frame[..4] == b"UFID" && new.contains_key(&Field::RecordingId))
+                    || (&frame[..4] == b"TXXX"
+                        && new.keys().any(|field| {
+                            matches!(
+                                field,
+                                Field::ReleaseId | Field::ReleaseGroupId | Field::ReleaseTrackId
+                            )
+                        })))
+            {
+                return Err(Refusal::UnsupportedTag);
+            }
+            if let Some((field, id, text)) = id3_value(frame, self.version)
                 && new.contains_key(&field)
             {
+                let text = text.ok_or(Refusal::UnsupportedTag)?;
+                if (self.version == 3 || field == Field::RecordingId) && !seen.insert((field, id)) {
+                    return Err(Refusal::UnsupportedTag);
+                }
                 if field.total().is_some()
                     && let Some((_, total)) = number_pair(&text)
                 {
-                    totals.entry(field).or_default().push(total.to_owned());
+                    let separator = if self.version == 3 && text.contains('\0') {
+                        '\0'
+                    } else {
+                        '/'
+                    };
+                    totals
+                        .entry(field)
+                        .or_default()
+                        .push((separator, total.to_owned()));
                 }
             } else {
                 result.frames.push(frame.clone());
             }
+        }
+        if self.version == 3 && new.contains_key(&Field::Date) {
+            self.legacy_date()?;
         }
         for (&field, strings) in new {
             if strings.iter().any(|text| text.contains('\0')) {
@@ -1342,19 +1505,24 @@ impl Id3Tag {
                     if strings.iter().any(|text| number_pair(text).is_some()) {
                         return Err(Refusal::Write);
                     }
-                    let mut totals = totals.remove(&field).unwrap_or_default().into_iter();
+                    let totals = totals.remove(&field).unwrap_or_default();
+                    if self.version == 3 && totals.is_empty() && strings.len() > 1 {
+                        result.text(id, &strings.join("\0"))?;
+                        continue;
+                    }
+                    let mut totals = totals.into_iter();
                     for text in strings {
                         if text != "0"
                             && text.trim().parse::<u32>().is_ok()
-                            && let Some(total) = totals.next()
+                            && let Some((separator, total)) = totals.next()
                         {
-                            result.text(id, &format!("{text}/{total}"))?;
+                            result.text(id, &format!("{text}{separator}{total}"))?;
                         } else {
                             result.text(id, text)?;
                         }
                     }
-                    for total in totals {
-                        result.text(id, &format!("0/{total}"))?;
+                    for (separator, total) in totals {
+                        result.text(id, &format!("0{separator}{total}"))?;
                     }
                 }
                 Field::Date if self.version == 3 => result.write_legacy_date(strings)?,
@@ -1457,26 +1625,47 @@ fn encode_syncsafe(size: usize) -> Result<[u8; 4], Refusal> {
     Ok([21, 14, 7, 0].map(|shift| ((size >> shift) & 127) as u8))
 }
 
-fn id3_value(frame: &[u8], version: u8) -> Option<(Field, &[u8; 4], String)> {
-    if frame[9] != 0 {
-        return None;
-    }
+fn id3_value(frame: &[u8], version: u8) -> Option<(Field, &[u8; 4], Option<String>)> {
     let id: &[u8; 4] = frame[..4].try_into().ok()?;
     let body = &frame[10..];
     if id == b"UFID" {
-        let text = std::str::from_utf8(body.strip_prefix(MB_OWNER)?).ok()?;
-        return (!text.contains('\0')).then(|| (Field::RecordingId, id, text.to_owned()));
+        if frame[9] != 0 || body.split(|&byte| byte == 0).next()? != &MB_OWNER[..MB_OWNER.len() - 1]
+        {
+            return None;
+        }
+        let text = body
+            .strip_prefix(MB_OWNER)
+            .and_then(|text| std::str::from_utf8(text).ok())
+            .filter(|text| !text.contains('\0'))
+            .map(str::to_owned);
+        return Some((Field::RecordingId, id, text));
     }
     let key = match id {
         b"TXXX" => {
-            let text = id3_text(body)?;
-            let (name, value) = text.split_once('\0')?;
-            let field = field_for(ItemKey::from_key(TagType::Id3v2, name))?;
-            return Some((
-                field,
-                id,
-                value.strip_suffix('\0').unwrap_or(value).to_owned(),
-            ));
+            if frame[9] != 0 {
+                return None;
+            }
+            let (&encoding, data) = body.split_first()?;
+            let end = if matches!(encoding, 1 | 2) {
+                data.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .position(|word| *word == [0, 0])
+                    .map(|end| end * 2)
+            } else {
+                data.iter().position(|&byte| byte == 0)
+            };
+            let name = id3_text(&body[..1 + end.unwrap_or(data.len())])?;
+            let field = field_for(ItemKey::from_key(TagType::Id3v2, &name))?;
+            let mapped = field.key().map_key(TagType::Id3v2)?;
+            if field == Field::RecordingId || (mapped.len() == 4 && mapped.starts_with('T')) {
+                return None;
+            }
+            let value = id3_text(body).and_then(|text| {
+                let (_, value) = text.split_once('\0')?;
+                Some(value.strip_suffix('\0').unwrap_or(value).to_owned())
+            });
+            return Some((field, id, value));
         }
         b"TYER" | b"TDAT" | b"TIME" if version == 3 => ItemKey::RecordingDate,
         b"TRCK" => ItemKey::TrackNumber,
@@ -1484,10 +1673,15 @@ fn id3_value(frame: &[u8], version: u8) -> Option<(Field, &[u8; 4], String)> {
         [b'T', ..] => ItemKey::from_key(TagType::Id3v2, std::str::from_utf8(id).ok()?)?,
         _ => return None,
     };
-    let mut text = id3_text(body)?;
-    if text.ends_with('\0') {
-        text.pop();
-    }
+    let text = (frame[9] == 0)
+        .then(|| id3_text(body))
+        .flatten()
+        .map(|mut text| {
+            if text.ends_with('\0') {
+                text.pop();
+            }
+            text
+        });
     Some((field_for(Some(key))?, id, text))
 }
 
@@ -1736,8 +1930,8 @@ fn edit_mp4(
     mut old: Mp4File,
     new: &Values,
 ) -> Result<Values, Refusal> {
-    let audio = mp4_packets(path)?;
     let layout = mp4_snapshot(path, new)?;
+    let audio = mp4_packets(path)?;
     if !new.is_empty() {
         let mut patch = Tag::new(TagType::Mp4Ilst);
         let mut tag = old.remove_ilst().unwrap_or_default();
@@ -1897,6 +2091,9 @@ fn boxes(file: &mut BufReader<File>, mut start: u64, end: u64) -> Result<Vec<Mp4
         file.seek(SeekFrom::Start(start))?;
         let size = u32::from_be_bytes(read_array(file)?);
         let code = read_array(file)?;
+        if matches!(&code, b"saio" | b"moof" | b"mfra" | b"sidx") {
+            return Err(Refusal::UnsupportedMp4Metadata);
+        }
         let (size, header) = match size {
             0 => (end - start, 8),
             1 => (u64::from_be_bytes(read_array(file)?), 16),
@@ -1920,7 +2117,11 @@ fn meta_children(file: &mut BufReader<File>, atom: &Mp4Box) -> Result<Vec<Mp4Box
     if atom.end - atom.body < 4 || read_array::<4>(file)? != [0; 4] {
         return Err(Refusal::UnsupportedMp4Metadata);
     }
-    boxes(file, atom.body + 4, atom.end)
+    let children = boxes(file, atom.body + 4, atom.end)?;
+    if children.iter().any(|child| &child.code == b"iloc") {
+        return Err(Refusal::UnsupportedMp4Metadata);
+    }
+    Ok(children)
 }
 
 fn check_mp4(path: &Path) -> Result<(), Refusal> {
@@ -2005,6 +2206,9 @@ fn mp4_layout(
                     let item = atom_key(&ident);
                     let identity = format!("{key}/{ident:?}");
                     if empty_mp4_item(file, &child)? {
+                        if &child.code == b"----" && !new.is_empty() && !changed(item, new) {
+                            return Err(Refusal::UnsupportedMp4Metadata);
+                        }
                         continue;
                     }
                     if changed(item, new) {
@@ -2036,6 +2240,15 @@ fn mp4_layout(
                     key.starts_with("/moov/udta/meta/") && &atom.code == b"free",
                 )? => {}
             _ => {
+                if &atom.code == b"meta" {
+                    meta_children(file, atom)?;
+                } else if &atom.code == b"udta" {
+                    for child in boxes(file, atom.body, atom.end)? {
+                        if &child.code == b"meta" {
+                            meta_children(file, &child)?;
+                        }
+                    }
+                }
                 let payload = range_hash(file, atom.body, atom.end)?;
                 record_structure(layout, key.as_bytes(), &payload);
             }
@@ -2518,12 +2731,24 @@ mod tests {
         fs::write(root.join(last), FIXTURES[0].1).unwrap();
         let write = create_titles(&mut db, &[first, unsupported, last]);
         write_retag(&mut db, write, first);
+        assert_eq!(db.retag_change(write).unwrap().unwrap().undoable, 0);
+        assert!(
+            db.retag_files(write)
+                .unwrap()
+                .iter()
+                .all(|row| !row.can_undo)
+        );
         assert!(db.stage_retag(write, unsupported, None).unwrap().is_none());
         write_retag(&mut db, write, last);
         db.finish_retag(write).unwrap();
         assert_eq!(fs::read(root.join(unsupported)).unwrap(), wav);
         let rows = db.retag_files(write).unwrap();
         assert_eq!(rows[1].reason.as_deref(), Some("Unsupported audio format"));
+        assert_eq!(
+            rows.iter().map(|row| row.can_undo).collect::<Vec<_>>(),
+            [true, false, true]
+        );
+        assert_eq!(db.retag_change(write).unwrap().unwrap().undoable, 2);
 
         let edited = fs::read(root.join(last)).unwrap();
         fs::write(root.join(last), FIXTURES[0].1).unwrap();
@@ -2538,6 +2763,13 @@ mod tests {
             Some("changed since it was written")
         );
         assert_eq!(fs::read(root.join(last)).unwrap(), FIXTURES[0].1);
+        let rows = db.retag_files(write).unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.can_undo).collect::<Vec<_>>(),
+            [false, false, true]
+        );
+        let change = db.retag_change(write).unwrap().unwrap();
+        assert_eq!((change.undoable, change.can_undo), (1, true));
 
         fs::write(root.join(last), edited).unwrap();
         let retry = db.undo_retag(write).unwrap();
@@ -2559,6 +2791,7 @@ mod tests {
         let changes = db.retag_changes(10).unwrap();
         assert_eq!(changes[0].id, retry);
         assert!(!changes.last().unwrap().can_undo);
+        assert_eq!(changes.last().unwrap().undoable, 0);
         let redo = db.undo_retag(undo).unwrap();
         write_retag(&mut db, redo, first);
         db.finish_retag(redo).unwrap();
@@ -2566,6 +2799,49 @@ mod tests {
             read_values(&root.join(first)).unwrap()[&Field::Title],
             list(&["New title"])
         );
+    }
+
+    #[test]
+    fn retag_journal_undoes_missing_interrupted_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut db, root) = open_journal(&dir);
+        let path = "song.flac";
+        let song = root.join(path);
+        let away = dir.path().join("away");
+        fs::write(&song, FIXTURES[0].1).unwrap();
+        let original = read_values(&song).unwrap();
+        let write = create_titles(&mut db, &[path]);
+        let staged = db.stage_retag(write, path, None).unwrap().unwrap();
+        fs::rename(staged.temp, &away).unwrap();
+        fs::remove_file(&song).unwrap();
+        db.recover_retags().unwrap();
+        let row = db.retag_files(write).unwrap().pop().unwrap();
+        assert_eq!(row.status, "conflict");
+        assert_eq!(row.reason.as_deref(), Some("missing after interruption"));
+        assert!(row.can_undo);
+        let change = db.retag_change(write).unwrap().unwrap();
+        assert_eq!(
+            (change.status.as_str(), change.undoable, change.can_undo),
+            ("done", 1, true)
+        );
+
+        fs::write(&song, FIXTURES[0].1).unwrap();
+        let undo = db.undo_retag(write).unwrap();
+        assert!(db.stage_retag(undo, path, None).unwrap().is_none());
+        db.finish_retag(undo).unwrap();
+        assert_eq!(
+            db.retag_files(undo).unwrap()[0].reason.as_deref(),
+            Some("changed since it was written")
+        );
+        assert_eq!(fs::read(&song).unwrap(), FIXTURES[0].1);
+
+        fs::rename(away, &song).unwrap();
+        let undo = db.undo_retag(write).unwrap();
+        write_retag(&mut db, undo, path);
+        db.finish_retag(undo).unwrap();
+        assert_eq!(read_values(&song).unwrap(), original);
+        assert!(!db.retag_files(write).unwrap()[0].can_undo);
+        assert!(db.undo_retag(write).is_err());
     }
 
     #[test]
@@ -2867,7 +3143,7 @@ mod tests {
                 ape.insert(item.unwrap());
                 ape.save_to_path(&source, WriteOptions::default()).unwrap();
             }
-            fs::set_permissions(&source, fs::Permissions::from_mode(0o440)).unwrap();
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o640)).unwrap();
             let new = [(Field::Track, vec![]), (Field::Disc, vec![])].into();
             let edited = round_trip(&dir, &new);
             if kind == FileType::Mpeg {
@@ -2877,7 +3153,7 @@ mod tests {
                 .unwrap()
                 .permissions()
                 .mode();
-            assert_eq!(mode & 0o777, 0o440);
+            assert_eq!(mode & 0o777, 0o640);
         }
     }
 
@@ -3024,8 +3300,234 @@ mod tests {
         wave.extend(b"WAVEfmt \x10\0\0\0\x55\0\x01\0\x44\xac\0\0\x40\x1f\0\0\x01\0\0\0data");
         wave.extend((audio.len() as u32).to_le_bytes());
         wave.extend(audio);
-        fs::write(dir.path().join("source"), &wave).unwrap();
+        let source = dir.path().join("source");
+        fs::write(&source, &wave).unwrap();
+        assert!(matches!(
+            read_values(&source),
+            Err(Refusal::UnsupportedFormat)
+        ));
+        let temp = dir.path().join("new.tmp");
+        assert!(matches!(
+            prepare(&source, &temp, &replacement()),
+            Err(Refusal::UnsupportedFormat)
+        ));
+        assert!(!temp.exists());
+        assert_eq!(fs::read(&source).unwrap(), wave);
+        fs::write(&source, [&FIXTURES[1].1[..269], &wave].concat()).unwrap();
         assert!(round_trip(&dir, &replacement()).ends_with(&wave));
+    }
+
+    #[test]
+    fn retag_id3_chapter_offsets_and_aspi() {
+        let new = Values::from([(Field::Title, list(&["New title"]))]);
+        let chapter = [b"chapter\0".as_slice(), &[0; 8], &[255; 8]].concat();
+        for version in [3, 4] {
+            let mut tag = Id3Tag {
+                version,
+                frames: Vec::new(),
+            };
+            tag.push(b"CHAP", &chapter).unwrap();
+            assert_eq!(tag.edited(&new).unwrap().frames[0], tag.frames[0]);
+            for index in [26, 30, 9] {
+                let old = tag.frames[0][index];
+                tag.frames[0][index] = 1;
+                assert!(
+                    matches!(tag.edited(&new), Err(Refusal::UnsupportedTag)),
+                    "{version}: {index}"
+                );
+                tag.frames[0][index] = old;
+            }
+            tag.frames.clear();
+            tag.push(b"CHAP", &chapter[..23]).unwrap();
+            assert!(matches!(tag.edited(&new), Err(Refusal::UnsupportedTag)));
+            tag.frames.clear();
+            tag.push(b"ASPI", &[0; 12]).unwrap();
+            assert!(matches!(tag.edited(&new), Err(Refusal::UnsupportedTag)));
+        }
+    }
+
+    #[test]
+    fn retag_id3_custom_title_description() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let mut tag = Id3Tag {
+            version: 4,
+            frames: Vec::new(),
+        };
+        tag.text(b"TXXX", "TIT2\0keep this").unwrap();
+        let mut file = File::create(&source).unwrap();
+        tag.write(&mut file).unwrap();
+        file.write_all(&FIXTURES[1].1[269..]).unwrap();
+        assert!(read_values(&source).unwrap()[&Field::Title].is_empty());
+        let edited = round_trip(&dir, &Values::from([(Field::Title, list(&["New title"]))]));
+        assert!(
+            edited
+                .windows(tag.frames[0].len())
+                .any(|bytes| bytes == tag.frames[0])
+        );
+    }
+
+    #[test]
+    fn retag_id3_unreadable_edited_frames() {
+        let mut malformed_utf16 = vec![1, 0xff, 0xfe];
+        malformed_utf16.extend(
+            "MusicBrainz Album Id\0"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        );
+        malformed_utf16.push(0xff);
+        for (version, id, body, flags, field, refuse) in [
+            (4, b"TIT2", b"\x03\xff".as_slice(), 0, Field::Title, true),
+            (4, b"TIT2", b"\x03title", 1, Field::Title, true),
+            (3, b"TYER", b"\xff", 0, Field::Date, true),
+            (3, b"TDAT", b"\xff", 0, Field::Date, true),
+            (3, b"TIME", b"\0year", 1, Field::Date, true),
+            (
+                4,
+                b"TXXX",
+                b"\x03MusicBrainz Album Id\0\xff",
+                0,
+                Field::ReleaseId,
+                true,
+            ),
+            (4, b"TXXX", &malformed_utf16, 0, Field::ReleaseId, true),
+            (
+                4,
+                b"TXXX",
+                b"\x03MusicBrainz Album Id",
+                0,
+                Field::ReleaseId,
+                true,
+            ),
+            (4, b"TXXX", b"\x03Custom\0\xff", 1, Field::ReleaseId, true),
+            (4, b"TXXX", b"\x03Custom\0\xff", 0, Field::ReleaseId, false),
+            (
+                4,
+                b"TXXX",
+                b"\x03MusicBrainz Release Group Id\0\xff",
+                0,
+                Field::ReleaseId,
+                false,
+            ),
+            (
+                4,
+                b"UFID",
+                b"http://musicbrainz.org\0\xff",
+                0,
+                Field::RecordingId,
+                true,
+            ),
+            (4, b"UFID", b"other\0\xff", 1, Field::RecordingId, true),
+            (4, b"UFID", b"other\0\xff", 0, Field::RecordingId, false),
+        ] {
+            let mut tag = Id3Tag {
+                version,
+                frames: Vec::new(),
+            };
+            tag.push(id, body).unwrap();
+            tag.frames[0][9] = flags;
+            let new = Values::from([(field, list(&["2001"]))]);
+            let result = tag.edited(&new);
+            if refuse {
+                assert!(
+                    matches!(result, Err(Refusal::UnsupportedTag)),
+                    "{id:?} {body:?}"
+                );
+            } else {
+                assert_eq!(result.unwrap().frames[0], tag.frames[0]);
+            }
+            let unrelated = if field == Field::Title {
+                Field::Album
+            } else {
+                Field::Title
+            };
+            let edited = tag
+                .edited(&Values::from([(unrelated, list(&["Other"]))]))
+                .unwrap();
+            assert_eq!(edited.frames[0], tag.frames[0]);
+        }
+    }
+
+    #[test]
+    fn retag_id3_v23_repeated_frames() {
+        let mut tag = Id3Tag {
+            version: 3,
+            frames: Vec::new(),
+        };
+        let new = Values::from([(Field::Artist, list(&["New artist"]))]);
+        tag.text(b"TPE1", "First\0Second").unwrap();
+        let edited = tag.edited(&new).unwrap();
+        let restored = edited
+            .edited(&Values::from([(
+                Field::Artist,
+                tag.values()[&Field::Artist].clone(),
+            )]))
+            .unwrap();
+        assert_eq!(restored.frames, tag.frames);
+        tag.text(b"TPE1", "Third").unwrap();
+        assert!(matches!(tag.edited(&new), Err(Refusal::UnsupportedTag)));
+        let edited = tag
+            .edited(&Values::from([(Field::Title, list(&["Title"]))]))
+            .unwrap();
+        assert_eq!(edited.frames[..2], tag.frames);
+
+        for track in ["3\x0008", "side A\0side B"] {
+            let mut tag = Id3Tag {
+                version: 3,
+                frames: Vec::new(),
+            };
+            tag.text(b"TRCK", track).unwrap();
+            let edited = tag
+                .edited(&Values::from([(Field::Track, list(&["7"]))]))
+                .unwrap();
+            let restored = edited
+                .edited(&Values::from([(
+                    Field::Track,
+                    tag.values()[&Field::Track].clone(),
+                )]))
+                .unwrap();
+            assert_eq!(restored.frames, tag.frames);
+        }
+    }
+
+    #[test]
+    fn retag_mp4_offset_boxes() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let atom = |code: &[u8; 4], body: &[u8]| {
+            [&((8 + body.len()) as u32).to_be_bytes()[..], code, body].concat()
+        };
+        let iloc = atom(b"iloc", &[0; 8]);
+        let handler = atom(b"hdlr", b"\0\0\0\0\0\0\0\0mdir");
+        let meta = atom(b"meta", [&[0; 4][..], &handler, &iloc].concat().as_slice());
+        let movie = atom(b"moov", &[]);
+        let saio = atom(b"saio", &[0; 8]);
+        let stbl = atom(b"stbl", &saio);
+        let minf = atom(b"minf", &stbl);
+        let mdia = atom(b"mdia", &minf);
+        let mut accepted = Vec::new();
+        for (name, bytes) in [
+            ("/meta/iloc", [&movie[..], &meta].concat()),
+            ("/moov/meta/iloc", atom(b"moov", &meta)),
+            ("/moov/udta/meta/iloc", atom(b"moov", &atom(b"udta", &meta))),
+            ("/moov/trak/meta/iloc", atom(b"moov", &atom(b"trak", &meta))),
+            (
+                "/moov/trak/mdia/minf/stbl/saio",
+                atom(b"moov", &atom(b"trak", &mdia)),
+            ),
+            ("/moof", [&movie[..], &atom(b"moof", &[])].concat()),
+            ("/mfra", [&movie[..], &atom(b"mfra", &[])].concat()),
+            ("/sidx", [&movie[..], &atom(b"sidx", &[])].concat()),
+        ] {
+            fs::write(&source, bytes).unwrap();
+            if !matches!(
+                check_mp4(&source).and_then(|()| mp4_snapshot(&source, &Values::new())),
+                Err(Refusal::UnsupportedMp4Metadata)
+            ) {
+                accepted.push(name);
+            }
+        }
+        assert!(accepted.is_empty(), "{accepted:?}");
     }
 
     #[test]
@@ -3042,7 +3544,11 @@ mod tests {
                 AtomData::UTF8(String::new()),
             ));
         }
-        for (name, value) in [("custom_empty", ""), ("custom_note", "keep this")] {
+        for (name, value) in [
+            ("custom_empty", ""),
+            ("custom_note", "keep this"),
+            ("MusicBrainz Album Id", ""),
+        ] {
             tag.insert(Atom::new(
                 AtomIdent::Freeform {
                     mean: "com.apple.iTunes".into(),
@@ -3058,9 +3564,93 @@ mod tests {
         let mut new = replacement();
         new.insert(Field::Track, list(&["03"]));
         new.insert(Field::AlbumArtist, list(&[""]));
+        let temp = dir.path().join("new.tmp");
+        assert!(matches!(
+            prepare(&source, &temp, &new),
+            Err(Refusal::UnsupportedMp4Metadata)
+        ));
+        assert!(!temp.exists());
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        tag.retain(|atom| !matches!(atom.ident(), AtomIdent::Freeform { name, .. } if name == "custom_empty"));
+        tag.save_to_path(&source, WriteOptions::default()).unwrap();
         let edited = round_trip(&dir, &new);
         assert!(edited.windows(9).any(|bytes| bytes == b"keep this"));
-        assert!(!edited.windows(12).any(|bytes| bytes == b"custom_empty"));
+    }
+
+    #[test]
+    fn retag_refuses_readonly_before_opening_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let temp = dir.path().join("new.tmp");
+        fs::write(&source, FIXTURES[0].1).unwrap();
+        fs::write(&temp, b"existing").unwrap();
+        let mut permissions = source.metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&source, permissions).unwrap();
+        let result = prepare(&source, &temp, &replacement());
+        #[cfg(windows)]
+        {
+            let mut permissions = source.metadata().unwrap().permissions();
+            permissions.set_readonly(false);
+            fs::set_permissions(&source, permissions).unwrap();
+        }
+        assert_eq!(result.unwrap_err().to_string(), "read-only file");
+        assert_eq!(fs::read(&temp).unwrap(), b"existing");
+        assert_eq!(fs::read(&source).unwrap(), FIXTURES[0].1);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn retag_preserves_unix_file_metadata() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let temp = dir.path().join("new.tmp");
+        fs::write(&source, FIXTURES[0].1).unwrap();
+        let file = File::open(&source).unwrap();
+        let ownership = if file.metadata().unwrap().uid() == 0 {
+            fchown(&file, Some(65534), Some(65534))
+        } else if let Ok(groups) = std::process::Command::new("id").arg("-G").output()
+            && let Some(group) = String::from_utf8_lossy(&groups.stdout)
+                .split_whitespace()
+                .filter_map(|group| group.parse().ok())
+                .find(|&group| group != file.metadata().unwrap().gid())
+        {
+            fchown(&file, None, Some(group))
+        } else {
+            Ok(())
+        };
+        if let Err(error) = ownership {
+            assert!(
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied
+                ),
+                "{error}"
+            );
+        }
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o6750)).unwrap();
+        let attr = if cfg!(target_os = "macos") {
+            "org.mcat.test"
+        } else {
+            "user.mcat.test"
+        };
+        match xattr::set(&source, attr, b"keep this") {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => return,
+            Err(error) => panic!("{error}"),
+        }
+        prepare(&source, &temp, &replacement()).unwrap();
+        let before = source.metadata().unwrap();
+        let after = temp.metadata().unwrap();
+        assert_eq!(
+            (after.uid(), after.gid(), after.mode()),
+            (before.uid(), before.gid(), before.mode())
+        );
+        assert_eq!(
+            xattr::get(&temp, attr).unwrap().as_deref(),
+            Some(b"keep this".as_slice())
+        );
     }
 
     #[test]
