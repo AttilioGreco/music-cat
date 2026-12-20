@@ -54,6 +54,9 @@ pub const PAGE_TITLE_SIZE: f32 = 36.0;
 pub const NOTICE_MARGIN: Margin = Margin::symmetric(12, 8);
 pub const TOAST_TEXT_WIDTH: f32 = 240.0;
 pub const DIALOG_WIDTH: f32 = 300.0;
+pub const ABOUT_WIDTH: f32 = 480.0;
+pub const ABOUT_LABEL_WIDTH: f32 = 96.0;
+pub const ABOUT_CONTENT_HEIGHT: f32 = 350.0;
 pub const DIALOG_TITLE_SIZE: f32 = 19.0;
 pub const SMALL_FONT_SIZE: f32 = 12.0;
 pub const ALBUM_CARD_MIN: f32 = 180.0;
@@ -112,6 +115,7 @@ pub mod icons {
     pub const TRASH: &str = "\u{e18e}";
     pub const ARROW_LEFT: &str = "\u{e048}";
     pub const HOUSE: &str = "\u{e0f5}";
+    pub const INFO: &str = "\u{e0f9}";
     pub const LIST_PLUS: &str = "\u{e23f}";
     pub const SEARCH: &str = "\u{e151}";
     pub const MICROPHONE: &str = "\u{e349}";

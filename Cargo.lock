@@ -1807,6 +1807,7 @@ dependencies = [
  "directories",
  "eframe",
  "image",
+ "mcat-version",
  "serde",
  "serde_json",
  "winresource",

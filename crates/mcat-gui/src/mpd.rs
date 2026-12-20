@@ -2,7 +2,7 @@ use std::{
     env,
     fmt::Write as _,
     io,
-    net::{TcpStream, ToSocketAddrs},
+    net::{Ipv4Addr, SocketAddrV4, TcpStream, ToSocketAddrs},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -51,6 +51,7 @@ const COVER_TIMEOUT: Duration = Duration::from_secs(12);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 const FIRST_RETRY: Duration = Duration::from_millis(250);
 const MAX_RETRY: Duration = Duration::from_secs(5);
+pub(crate) const DEFAULT_ADDRESS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 6600);
 
 struct Config {
     host: String,
@@ -60,11 +61,20 @@ struct Config {
 impl Config {
     fn from_env() -> Self {
         Self {
-            host: env::var("MPD_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
+            host: env::var("MPD_HOST").unwrap_or_else(|_| DEFAULT_ADDRESS.ip().to_string()),
             port: env::var("MPD_PORT")
                 .ok()
                 .and_then(|port| port.parse().ok())
-                .unwrap_or(6600),
+                .unwrap_or(DEFAULT_ADDRESS.port()),
+        }
+    }
+
+    fn address(&self) -> String {
+        let host = &self.host;
+        if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{}", self.port)
+        } else {
+            format!("{host}:{}", self.port)
         }
     }
 
@@ -83,12 +93,14 @@ impl Config {
 pub struct Client {
     requests: Sender<Request>,
     pub events: Receiver<Event>,
+    pub address: String,
     running: Arc<AtomicBool>,
 }
 
 impl Client {
     pub fn spawn(repaint: impl Fn() + Send + 'static) -> io::Result<Self> {
         let config = Arc::new(Config::from_env());
+        let address = config.address();
         let running = Arc::new(AtomicBool::new(true));
         let (requests, inbox) = mpsc::channel();
         let (outbox, events) = mpsc::channel();
@@ -119,6 +131,7 @@ impl Client {
         Ok(Self {
             requests,
             events,
+            address,
             running,
         })
     }
@@ -268,6 +281,30 @@ pub enum TagQuery {
     Release(String),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct DaemonInfo {
+    pub version: String,
+    pub commit: String,
+    pub built: String,
+    pub exe: Option<String>,
+    pub pid: Option<u32>,
+    pub config: Option<String>,
+}
+
+impl DaemonInfo {
+    fn from_fields(fields: &Fields) -> Option<Self> {
+        let field = |key| fields.values(key).next().filter(|value| !value.is_empty());
+        Some(Self {
+            version: field("version")?.into(),
+            commit: field("commit").unwrap_or_default().into(),
+            built: field("built")?.into(),
+            exe: field("exe").map(str::to_owned),
+            pid: field("pid").and_then(|pid| pid.parse().ok()),
+            config: field("config").map(str::to_owned),
+        })
+    }
+}
+
 pub enum Event {
     Connected {
         can_discover: bool,
@@ -276,6 +313,8 @@ pub enum Event {
         can_list_editions: bool,
         can_trash_editions: bool,
         can_fix_tags: bool,
+        daemon: Option<DaemonInfo>,
+        music_directory: Option<String>,
     },
     Disconnected,
     Playback(Status, Song, Instant),
@@ -489,31 +528,30 @@ fn command_loop(
         let mut session = || -> Result<()> {
             let mut conn = config.connect()?;
             let mut library = Library::default();
-            let mut can_discover = false;
-            let mut can_trash_duplicates = false;
-            let mut can_trash_editions = false;
+            let mut commands = Fields::default();
             report_ack(
-                conn.command("commands").map(|fields| {
-                    can_discover = fields
-                        .values("command")
-                        .any(|name| name == DISCOVER_COMMAND);
-                    library.can_list_duplicates =
-                        fields.values("command").any(|name| name == DUPES_COMMAND);
-                    can_trash_duplicates = fields
-                        .values("command")
-                        .any(|name| name == DUPES_TRASH_COMMAND);
-                    library.can_list_editions = fields
-                        .values("command")
-                        .any(|name| name == EDITIONS_COMMAND);
-                    can_trash_editions = fields
-                        .values("command")
-                        .any(|name| name == EDITIONS_TRASH_COMMAND);
-                    library.can_fix_tags = fields
-                        .values("command")
-                        .any(|name| name == TAG_SEARCH_COMMAND);
-                }),
+                conn.command("commands").map(|fields| commands = fields),
                 &publish,
             )?;
+            let announced = |command| commands.values("command").any(|name| name == command);
+            library.can_list_duplicates = announced(DUPES_COMMAND);
+            library.can_list_editions = announced(EDITIONS_COMMAND);
+            library.can_fix_tags = announced(TAG_SEARCH_COMMAND);
+            let mut read_details = |command| {
+                if !announced(command) {
+                    return Ok(Fields::default());
+                }
+                match conn.command(command) {
+                    Ok(fields) => Ok(fields),
+                    Err(Error::Ack(_)) => Ok(Fields::default()),
+                    Err(error) => Err(error),
+                }
+            };
+            let daemon = DaemonInfo::from_fields(&read_details("mcat_version")?);
+            let music_directory = read_details("config")?
+                .values("music_directory")
+                .find(|value| !value.is_empty())
+                .map(str::to_owned);
             // Fewer round trips, especially when the server reopens the audio file for each chunk.
             if let Err(error) = conn.command("binarylimit 131072")
                 && !matches!(error, Error::Ack(_))
@@ -521,12 +559,14 @@ fn command_loop(
                 return Err(error);
             }
             publish(Event::Connected {
-                can_discover,
+                can_discover: announced(DISCOVER_COMMAND),
                 can_list_duplicates: library.can_list_duplicates,
-                can_trash_duplicates,
+                can_trash_duplicates: announced(DUPES_TRASH_COMMAND),
                 can_list_editions: library.can_list_editions,
-                can_trash_editions,
+                can_trash_editions: announced(EDITIONS_TRASH_COMMAND),
                 can_fix_tags: library.can_fix_tags,
+                daemon,
+                music_directory,
             });
             report_ack(
                 Refresh::ALL.run(&mut conn, &mut library, watched.as_deref(), &publish),
@@ -1159,6 +1199,29 @@ pub(crate) fn test_library(response: &str) -> Vec<Album> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_mcat_version_reply() -> Result<()> {
+        let reply = concat!(
+            "version: 0.1.0\ncommit: ee51bc8\nbuilt: 2026-01-02\n",
+            "exe: /Applications/music-cat/mcatd\npid: 1234\nuptime: 42\n",
+            "config: /settings/music-cat.toml\nOK\n",
+        );
+        let fields = protocol::read_response(&mut reply.as_bytes(), None)?;
+        assert_eq!(
+            DaemonInfo::from_fields(&fields),
+            Some(DaemonInfo {
+                version: "0.1.0".into(),
+                commit: "ee51bc8".into(),
+                built: "2026-01-02".into(),
+                exe: Some("/Applications/music-cat/mcatd".into()),
+                pid: Some(1234),
+                config: Some("/settings/music-cat.toml".into()),
+            })
+        );
+        assert_eq!(DaemonInfo::from_fields(&Fields::default()), None);
+        Ok(())
+    }
 
     #[test]
     fn idle_subscription_requires_advertised_support() {

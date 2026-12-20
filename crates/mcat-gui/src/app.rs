@@ -1,5 +1,5 @@
 use std::{
-    sync::Arc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
@@ -11,13 +11,14 @@ use eframe::egui::{
 
 use crate::{
     mpd::{
-        Action, Album, AlbumKey, Artist, Client, Event, Output, Playback, PlaylistTrack, QueueSong,
-        Song, Status,
+        Action, Album, AlbumKey, Artist, Client, DaemonInfo, Event, Output, Playback,
+        PlaylistTrack, QueueSong, Song, Status,
     },
     screenshot::Screenshot,
-    theme,
+    service, theme,
 };
 
+mod about;
 mod albums;
 mod artists;
 mod covers;
@@ -61,6 +62,8 @@ impl View {
 #[derive(Default)]
 struct Model {
     connected: bool,
+    daemon: Option<DaemonInfo>,
+    music_directory: Option<String>,
     status: Status,
     song: Song,
     received: Option<Instant>,
@@ -87,6 +90,14 @@ struct PlaylistData {
     tracks: Option<Vec<PlaylistTrack>>,
 }
 
+#[derive(Default)]
+enum ServiceStartup {
+    #[default]
+    Idle,
+    Starting(mpsc::Receiver<Result<(), String>>),
+    Failed(String),
+}
+
 pub struct App {
     mpd: Client,
     view: View,
@@ -108,6 +119,8 @@ pub struct App {
     state_dirty: bool,
     queue_drag: Option<playlists::Drag>,
     dialog: Option<playlists::Dialog>,
+    about: Option<about::About>,
+    service_startup: ServiceStartup,
     new_playlist: Option<String>,
     watching: Option<String>,
     renamed: Option<(String, String)>,
@@ -118,7 +131,7 @@ pub struct App {
 
 impl App {
     pub fn new(ctx: &egui::Context) -> std::io::Result<Self> {
-        let ctx = ctx.clone();
+        let repaint = ctx.clone();
         let startup = std::env::var("MCAT_GUI_VIEW").unwrap_or_default();
         let startup_album = startup.split_once(':').and_then(|(page, index)| {
             if matches!(page, "album" | "tags") {
@@ -150,8 +163,8 @@ impl App {
             View::Artist(_) => vec![View::Home, View::Artists],
             _ => vec![View::Home],
         };
-        Ok(Self {
-            mpd: Client::spawn(move || ctx.request_repaint())?,
+        let mut app = Self {
+            mpd: Client::spawn(move || repaint.request_repaint())?,
             view,
             history,
             startup_album,
@@ -171,13 +184,29 @@ impl App {
             state_dirty: false,
             queue_drag: None,
             dialog: None,
+            about: None,
+            service_startup: ServiceStartup::default(),
             new_playlist: None,
             watching: None,
             renamed: None,
             drag: None,
             toast: None,
             screenshot: Screenshot::from_env(),
-        })
+        };
+        app.start_service(ctx);
+        if startup == "about" {
+            app.open_about(ctx);
+        }
+        Ok(app)
+    }
+
+    fn start_service(&mut self, ctx: &egui::Context) {
+        if service::management_enabled() {
+            self.service_startup = match service::spawn(ctx, service::ensure) {
+                Ok(result) => ServiceStartup::Starting(result),
+                Err(error) => ServiceStartup::Failed(error.to_string()),
+            };
+        }
     }
 
     fn navigate(&mut self, view: View) {
@@ -295,16 +324,21 @@ impl App {
                 } else {
                     ("Update library", 0.0)
                 };
-                if ui
-                    .add_enabled(
-                        self.model.connected && !updating,
-                        IconButton(icon::REFRESH_CW, tooltip, false).with_angle(angle),
-                    )
-                    .on_disabled_hover_text(tooltip)
-                    .clicked()
-                {
-                    self.dispatch(Action::UpdateLibrary);
-                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            self.model.connected && !updating,
+                            IconButton(icon::REFRESH_CW, tooltip, false).with_angle(angle),
+                        )
+                        .on_disabled_hover_text(tooltip)
+                        .clicked()
+                    {
+                        self.dispatch(Action::UpdateLibrary);
+                    }
+                    if ui.add(IconButton(icon::INFO, "About", false)).clicked() {
+                        self.open_about(ui.ctx());
+                    }
+                });
             });
 
         let opened = egui::ScrollArea::vertical()
@@ -755,11 +789,18 @@ impl App {
                                     theme::icon(icon::PLUG, theme::CONTROL_ICON_SIZE)
                                         .color(theme::SECONDARY),
                                 );
-                                ui.label(
-                                    RichText::new("Disconnected — retrying")
-                                        .color(theme::SECONDARY),
-                                );
+                                let notice = match self.service_startup {
+                                    ServiceStartup::Starting(_) => "Starting the music service…",
+                                    _ => "Disconnected — retrying",
+                                };
+                                ui.label(RichText::new(notice).color(theme::SECONDARY));
                             });
+                            if let ServiceStartup::Failed(error) = &self.service_startup {
+                                ui.label(RichText::new(error).color(theme::ERROR));
+                                if ui.button("Try again").clicked() {
+                                    self.start_service(ui.ctx());
+                                }
+                            }
                         });
                 }
                 match self.view.clone() {
@@ -775,6 +816,7 @@ impl App {
                 }
             });
         self.dialog(ui.ctx());
+        self.about_dialog(ui.ctx());
         self.duplicates_dialog(ui.ctx());
         self.editions_dialog(ui.ctx());
         self.show_toast(ui.ctx());
@@ -783,6 +825,17 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let ServiceStartup::Starting(result) = &self.service_startup {
+            match result.try_recv() {
+                Ok(Ok(())) => self.service_startup = ServiceStartup::Idle,
+                Ok(Err(error)) => self.service_startup = ServiceStartup::Failed(error),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.service_startup =
+                        ServiceStartup::Failed("Service task ended early.".into());
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         while let Ok(event) = self.mpd.events.try_recv() {
             match event {
                 Event::Connected {
@@ -792,6 +845,8 @@ impl eframe::App for App {
                     can_list_editions,
                     can_trash_editions,
                     can_fix_tags,
+                    daemon,
+                    music_directory,
                 } => {
                     self.model.can_discover = can_discover;
                     self.model.can_list_duplicates = can_list_duplicates;
@@ -800,11 +855,23 @@ impl eframe::App for App {
                     self.model.can_trash_editions = can_trash_editions;
                     self.model.can_fix_tags = can_fix_tags;
                     self.model.connected = true;
+                    self.model.daemon = daemon;
+                    self.model.music_directory = music_directory;
                     self.toast = None;
                 }
                 Event::Disconnected => {
                     self.model.status.elapsed = self.elapsed();
                     self.model.connected = false;
+                    self.model.daemon = None;
+                    self.model.music_directory = None;
+                    if self
+                        .model
+                        .albums
+                        .as_ref()
+                        .is_some_and(|albums| albums.is_empty())
+                    {
+                        self.model.albums = None;
+                    }
                     self.model.received = None;
                     self.model.outputs = None;
                     self.model.can_discover = false;
@@ -952,6 +1019,7 @@ impl eframe::App for App {
                     && (!self.model.can_list_editions || self.model.editions.is_some())))
             && (!matches!(self.view, View::Artist(_)) || self.artists.loaded())
             && (!matches!(self.view, View::FixTags(_)) || self.tags.loaded(&self.model))
+            && self.about.as_ref().is_none_or(about::About::loaded)
             && self.covers.pending.is_empty();
         if self
             .screenshot

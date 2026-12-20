@@ -66,12 +66,29 @@ impl App {
     fn library(&self, ui: &mut Ui) -> Option<std::sync::Arc<Vec<Album>>> {
         match &self.model.albums {
             Some(albums) if !albums.is_empty() => return Some(albums.clone()),
-            Some(_) => ui.label(RichText::new("No albums in the library").color(theme::SECONDARY)),
-            None if self.model.connected => {
-                ui.label(RichText::new("Loading library…").color(theme::SECONDARY))
+            Some(_) if self.model.connected && self.model.status.updating_db.is_none() => {
+                ui.label(RichText::new("No music found yet.").color(theme::SECONDARY));
+                if let Some(directory) = &self.model.music_directory {
+                    ui.label(
+                        RichText::new(format!("music-cat looks in {directory}"))
+                            .color(theme::SECONDARY),
+                    );
+                    if let Some(config) = self.model.daemon.as_ref().and_then(|d| d.config.as_ref())
+                    {
+                        ui.label(
+                            RichText::new(format!(
+                                "To use another folder, set music_dir in {config}"
+                            ))
+                            .color(theme::SECONDARY),
+                        );
+                    }
+                }
             }
-            None => return None,
-        };
+            None if self.model.connected => {
+                ui.label(RichText::new("Loading library…").color(theme::SECONDARY));
+            }
+            _ => {}
+        }
         None
     }
 

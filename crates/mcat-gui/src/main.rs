@@ -4,6 +4,7 @@
 mod app;
 mod mpd;
 mod screenshot;
+mod service;
 mod theme;
 
 use eframe::egui;
