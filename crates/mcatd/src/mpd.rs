@@ -497,7 +497,8 @@ fn create_server(
 fn local_only(command: &str) -> bool {
     matches!(
         command,
-        "mcat_dupes_trash"
+        "config"
+            | "mcat_dupes_trash"
             | "mcat_editions_trash"
             | "mcat_tag"
             | "mcat_tag_cancel"
@@ -952,10 +953,17 @@ impl Server {
             }
             "ping" | "password" | "notcommands" | "urlhandlers" | "decoders" | "channels"
             | "readmessages" => {}
-            "config" => return Err(Error(4, "permission denied")),
+            "config" => {
+                let directory = self
+                    .music_dir
+                    .to_str()
+                    .filter(|directory| !directory.contains(['\r', '\n']))
+                    .ok_or(Error(52, "music directory cannot be represented in MPD"))?;
+                let _ = writeln!(out, "music_directory: {directory}");
+            }
             "commands" => {
                 for &(name, _, _) in COMMANDS {
-                    if name != "config" && (local || !local_only(name)) {
+                    if local || !local_only(name) {
                         let _ = writeln!(out, "command: {name}");
                     }
                 }
@@ -1589,8 +1597,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dupes_trash_is_for_local_clients_and_http_requests_are_dropped() -> anyhow::Result<()>
-    {
+    async fn local_commands_are_restricted_and_http_requests_are_dropped() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let db_path = temp.path().join("library.db");
         let server = create_server(
@@ -1612,23 +1619,30 @@ mod tests {
             client.read_line(&mut String::new()).await?;
         }
         remote
-            .write_all(b"commands\nmcat_dupes_trash 1 0 0\n")
+            .write_all(b"commands\nconfig\nmcat_dupes_trash 1 0 0\n")
             .await?;
         let commands = read_response(&mut remote).await?;
         assert!(commands.contains("command: mcat_dupes\n"));
+        assert!(!commands.contains("command: config\n"));
         assert!(!commands.contains("mcat_dupes_trash"));
+        assert_eq!(
+            read_response(&mut remote).await?,
+            "ACK [4@0] {config} permission denied\n"
+        );
         assert_eq!(read_response(&mut remote).await?, denied);
         remote
             .write_all(b"command_list_begin\nmcat_dupes_trash 1 0 0\ncommand_list_end\n")
             .await?;
         assert_eq!(read_response(&mut remote).await?, denied);
         local
-            .write_all(b"commands\nmcat_dupes_trash 1 0 0\n")
+            .write_all(b"commands\nconfig\nmcat_dupes_trash 1 0 0\n")
             .await?;
-        assert!(
-            read_response(&mut local)
-                .await?
-                .contains("command: mcat_dupes_trash\n")
+        let commands = read_response(&mut local).await?;
+        assert!(commands.contains("command: mcat_dupes_trash\n"));
+        assert!(commands.contains("command: config\n"));
+        assert_eq!(
+            read_response(&mut local).await?,
+            format!("music_directory: {}\nOK\n", temp.path().display())
         );
         assert!(!read_response(&mut local).await?.starts_with("ACK [4@"));
 

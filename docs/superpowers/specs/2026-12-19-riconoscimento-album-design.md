@@ -1,6 +1,6 @@
 # Riconoscere gli album e sistemare i tag
 
-Stato: fatte le fasi 1 e 2 (abbinamento, client MusicBrainz, comandi di ricerca). Prossima: la CLI in sola lettura (fase 3).
+Stato: fatte le fasi 1, 2 e 3 (abbinamento, ricerca su MusicBrainz, `mcat tag` in sola lettura). In corso: il confronto con beets (fase 4).
 
 ## Perché
 Una parte della libreria ha tag mancanti o sbagliati. beets risolve il problema

@@ -9,6 +9,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 
+mod tag;
+
 #[derive(Parser)]
 struct Cli {
     #[command(subcommand)]
@@ -17,6 +19,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Preview MusicBrainz tag proposals for a folder or song
+    Tag(tag::Args),
     /// Find and manage duplicate music folders
     Dupes {
         /// Find alternate pressings of the same album
@@ -75,21 +79,24 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<bool> {
-    let Command::Dupes {
-        editions,
-        rescan,
-        trash,
-        keep,
-    } = cli.command;
+    let (editions, rescan, trash, keep) = match cli.command {
+        Command::Tag(args) => return args.run(),
+        Command::Dupes {
+            editions,
+            rescan,
+            trash,
+            keep,
+        } => (editions, rescan, trash, keep),
+    };
     let mode = if editions {
         Mode::Editions
     } else {
         Mode::Dupes
     };
-    let mut connection = Connection::connect(mode)?;
-    let mut status = connection.status()?;
+    let mut connection = Connection::connect()?;
+    let mut status = connection.status(mode)?;
     if let Some(index) = trash {
-        return trash_group(&mut connection, &status, index, keep.unwrap_or(1));
+        return trash_group(&mut connection, mode, &status, index, keep.unwrap_or(1));
     }
 
     if !rescan && status.state == State::Done {
@@ -100,18 +107,18 @@ fn run(cli: Cli) -> Result<bool> {
     } else {
         if rescan {
             loop {
-                wait(&mut connection, status)?;
-                if connection.start_scan()? {
+                wait(&mut connection, mode, status)?;
+                if connection.start_scan(mode)? {
                     break;
                 }
-                status = connection.status()?;
+                status = connection.status(mode)?;
             }
-            status = connection.status()?;
+            status = connection.status(mode)?;
         } else if !status.state.busy() {
-            connection.start_scan()?;
-            status = connection.status()?;
+            connection.start_scan(mode)?;
+            status = connection.status(mode)?;
         }
-        status = wait(&mut connection, status)?;
+        status = wait(&mut connection, mode, status)?;
     }
     match mode {
         Mode::Dupes => {
@@ -202,11 +209,11 @@ fn list_groups(groups: &[Group]) {
 
 fn trash_group(
     connection: &mut Connection,
+    mode: Mode,
     status: &Status,
     index: usize,
     keep: usize,
 ) -> Result<bool> {
-    let mode = connection.mode;
     let label = mode.label();
     let invocation = mode.invocation();
     ensure!(
@@ -263,8 +270,8 @@ fn trash_group(
     }
 
     connection.command(&format!("{command} {scan} {index} {keep}"))?;
-    let status = connection.status()?;
-    let status = wait(connection, status)?;
+    let status = connection.status(mode)?;
+    let status = wait(connection, mode, status)?;
     ensure!(
         status.scan == Some(scan),
         "The daemon replaced the {label} search before the trash report could be read."
@@ -387,11 +394,11 @@ fn ensure_done(state: State, operation: &str) -> Result<()> {
     }
 }
 
-fn wait(connection: &mut Connection, mut status: Status) -> Result<Status> {
+fn wait(connection: &mut Connection, mode: Mode, mut status: Status) -> Result<Status> {
     let terminal = io::stderr().is_terminal();
     while status.state.busy() {
         if terminal {
-            match (connection.mode, status.state) {
+            match (mode, status.state) {
                 (Mode::Editions, State::Scanning) => eprint!("\rComparing albums…\x1b[K"),
                 (Mode::Editions, State::Trashing) if status.done == 0 => {
                     eprint!("\rChecking the songs to keep…\x1b[K");
@@ -407,7 +414,9 @@ fn wait(connection: &mut Connection, mut status: Status) -> Result<Status> {
                 ),
             }
         }
-        let next = connection.idle(terminal).and_then(|()| connection.status());
+        let next = connection
+            .idle("mcat_dupes", terminal)
+            .and_then(|()| connection.status(mode));
         if terminal && !next.as_ref().is_ok_and(|status| status.state.busy()) {
             eprint!("\r\x1b[K");
         }
@@ -418,11 +427,10 @@ fn wait(connection: &mut Connection, mut status: Status) -> Result<Status> {
 
 struct Connection {
     reader: BufReader<TcpStream>,
-    mode: Mode,
 }
 
 impl Connection {
-    fn connect(mode: Mode) -> Result<Self> {
+    fn connect() -> Result<Self> {
         let host = env::var("MPD_HOST").unwrap_or_else(|_| "127.0.0.1".into());
         let port = env::var("MPD_PORT")
             .map_or(Ok(6600), |port| port.parse())
@@ -435,7 +443,6 @@ impl Connection {
         })?;
         let mut connection = Self {
             reader: BufReader::new(stream),
-            mode,
         };
         ensure!(
             connection.read_line()?.starts_with("OK MPD "),
@@ -480,21 +487,21 @@ impl Connection {
         self.reply(command)
     }
 
-    fn status(&mut self) -> Result<Status> {
-        let lines = self.command(self.mode.prefix())?;
-        Status::parse(self.mode, lines.iter().map(String::as_str))
+    fn status(&mut self, mode: Mode) -> Result<Status> {
+        let lines = self.command(mode.prefix())?;
+        Status::parse(mode, lines.iter().map(String::as_str))
     }
 
-    fn start_scan(&mut self) -> Result<bool> {
-        match self.command(&format!("{}_scan", self.mode.prefix())) {
+    fn start_scan(&mut self, mode: Mode) -> Result<bool> {
+        match self.command(&format!("{}_scan", mode.prefix())) {
             Ok(_) => Ok(true),
             Err(error) if error.downcast_ref::<Ack>().is_some_and(|ack| ack.code(56)) => Ok(false),
             Err(error) => Err(error),
         }
     }
 
-    fn idle(&mut self, terminal: bool) -> Result<()> {
-        self.send("idle mcat_dupes")?;
+    fn idle(&mut self, subsystem: &str, terminal: bool) -> Result<()> {
+        self.send(&format!("idle {subsystem}"))?;
         if terminal {
             // Wait for readability so a timeout cannot consume part of a reply.
             self.reader
@@ -533,16 +540,24 @@ impl Ack {
             .and_then(|(code, _)| code.parse().ok())
             == Some(code)
     }
+
+    fn message(&self) -> Option<&str> {
+        self.line.split_once("} ").map(|(_, message)| message)
+    }
 }
 
 impl fmt::Display for Ack {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.code(5) && matches!(self.command.as_str(), "mcat_dupes" | "mcat_editions") {
-            let label = if self.command == "mcat_dupes" {
-                "duplicate"
-            } else {
-                "edition"
-            };
+        if self.command.starts_with("mcat_tag") && self.code(4) {
+            writeln!(f, "mcat tag works only on the daemon's machine.")?;
+        } else if self.code(5)
+            && let Some(label) = match self.command.as_str() {
+                "mcat_dupes" => Some("duplicate"),
+                "mcat_editions" => Some("edition"),
+                "mcat_tag" | "mcat_tag_search" | "mcat_tag_tracks" => Some("tag"),
+                _ => None,
+            }
+        {
             writeln!(
                 f,
                 "This server does not support {label} searches ({} requires mcatd).",

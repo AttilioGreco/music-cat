@@ -464,10 +464,11 @@ impl Proposals {
                 let release = &self.releases[*release];
                 let _ = writeln!(out, "proposal: {proposal}");
                 text(out, "release", &release.id);
+                // Preserve whole-percent boundaries for display, including 100%.
+                let similarity = (matched.similarity() * 10.0).floor() / 10.0;
                 let _ = write!(
                     out,
-                    "similarity: {:.1}\npairs: {}\nextra: {}\nmissing: {}\n",
-                    matched.similarity(),
+                    "similarity: {similarity:.1}\npairs: {}\nextra: {}\nmissing: {}\n",
                     matched.pairs.len(),
                     matched.extra_songs.len(),
                     matched.missing_tracks.len()
