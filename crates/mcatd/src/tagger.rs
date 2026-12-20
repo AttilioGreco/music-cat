@@ -616,14 +616,16 @@ impl Server {
                 text(out, "status", &file.status);
                 optional_text(out, "reason", file.reason.as_deref());
                 for (field, key) in TAG_FIELDS {
-                    if file.new_tags.contains_key(&field)
-                        || (field == Field::Date && file.new_tags.contains_key(&Field::Year))
-                    {
-                        let old = file
-                            .original_tags
-                            .as_ref()
-                            .and_then(|old| tag_value(old, field));
-                        let new = tag_value(&file.new_tags, field);
+                    if has_tag_field(&file.new_tags, field) {
+                        let display = |values: &Values| {
+                            if field == Field::Date {
+                                year_value(values)
+                            } else {
+                                tag_value(values, field)
+                            }
+                        };
+                        let old = file.original_tags.as_ref().and_then(display);
+                        let new = display(&file.new_tags);
                         optional_text(out, &format!("old_{key}"), old.as_deref());
                         optional_text(out, &format!("new_{key}"), new.as_deref());
                     }
@@ -676,25 +678,30 @@ const TAG_FIELDS: [(Field, &str); 11] = [
     (Field::ReleaseTrackId, "releasetrack"),
 ];
 
+fn has_tag_field(values: &Values, field: Field) -> bool {
+    values.contains_key(&field) || (field == Field::Date && values.contains_key(&Field::Year))
+}
+
 fn tag_value(values: &Values, field: Field) -> Option<String> {
-    let join = |field| {
-        values.get(&field).and_then(|values| {
-            let value = values
-                .iter()
-                .map(String::as_str)
-                .filter(|value| !value.is_empty())
-                .collect::<Vec<_>>()
-                .join("; ");
-            (!value.is_empty()).then_some(value)
-        })
-    };
-    join(field).or_else(|| {
-        if field == Field::Date {
-            join(Field::Year)
-        } else {
-            None
-        }
+    values.get(&field).and_then(|values| {
+        let value = values
+            .iter()
+            .map(String::as_str)
+            .filter(|value| !value.is_empty())
+            .collect::<Vec<_>>()
+            .join("; ");
+        (!value.is_empty()).then_some(value)
     })
+}
+
+fn year_value(values: &Values) -> Option<String> {
+    match (
+        tag_value(values, Field::Date),
+        tag_value(values, Field::Year),
+    ) {
+        (Some(date), Some(year)) => Some(format!("{date}; {year}")),
+        (date, year) => date.or(year),
+    }
 }
 
 fn list_change(change: &RetagChange, active: Option<i64>, out: &mut Vec<u8>) {
@@ -813,24 +820,23 @@ impl Proposals {
                 (Field::Track, "old_track", song.track.map(i64::from)),
                 (Field::Disc, "old_disc", song.disc.map(i64::from)),
             ] {
-                if let Ok(changes) = &changes
-                    && (changes.contains_key(&field)
-                        || (field == Field::Date && changes.contains_key(&Field::Year)))
-                {
-                    let mut value = old(field, None);
-                    if field == Field::Date
-                        && changes.contains_key(&Field::Year)
-                        && let Some(year) = old(Field::Year, None)
-                        && let Some(date) = &mut value
-                        && *date != year
-                    {
-                        date.push_str("; ");
-                        date.push_str(&year);
+                let value = match frozen {
+                    Ok(values) if field == Field::Date => {
+                        if changes
+                            .as_ref()
+                            .is_ok_and(|changes| changes.contains_key(&Field::Year))
+                        {
+                            year_value(values)
+                        } else {
+                            // Date takes precedence when a separate Year is outside the edit.
+                            tag_value(values, Field::Date)
+                                .or_else(|| tag_value(values, Field::Year))
+                        }
                     }
-                    optional_text(out, key, value.as_deref());
-                } else {
-                    optional_number(out, key, scalar);
-                }
+                    Ok(values) => tag_value(values, field),
+                    Err(_) => scalar.map(|value| value.to_string()),
+                };
+                optional_text(out, key, value.as_deref());
             }
             text(out, "new_title", &track.title);
             text(out, "new_artist", &track.artist);
@@ -873,11 +879,12 @@ impl Proposals {
             }
             let count = match changes {
                 Ok(changes) => {
-                    changes.len()
-                        - usize::from(
-                            changes.contains_key(&Field::Year)
-                                && changes.contains_key(&Field::Date),
-                        )
+                    let fields = TAG_FIELDS
+                        .into_iter()
+                        .filter_map(|(field, key)| has_tag_field(&changes, field).then_some(key))
+                        .collect::<Vec<_>>();
+                    text(out, "fields", &fields.join(" "));
+                    fields.len()
                 }
                 Err(reason) => {
                     text(out, "refused", reason);
@@ -1130,7 +1137,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tag_tracks_preview_shows_stored_numbers_only_when_changed() {
+    async fn tag_tracks_preview_reports_frozen_values_and_exact_fields() {
         let (_temp, server) = fixture(&[("one.flac", "Come Togethr", "Abbey Road", 1)], None);
         let path = "records/one.flac";
         let disk = server.music_dir.join(path);
@@ -1197,7 +1204,11 @@ mod tests {
             "{changed}"
         );
         assert!(changed.contains("old_track: 1/12; 1/12\n"), "{changed}");
-        assert!(changed.contains("old_disc: 1\n"), "{changed}");
+        assert!(changed.contains("old_disc: 1/2\n"), "{changed}");
+        assert!(
+            changed.contains("fields: title artist album albumartist year track release releasegroup\nchanges: 8\n"),
+            "{changed}"
+        );
 
         release.year = Some(1999);
         release.tracks[0].disc = 2;
@@ -1205,9 +1216,69 @@ mod tests {
         values.insert(Field::Track, vec!["1/12".into()]);
         values.insert(Field::Disc, vec!["1".into(), "2".into()]);
         let changed = preview(&proposals, &release);
-        assert!(changed.contains("old_year: 1999\n"), "{changed}");
-        assert!(changed.contains("old_track: 1\n"), "{changed}");
+        assert!(changed.contains("old_year: 1999-12-31\n"), "{changed}");
+        assert!(changed.contains("old_track: 1/12\n"), "{changed}");
         assert!(changed.contains("old_disc: 1; 2\n"), "{changed}");
+
+        proposals.frozen[0]
+            .values
+            .as_mut()
+            .unwrap()
+            .remove(&Field::Date);
+        let changed = preview(&proposals, &release);
+        assert!(changed.contains("old_year: 1998\n"), "{changed}");
+        assert!(
+            changed.contains("fields: title artist album albumartist year disc release releasegroup\nchanges: 8\n"),
+            "{changed}"
+        );
+
+        proposals.frozen[0].values = Err("unsupported".into());
+        let refused = preview(&proposals, &release);
+        assert!(!refused.contains("fields:"), "{refused}");
+        assert!(refused.contains("refused: unsupported\nchanges: 0\n"));
+    }
+
+    #[tokio::test]
+    async fn tag_change_detail_shows_date_and_separate_year() {
+        let path = "records/one.flac";
+        let (_temp, server) = fixture(&[("one.flac", "First", "Album", 1)], None);
+        for (date, year, expected) in [
+            (
+                vec!["1999-12-31".into()],
+                vec!["1998".into()],
+                "new_year: 1999-12-31; 1998\n",
+            ),
+            (
+                vec![],
+                vec!["2000".into()],
+                "old_year: 1999-12-31; 1998\nnew_year: 2000\n",
+            ),
+            (
+                vec!["2001-01-01".into()],
+                vec![],
+                "old_year: 2000\nnew_year: 2001-01-01\n",
+            ),
+        ] {
+            let id = {
+                let mut state = server.state.lock().unwrap();
+                let library = &mut state.library;
+                let edits = [(
+                    path.into(),
+                    [(Field::Date, date), (Field::Year, year)].into(),
+                )];
+                let id = library.create_retag(RELEASE_ID, "Album", &edits).unwrap();
+                let staged = library.stage_retag(id, path, None).unwrap().unwrap();
+                library.commit_retag(staged).unwrap();
+                library.finish_retag(id).unwrap();
+                id
+            };
+            let mut out = Vec::new();
+            server
+                .list_tag_changes(&[id.to_string()], &mut out)
+                .unwrap();
+            let detail = String::from_utf8(out).unwrap();
+            assert!(detail.contains(expected), "{detail}");
+        }
     }
 
     #[tokio::test]

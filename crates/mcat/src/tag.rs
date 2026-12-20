@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
@@ -81,7 +81,8 @@ impl Args {
                 writeln!(out, "There is nothing left to undo.")?;
                 return Ok(true);
             }
-            let count = print_undo(out, &change)?;
+            let files = print_undo(out, &change)?;
+            let count = files.len();
             return write_tags(
                 connection,
                 out,
@@ -89,7 +90,20 @@ impl Args {
                 &format!("mcat_tag_undo {id}"),
                 &format!("Put these tags back on {count} songs?"),
                 count > 0,
-                None,
+                |connection| {
+                    let after = connection.command(&format!("mcat_tag_changes {id}"))?;
+                    if value(&after, "state") == "running"
+                        || number::<u8>(&after, "can_undo")? == 0
+                        || undoable_files(&after)
+                            .map(|file| value(file, "file"))
+                            .collect::<BTreeSet<_>>()
+                            != files
+                    {
+                        return Ok(true);
+                    }
+                    let history = connection.command("mcat_tag_changes")?;
+                    Ok(history.iter().any(|line| line == "state: running"))
+                },
             );
         }
         let path = self.path.as_deref().context("Missing tag path")?;
@@ -181,7 +195,14 @@ impl Args {
                     &format!("mcat_tag_apply {id} {proposal}"),
                     &format!("Write these changes to {} songs?", preview.writable),
                     preview.complete,
-                    Some(&history),
+                    |connection| {
+                        let after = connection.command("mcat_tag_changes")?;
+                        Ok(value(&history, "change") != value(&after, "change")
+                            || history
+                                .iter()
+                                .chain(&after)
+                                .any(|line| line == "state: running"))
+                    },
                 )?;
                 return Ok(success && !skipped);
             }
@@ -349,25 +370,17 @@ fn write_tags(
     command: &str,
     question: &str,
     complete: bool,
-    history: Option<&[String]>,
+    stale: impl FnOnce(&mut Connection) -> Result<bool>,
 ) -> Result<bool> {
     if !confirm_write(out, input, terminal, question, complete)? {
         return Ok(true);
     }
-    if let Some(before) = history {
-        let after = connection.command("mcat_tag_changes")?;
-        if value(before, "change") != value(&after, "change")
-            || before
-                .iter()
-                .chain(&after)
-                .any(|line| line == "state: running")
-        {
-            writeln!(
-                out,
-                "Tags have changed since this preview. Run the command again."
-            )?;
-            return Ok(false);
-        }
+    if stale(connection)? {
+        writeln!(
+            out,
+            "Tags have changed since this preview. Run the command again."
+        )?;
+        return Ok(false);
     }
     let id: u64 = number(&connection.command(command)?, "change")?;
     print_write_report(out, &wait_for_write(connection, id)?)
@@ -645,12 +658,26 @@ fn print_changes(out: &mut impl Write, lines: &[String]) -> Result<Preview> {
         } else {
             number(song, "changes")?
         };
-        if count == 0 {
+        let fields_match = song
+            .iter()
+            .find_map(|line| line.strip_prefix("fields: "))
+            .is_none_or(|fields| {
+                let expected = fields.split_whitespace().collect::<BTreeSet<_>>();
+                let displayed = TAGS
+                    .iter()
+                    .zip(&changes)
+                    .filter_map(|((_, old, _), change)| {
+                        change.is_some().then_some(old.trim_start_matches("old_"))
+                    })
+                    .collect::<BTreeSet<_>>();
+                expected == displayed && count == shown
+            });
+        if count == 0 && fields_match {
             unchanged += 1;
             continue;
         }
-        preview.writable += 1;
-        if count == shown {
+        preview.writable += usize::from(count > 0);
+        if count == shown && fields_match {
             songs.push((song, Some(changes)));
         } else {
             preview.complete = false;
@@ -751,14 +778,19 @@ fn same_number(old: &str, new: &str, separator: char) -> bool {
         .is_ok_and(|old| new.parse::<u32>() == Ok(old))
 }
 
-fn print_undo(out: &mut impl Write, change: &[String]) -> Result<usize> {
-    let mut count = 0;
-    for file in sections(change, "file: ").filter(|file| match value(file, "can_undo") {
+fn undoable_files(change: &[String]) -> impl Iterator<Item = &[String]> {
+    sections(change, "file: ").filter(|file| match value(file, "can_undo") {
         "" => value(file, "status") == "written",
         flag => flag == "1",
-    }) {
-        count += 1;
-        writeln!(out, "{}", escape_controls(value(file, "file")))?;
+    })
+}
+
+fn print_undo<'a>(out: &mut impl Write, change: &'a [String]) -> Result<BTreeSet<&'a str>> {
+    let mut files = BTreeSet::new();
+    for file in undoable_files(change) {
+        let path = value(file, "file");
+        files.insert(path);
+        writeln!(out, "{}", escape_controls(path))?;
         for (label, old, new) in TAGS {
             let (old, new) = (value(file, old), value(file, new));
             if !old.is_empty() || !new.is_empty() {
@@ -766,7 +798,7 @@ fn print_undo(out: &mut impl Write, change: &[String]) -> Result<usize> {
             }
         }
     }
-    Ok(count)
+    Ok(files)
 }
 
 fn print_history(out: &mut impl Write, lines: &[String]) -> Result<()> {
@@ -963,7 +995,7 @@ mod tests {
             "file: legacy.flac\nstatus: written\n",
         ));
         let mut out = Vec::new();
-        assert_eq!(print_undo(&mut out, &lines).unwrap(), 3);
+        assert_eq!(print_undo(&mut out, &lines).unwrap().len(), 3);
         assert_eq!(out, b"remaining.flac\ninterrupted.flac\nlegacy.flac\n");
     }
 
@@ -978,6 +1010,56 @@ mod tests {
         assert!(!result.unwrap());
         assert_eq!(out, "Change 20 is still running.\n");
         assert_eq!(seen, ["commands", "mcat_tag_changes 20"]);
+    }
+
+    #[test]
+    fn tag_undo_rechecks_file_set_and_running_changes_after_confirmation() {
+        let first = "file: first.flac\nstatus: written\ncan_undo: 1\n";
+        let second = "file: second.flac\nstatus: written\ncan_undo: 1\n";
+        let before = format!("change: 20\nstate: done\ncan_undo: 1\n{first}{second}");
+        for (detail, history, should_undo) in [
+            (before.replace("second.flac", "third.flac"), "", false),
+            (before.replace("state: done", "state: running"), "", false),
+            (before.clone(), "change: 21\nstate: running\n", false),
+            (
+                format!("change: 20\nstate: done\ncan_undo: 1\n{second}{first}"),
+                "",
+                true,
+            ),
+        ] {
+            let mut details = 0;
+            let (result, out, seen) =
+                run_tag(&["--undo", "20"], (true, true), |command| match command {
+                    "commands" => "command: mcat_tag_apply\n".into(),
+                    "mcat_tag_changes 20" => {
+                        details += 1;
+                        if details == 1 {
+                            before.clone()
+                        } else {
+                            detail.clone()
+                        }
+                    }
+                    "mcat_tag_changes" => history.into(),
+                    "mcat_tag_undo 20" => "change: 30\n".into(),
+                    "mcat_tag_changes 30" => {
+                        "change: 30\nstate: done\nwritten: 2\nskipped: 0\nconflict: 0\n".into()
+                    }
+                    _ => panic!("unexpected command {command}"),
+                });
+            assert_eq!(result.unwrap(), should_undo, "{out}");
+            assert_eq!(details, 2, "{seen:?}");
+            assert_eq!(
+                seen.iter().any(|command| command == "mcat_tag_undo 20"),
+                should_undo,
+                "{seen:?}"
+            );
+            if !should_undo {
+                assert!(
+                    out.contains("Tags have changed since this preview. Run the command again."),
+                    "{out}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1273,6 +1355,25 @@ mod tests {
     }
 
     #[test]
+    fn tag_preview_requires_exact_changed_fields() {
+        let tracks = concat!(
+            "file: song.flac\nold_title: Same title\nnew_title: Same title\n",
+            "old_year: 1999\nnew_year: 2000\nchanges: 1\n",
+        );
+        for (fields, complete) in [
+            ("fields: title\n", false),
+            ("fields: year\n", true),
+            ("", true),
+        ] {
+            let lines = reply(&format!("{tracks}{fields}"));
+            let preview = print_changes(&mut Vec::new(), &lines).unwrap();
+            assert_eq!(preview.complete, complete, "{fields:?}");
+        }
+        let unchanged = reply("file: song.flac\nchanges: 0\nfields: \n");
+        assert!(print_changes(&mut Vec::new(), &unchanged).unwrap().complete);
+    }
+
+    #[test]
     fn tag_confirms_writes_only_on_a_terminal() {
         let lines = reply(concat!(
             "file: first.flac\nnew_title: First\nchanges: 1\n",
@@ -1309,7 +1410,7 @@ mod tests {
             "new_recording: abc\tdef\nfile: skipped.flac\nstatus: skipped\nnew_title: Skip\n",
         ));
         let mut out = Vec::new();
-        assert_eq!(print_undo(&mut out, &lines).unwrap(), 1);
+        assert_eq!(print_undo(&mut out, &lines).unwrap().len(), 1);
         assert_eq!(
             out,
             b"album/song.flac\n  title: Fixed -> Original\n  MusicBrainz recording ID: abc\\tdef -> (none)\n"
