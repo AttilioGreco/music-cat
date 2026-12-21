@@ -923,7 +923,10 @@ impl Server {
             "mcat_tag_search" => self.start_tag_search(&args, out)?,
             "mcat_tag_tracks" => self.list_tag_tracks(&args, out)?,
             "mcat_tag_undo" => self.undo_tag_change(&args[0], out)?,
-            "mcat_tag_undo_batch" => self.undo_tag_batch(&args[0], out).await?,
+            "mcat_tag_undo_batch" => {
+                self.undo_tag_batch(&args[0], out, dupes::trash_path)
+                    .await?
+            }
             "mcat_version" => self.write_version(out),
             "albumart" | "readpicture" => {
                 self.artwork(command, &args, *binary_limit, out).await?;

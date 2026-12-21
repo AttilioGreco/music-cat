@@ -1,9 +1,10 @@
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, fs, io, path::Path};
 
 use rusqlite::{
     Connection, OptionalExtension, Row, TransactionBehavior, params,
     types::{FromSql, FromSqlError, FromSqlResult, ValueRef},
 };
+use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
 use crate::{
@@ -160,10 +161,34 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
     if !migrated(conn)? {
         create_tag_queue(conn)?;
     }
+    add_cover_columns(conn)?;
     // Queueing checks each album's latest job; without it every check scans all jobs.
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS tag_jobs_album ON tag_jobs(directory, artist, album, id)",
     )?;
+    Ok(())
+}
+
+// Added after the queue itself, so databases already past that step need it too.
+fn add_cover_columns(conn: &mut Connection) -> Result<()> {
+    let present = |conn: &Connection| {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('tag_jobs') WHERE name = 'cover_path')",
+            [],
+            |row| row.get(0),
+        )
+    };
+    if present(conn)? {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !present(&tx)? {
+        tx.execute_batch(
+            "ALTER TABLE tag_jobs ADD COLUMN cover_path TEXT;
+             ALTER TABLE tag_jobs ADD COLUMN cover_hash BLOB;",
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -630,6 +655,11 @@ impl Library {
             }
             Some(_) => {}
         }
+        let covers: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM tag_jobs WHERE batch_id = ?1 AND cover_hash IS NOT NULL)",
+            [batch],
+            |row| row.get(0),
+        )?;
         let operations = {
             let mut query = tx.prepare(&format!(
                 "SELECT o.id FROM retag_operations o
@@ -641,7 +671,7 @@ impl Library {
                 .query_map([batch], |row| row.get(0))?
                 .collect::<rusqlite::Result<Vec<i64>>>()?
         };
-        if operations.is_empty() {
+        if operations.is_empty() && !covers {
             return Err(Error::Retag("nothing to undo".into()));
         }
         tx.execute(
@@ -652,6 +682,57 @@ impl Library {
         let undo = tx.last_insert_rowid();
         tx.commit()?;
         Ok((undo, operations))
+    }
+
+    /// Remembers the cover a job downloaded, so undoing its batch can trash it unchanged.
+    pub fn record_tag_cover(&self, job: i64, path: &str, image: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tag_jobs SET cover_path = ?2, cover_hash = ?3 WHERE id = ?1",
+            params![job, path, Sha256::digest(image).as_slice()],
+        )?;
+        Ok(())
+    }
+
+    /// The covers of a batch that undo will trash, or with `kept` those undo left in place.
+    pub fn tag_batch_covers(&self, batch: i64, kept: bool) -> Result<Vec<String>> {
+        let mut query = self.conn.prepare(
+            "SELECT cover_path FROM tag_jobs WHERE batch_id = ?1 AND cover_path IS NOT NULL
+             AND (cover_hash IS NULL) = ?2 ORDER BY position",
+        )?;
+        let rows = query.query_map(params![batch, kept], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Trashes the covers of `batch` that still hold the downloaded bytes. A cover that
+    /// changed or vanished stays and is listed as kept; neither is looked at again.
+    // ponytail: undoing the undo does not bring a trashed cover back.
+    pub fn trash_tag_covers(
+        &self,
+        batch: i64,
+        trash: &dyn Fn(&Path) -> io::Result<()>,
+    ) -> Result<()> {
+        let mut query = self.conn.prepare(
+            "SELECT id, cover_path, cover_hash FROM tag_jobs
+             WHERE batch_id = ?1 AND cover_hash IS NOT NULL",
+        )?;
+        let covers = query
+            .query_map([batch], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<(i64, String, Vec<u8>)>>>()?;
+        for (job, path, hash) in covers {
+            let file = self.root.join(&path);
+            let unchanged =
+                fs::read(&file).is_ok_and(|bytes| Sha256::digest(bytes)[..] == hash[..]);
+            if unchanged && trash(&file).is_ok() {
+                self.conn.execute(
+                    "UPDATE tag_jobs SET cover_path = NULL, cover_hash = NULL WHERE id = ?1",
+                    [job],
+                )?;
+            } else {
+                self.conn
+                    .execute("UPDATE tag_jobs SET cover_hash = NULL WHERE id = ?1", [job])?;
+            }
+        }
+        Ok(())
     }
 
     /// Returns None if the operation has nothing left to undo, as after a repeated undo.

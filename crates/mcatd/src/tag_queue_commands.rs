@@ -1,4 +1,5 @@
 use std::{
+    io,
     io::Write as _,
     panic::{self, AssertUnwindSafe},
     path::Path,
@@ -199,6 +200,12 @@ impl Server {
         let active = self.state.lock().unwrap().tag_change;
         let library = Library::open(&self.db_path, &self.music_dir)?;
         library.tag_batch_summary(batch)?.ok_or(NO_BATCH)?;
+        // Before the changes, so a client reading them by section never sees these lines.
+        for (key, kept) in [("cover", false), ("cover_kept", true)] {
+            for path in library.tag_batch_covers(batch, kept)? {
+                text(out, key, &path);
+            }
+        }
         for id in library.tag_batch_operations(batch)? {
             let change = library.retag_change(id)?.ok_or(NO_BATCH)?;
             list_change(&change, active, out);
@@ -210,6 +217,7 @@ impl Server {
         self: &Arc<Self>,
         batch: &str,
         out: &mut Vec<u8>,
+        trash: impl Fn(&Path) -> io::Result<()> + Send + 'static,
     ) -> Result<()> {
         let source = number(batch)?;
         if !self.tag_queue.begin_undo() {
@@ -225,7 +233,7 @@ impl Server {
         let server = Arc::clone(self);
         let spawned = thread::Builder::new()
             .name("tag-undo".into())
-            .spawn(move || server.run_undo_batch(batch, &operations));
+            .spawn(move || server.run_undo_batch(source, batch, &operations, &trash));
         if spawned.is_err() {
             self.tag_queue.end_undo();
             return Err(Error(52, "tag batch undo failed to start"));
@@ -235,9 +243,21 @@ impl Server {
         Ok(())
     }
 
-    fn run_undo_batch(self: &Arc<Self>, batch: i64, operations: &[i64]) {
+    fn run_undo_batch(
+        self: &Arc<Self>,
+        source: i64,
+        batch: i64,
+        operations: &[i64],
+        trash: &dyn Fn(&Path) -> io::Result<()>,
+    ) {
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
             self.undo_operations(batch, operations);
+            if !self.tag_queue.shutting_down()
+                && let Err(error) = Library::open(&self.db_path, &self.music_dir)
+                    .and_then(|library| library.trash_tag_covers(source, trash))
+            {
+                tracing::warn!(batch, %error, "Cannot trash the covers of a tag batch");
+            }
         }));
         if result.is_err() {
             tracing::error!(batch, "Tag batch undo panicked");

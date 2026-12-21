@@ -443,17 +443,27 @@ fn write_tags(
     print_write_report(out, &wait_for_write(connection, id)?)
 }
 
-/// The albums that can still be undone in a batch and the songs in them.
-fn batch_undo_preview(connection: &mut Connection, batch: u64) -> Result<(usize, usize)> {
+/// The albums that can still be undone in a batch, the songs in them and the covers
+/// the batch downloaded.
+fn batch_undo_preview(
+    connection: &mut Connection,
+    batch: u64,
+) -> Result<(usize, usize, Vec<String>)> {
     let changes = connection.command(&format!("mcat_tag_jobs {batch}"))?;
-    let mut preview = (0, 0);
+    let mut preview = (0, 0, prefixed(&changes, "cover: "));
     for change in sections(&changes, "change: ").filter(|change| value(change, "can_undo") == "1") {
-        preview = (
-            preview.0 + 1,
-            preview.1 + number::<usize>(change, "undoable")?,
-        );
+        preview.0 += 1;
+        preview.1 += number::<usize>(change, "undoable")?;
     }
     Ok(preview)
+}
+
+fn prefixed(lines: &[String], prefix: &str) -> Vec<String> {
+    lines
+        .iter()
+        .filter_map(|line| line.strip_prefix(prefix))
+        .map(escape_controls)
+        .collect()
 }
 
 fn undo_batch(
@@ -479,26 +489,39 @@ fn undo_batch(
         )?;
         return Ok(false);
     }
-    let (albums, songs) = batch_undo_preview(connection, batch)?;
-    if albums == 0 {
+    let preview = batch_undo_preview(connection, batch)?;
+    let (albums, songs, covers) = &preview;
+    if *albums == 0 && covers.is_empty() {
         writeln!(out, "There is nothing left to undo.")?;
         return Ok(true);
     }
-    writeln!(
-        out,
-        "Batch {batch}: {albums} albums, {songs} songs will get their earlier tags back.\n\
-         Songs changed since the batch wrote them stay as they are."
-    )?;
-    if !confirm_write(
-        out,
-        input,
-        terminal,
-        &format!("Put the earlier tags back on {songs} songs in {albums} albums?"),
-        true,
-    )? {
+    if *albums > 0 {
+        writeln!(
+            out,
+            "Batch {batch}: {albums} albums, {songs} songs will get their earlier tags back.\n\
+             Songs changed since the batch wrote them stay as they are."
+        )?;
+    }
+    if !covers.is_empty() {
+        writeln!(
+            out,
+            "These covers go to the trash, unless they changed since the batch saved them:"
+        )?;
+        for cover in covers {
+            writeln!(out, "  cover: {cover}")?;
+        }
+    }
+    let question = match (*albums, covers.len()) {
+        (0, covers) => format!("Move {covers} covers to the trash?"),
+        (albums, 0) => format!("Put the earlier tags back on {songs} songs in {albums} albums?"),
+        (albums, covers) => format!(
+            "Put the earlier tags back on {songs} songs in {albums} albums and trash {covers} covers?"
+        ),
+    };
+    if !confirm_write(out, input, terminal, &question, true)? {
         return Ok(true);
     }
-    if batch_undo_preview(connection, batch)? != (albums, songs) {
+    if batch_undo_preview(connection, batch)? != preview {
         writeln!(
             out,
             "Tags have changed since this preview. Run the command again."
@@ -509,7 +532,7 @@ fn undo_batch(
     let undo: u64 = number(&started, "batch")?;
     let total: usize = number(&started, "operations")?;
     wait_for_batch_undo(connection, undo, total)?;
-    print_batch_undo_report(connection, out, undo, total)
+    print_batch_undo_report(connection, out, (batch, undo), total)
 }
 
 fn wait_for_batch_undo(connection: &mut Connection, undo: u64, total: usize) -> Result<()> {
@@ -541,7 +564,7 @@ fn wait_for_batch_undo(connection: &mut Connection, undo: u64, total: usize) -> 
 fn print_batch_undo_report(
     connection: &mut Connection,
     out: &mut impl Write,
-    undo: u64,
+    (source, undo): (u64, u64),
     total: usize,
 ) -> Result<bool> {
     let changes = connection.command(&format!("mcat_tag_jobs {undo}"))?;
@@ -567,11 +590,25 @@ fn print_batch_undo_report(
             });
         }
     }
-    writeln!(out, "Restored {restored} songs in {albums} albums.")?;
+    if albums > 0 {
+        writeln!(out, "Restored {restored} songs in {albums} albums.")?;
+    }
     if !kept.is_empty() {
         writeln!(out, "Kept {} songs that changed since:", kept.len())?;
         for file in &kept {
             writeln!(out, "  {file}")?;
+        }
+    }
+    let covers = connection.command(&format!("mcat_tag_jobs {source}"))?;
+    let covers = prefixed(&covers, "cover_kept: ");
+    if !covers.is_empty() {
+        writeln!(
+            out,
+            "Kept {} covers that changed or could not be trashed:",
+            covers.len()
+        )?;
+        for cover in &covers {
+            writeln!(out, "  {cover}")?;
         }
     }
     let unprocessed = total.saturating_sub(albums);

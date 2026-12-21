@@ -640,7 +640,7 @@ async fn tag_queue_refused_batch_undo_leaves_the_running_job_alone() {
     for refused in ["99", &batch.to_string()] {
         assert!(
             server
-                .undo_tag_batch(refused, &mut Vec::new())
+                .undo_tag_batch(refused, &mut Vec::new(), |_| Ok(()))
                 .await
                 .is_err()
         );
@@ -1318,4 +1318,99 @@ async fn tag_queue_keeps_existing_covers_and_ignores_bad_or_failed_downloads() {
             assert_eq!(fs::read(folder.join(existing.unwrap())).unwrap(), b"mine");
         }
     }
+}
+
+/// Undoes `batch` with a trash that only deletes, and returns what it was asked to trash.
+async fn undo_trashing(server: &Arc<Server>, batch: i64) -> Vec<PathBuf> {
+    let trashed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = Arc::clone(&trashed);
+    server
+        .undo_tag_batch(&batch.to_string(), &mut Vec::new(), move |path| {
+            record.lock().unwrap().push(path.to_owned());
+            fs::remove_file(path)
+        })
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while server.tag_queue.undo_progress().is_some() {
+            sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    trashed.lock().unwrap().clone()
+}
+
+async fn cover_batch(
+    unchanged: bool,
+) -> (
+    tempfile::TempDir,
+    Arc<Server>,
+    i64,
+    crate::mpd::tag_queue::Worker,
+) {
+    let stub = Stub::with_bodies(good_replies().into());
+    let (temp, server) = if unchanged {
+        tagged_album(&stub).await
+    } else {
+        album(&stub)
+    };
+    let server = with_covers(&server, &stub, Some(JPEG), false);
+    let batch = enqueue(&server);
+    let worker = server.start_tag_worker().unwrap();
+    let expect = if unchanged {
+        TagJobStatus::Unchanged
+    } else {
+        TagJobStatus::Written
+    };
+    job(&server, batch, expect).await;
+    worker_idle(&server).await;
+    (temp, server, batch, worker)
+}
+
+#[tokio::test]
+async fn tag_queue_undo_batch_trashes_the_covers_it_downloaded() {
+    // Unchanged albums leave nothing in the journal, so only their covers are undone.
+    for unchanged in [false, true] {
+        let (_temp, server, batch, _worker) = cover_batch(unchanged).await;
+        let cover = server.music_dir.join("records/cover.jpg");
+        assert_eq!(
+            Library::open(&server.db_path, &server.music_dir)
+                .unwrap()
+                .tag_batch_covers(batch, false)
+                .unwrap(),
+            ["records/cover.jpg"]
+        );
+        assert_eq!(
+            undo_trashing(&server, batch).await,
+            std::slice::from_ref(&cover)
+        );
+        assert!(!cover.exists());
+        assert!(
+            server
+                .undo_tag_batch(&batch.to_string(), &mut Vec::new(), |_| panic!(
+                    "trashed twice"
+                ))
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn tag_queue_undo_batch_keeps_a_cover_changed_after_the_download() {
+    let (_temp, server, batch, _worker) = cover_batch(true).await;
+    let cover = server.music_dir.join("records/cover.jpg");
+    fs::write(&cover, b"mine").unwrap();
+    assert!(undo_trashing(&server, batch).await.is_empty());
+    assert_eq!(fs::read(&cover).unwrap(), b"mine");
+    let mut out = Vec::new();
+    server
+        .list_tag_jobs(&[batch.to_string()], &mut out)
+        .unwrap();
+    assert!(
+        String::from_utf8(out)
+            .unwrap()
+            .contains("cover_kept: records/cover.jpg\n")
+    );
 }

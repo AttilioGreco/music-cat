@@ -458,7 +458,7 @@ impl Server {
                 (&outcome, cover)
                 && !cancelled(&cancel)
             {
-                self.download_cover(&library, &job.album.directory, &ids, &cancel);
+                self.download_cover(&library, job.id, &job.album.directory, &ids, &cancel);
             }
             {
                 let mut control = queue.control.lock().unwrap();
@@ -634,11 +634,13 @@ impl Server {
     fn download_cover(
         &self,
         library: &Library,
+        job: i64,
         directory: &str,
         (release, group): &(String, String),
         cancel: &AtomicBool,
     ) {
-        if let Err(error) = self.try_download_cover(library, directory, release, group, cancel) {
+        if let Err(error) = self.try_download_cover(library, job, directory, release, group, cancel)
+        {
             tracing::warn!(%error, directory, "Cannot download cover");
         }
     }
@@ -647,6 +649,7 @@ impl Server {
     fn try_download_cover(
         &self,
         library: &Library,
+        job: i64,
         directory: &str,
         release: &str,
         group: &str,
@@ -667,10 +670,19 @@ impl Server {
         if art::has_cover(&directory, &songs)? {
             return Ok(());
         }
-        match self.metadata.front_cover(release, group, cancel)? {
-            Some(image) => Ok(art::save_cover(&directory, &image)?),
-            None => Ok(()),
+        let Some(image) = self.metadata.front_cover(release, group, cancel)? else {
+            return Ok(());
+        };
+        // Recorded so that undoing the batch can trash what it added.
+        if let Some(saved) = art::save_cover(&directory, &image)?
+            && let Some(relative) = saved
+                .strip_prefix(&self.music_dir)
+                .ok()
+                .and_then(std::path::Path::to_str)
+        {
+            library.record_tag_cover(job, relative, &image)?;
         }
+        Ok(())
     }
 
     fn search_tag_job(

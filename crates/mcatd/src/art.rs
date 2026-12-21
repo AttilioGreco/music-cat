@@ -296,7 +296,8 @@ pub(crate) fn has_cover(dir: &Path, songs: &[PathBuf]) -> io::Result<bool> {
 }
 
 /// Saves a downloaded JPEG or PNG as `cover.*` without replacing a file that is already there.
-pub(crate) fn save_cover(dir: &Path, image: &[u8]) -> io::Result<()> {
+/// Returns the path written, or None if the file existed.
+pub(crate) fn save_cover(dir: &Path, image: &[u8]) -> io::Result<Option<PathBuf>> {
     let name = if image.starts_with(&[0xff, 0xd8, 0xff]) {
         "cover.jpg"
     } else if image.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -316,9 +317,10 @@ pub(crate) fn save_cover(dir: &Path, image: &[u8]) -> io::Result<()> {
         // ponytail: the check and the rename are not atomic; hard_link would be, but fails on
         // FAT and some network mounts. The tag worker is the only writer of cover files.
         if target.try_exists()? {
-            return Ok(());
+            return Ok(None);
         }
-        fs::rename(&temp, &target)
+        fs::rename(&temp, &target)?;
+        Ok(Some(target))
     })();
     // Nothing is left behind after a rename, so this only cleans up the other paths.
     let _ = fs::remove_file(&temp);

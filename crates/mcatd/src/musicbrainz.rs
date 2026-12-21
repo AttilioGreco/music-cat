@@ -25,13 +25,30 @@ pub struct Config {
     pub contact: Option<String>,
 }
 
+/// One remote service with its own pacing gate: the 1 request/second limit belongs to
+/// MusicBrainz, so slow cover downloads must not delay interactive searches.
+struct Service {
+    name: &'static str,
+    agent: ureq::Agent,
+    last_end: Mutex<Option<Instant>>,
+}
+
+impl Service {
+    fn new(name: &'static str, agent: ureq::Agent) -> Self {
+        Self {
+            name,
+            agent,
+            last_end: Mutex::new(None),
+        }
+    }
+}
+
 pub struct Client {
     url: String,
     cover_url: String,
-    agent: ureq::Agent,
+    musicbrainz: Service,
     // Cover Art Archive answers with a redirect to the file's storage.
-    cover_agent: ureq::Agent,
-    last_end: Mutex<Option<Instant>>,
+    cover_art: Service,
     cache: Mutex<HashMap<String, Release>>,
     spacing: Duration,
     initial_backoff: Duration,
@@ -68,9 +85,8 @@ impl Client {
         Ok(Self {
             url,
             cover_url,
-            agent: agent(0),
-            cover_agent: agent(5),
-            last_end: Mutex::new(None),
+            musicbrainz: Service::new("MusicBrainz", agent(0)),
+            cover_art: Service::new("Cover Art Archive", agent(5)),
             cache: Mutex::new(HashMap::new()),
             spacing: Duration::from_secs(1),
             initial_backoff: INITIAL_BACKOFF,
@@ -171,7 +187,7 @@ impl Backend for Client {
         ];
         for (kind, id) in ids {
             let url = format!("{}/{kind}/{id}/front-1200", self.cover_url);
-            match self.get_bytes(&self.cover_agent, &url, &[], cancel) {
+            match self.get_bytes(&self.cover_art, &url, &[], cancel) {
                 Err(Error::NotFound) => {}
                 result => return result.map(Some),
             }
@@ -187,13 +203,18 @@ impl Client {
         query: &[(&str, &str)],
         cancel: &AtomicBool,
     ) -> Result<T, Error> {
-        let body = self.get_bytes(&self.agent, &format!("{}{path}", self.url), query, cancel)?;
+        let body = self.get_bytes(
+            &self.musicbrainz,
+            &format!("{}{path}", self.url),
+            query,
+            cancel,
+        )?;
         serde_json::from_slice(&body).map_err(|_| Error::BadResponse("invalid JSON response"))
     }
 
     fn get_bytes(
         &self,
-        agent: &ureq::Agent,
+        service: &Service,
         url: &str,
         query: &[(&str, &str)],
         cancel: &AtomicBool,
@@ -206,7 +227,7 @@ impl Client {
                 // Keep the gate until the response body has been read or discarded.
                 let mut last_end = loop {
                     check_cancel(cancel)?;
-                    match self.last_end.try_lock() {
+                    match service.last_end.try_lock() {
                         Ok(guard) => break guard,
                         Err(TryLockError::WouldBlock) => thread::sleep(CANCEL_POLL),
                         Err(TryLockError::Poisoned(error)) => break error.into_inner(),
@@ -216,7 +237,7 @@ impl Client {
                     wait(self.spacing.saturating_sub(end.elapsed()), cancel)?;
                 }
                 check_cancel(cancel)?;
-                let response = request(agent, url, query);
+                let response = request(&service.agent, url, query);
                 *last_end = Some(Instant::now());
                 response
             };
@@ -230,10 +251,15 @@ impl Client {
                 && let Some(base) = backoff.next()
             {
                 let delay = jittered_wait(base, retry_after.unwrap_or_default());
-                tracing::warn!(reason = %error, ?status, attempt, wait = ?delay, "MusicBrainz request failed");
+                tracing::warn!(service = service.name, reason = %error, ?status, attempt, wait = ?delay, "Request failed");
                 wait(delay, cancel)?;
             } else {
-                tracing::warn!(reason = %error, ?status, attempt, "Giving up on MusicBrainz request");
+                // A missing cover is the normal outcome, not a failure.
+                if matches!(error, Error::NotFound) {
+                    tracing::debug!(service = service.name, url, "Not found");
+                } else {
+                    tracing::warn!(service = service.name, reason = %error, ?status, attempt, "Giving up on request");
+                }
                 return Err(error);
             }
         }
@@ -1020,6 +1046,22 @@ pub(crate) mod tests {
         ));
         stub.request();
         assert!(stub.requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn held_cover_request_does_not_block_musicbrainz() {
+        let (covers, release) = Stub::with_first_response_held(vec![("200 OK", "", String::new())]);
+        let musicbrainz = Stub::start(vec![OK]);
+        let mut client = musicbrainz.client();
+        client.cover_url = covers.url.clone();
+        let cancel = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let cover = scope.spawn(|| client.front_cover(RELEASE_ID, GROUP_ID, &cancel));
+            covers.request();
+            assert!(client.search("", "First", false, &cancel).is_ok());
+            release.send(()).unwrap();
+            assert!(cover.join().unwrap().is_ok());
+        });
     }
 
     #[test]

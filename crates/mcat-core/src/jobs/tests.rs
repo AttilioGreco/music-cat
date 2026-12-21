@@ -640,3 +640,70 @@ fn tag_queue_follows_a_renamed_album_when_skipping_fixed_ones() {
         (None, 1)
     );
 }
+
+fn job_cover_columns(db: &Library) -> i64 {
+    db.conn
+        .query_row(
+            "SELECT count(*) FROM pragma_table_info('tag_jobs') WHERE name LIKE 'cover_%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn tag_queue_adds_cover_columns_to_an_existing_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    assert_eq!(job_cover_columns(&db), 2);
+    db.conn
+        .execute_batch("ALTER TABLE tag_jobs DROP COLUMN cover_path; ALTER TABLE tag_jobs DROP COLUMN cover_hash;")
+        .unwrap();
+    drop(db);
+    assert_eq!(job_cover_columns(&open(dir.path())), 2);
+}
+
+#[test]
+fn tag_queue_undo_trashes_unchanged_covers_of_a_batch_without_operations() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(dir.path());
+    fs::create_dir_all(dir.path().join("records/A")).unwrap();
+    fs::create_dir_all(dir.path().join("records/B")).unwrap();
+    let albums = [album("A"), album("B")];
+    let (batch, _) = db
+        .create_tag_batch("Fix", &albums, false)
+        .unwrap()
+        .0
+        .unwrap();
+    for name in ["A", "B"] {
+        let job = db.claim_tag_job().unwrap().unwrap();
+        let path = format!("records/{name}/cover.jpg");
+        fs::write(dir.path().join(&path), b"image").unwrap();
+        db.record_tag_cover(job.id, &path, b"image").unwrap();
+        db.finish_tag_job(job.id, Unchanged, None, None).unwrap();
+    }
+    fs::write(dir.path().join("records/B/cover.jpg"), b"edited").unwrap();
+    assert_eq!(
+        db.tag_batch_covers(batch, false).unwrap(),
+        ["records/A/cover.jpg", "records/B/cover.jpg"]
+    );
+
+    let (_, operations) = db.create_undo_batch(batch).unwrap();
+    assert!(operations.is_empty());
+    let trashed = std::cell::RefCell::new(Vec::new());
+    let trash = |path: &Path| {
+        trashed.borrow_mut().push(path.to_owned());
+        Ok(())
+    };
+    db.trash_tag_covers(batch, &trash).unwrap();
+    assert_eq!(*trashed.borrow(), [dir.path().join("records/A/cover.jpg")]);
+    assert!(db.tag_batch_covers(batch, false).unwrap().is_empty());
+    assert_eq!(
+        db.tag_batch_covers(batch, true).unwrap(),
+        ["records/B/cover.jpg"]
+    );
+    assert!(matches!(
+        db.create_undo_batch(batch),
+        Err(crate::Error::Retag(reason)) if reason == "nothing to undo"
+    ));
+}

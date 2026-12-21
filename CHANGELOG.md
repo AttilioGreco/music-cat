@@ -9,6 +9,7 @@ First release, with packages for Linux, Windows and Macs with Apple Silicon.
 - Works with MPD clients, and the window works with a real MPD server.
 - Finds more local album covers by checking descriptive filenames, lone images, and scan folders, while preferring embedded art over these fallback matches.
 - Downloads the front cover from Cover Art Archive into an album that the tag queue matched and that has no cover yet.
+- Cover Art Archive downloads are paced apart from MusicBrainz, so a slow cover no longer delays "Fix tags" searches.
 - Finds identical copies and extra editions of an album, with confirmation when trashing one group.
 - One button in the window, or `mcat dupes --trash-all`, moves the extra copies of all duplicate groups to the desktop trash without prompting.
 - "Fix tags" compares an album with MusicBrainz. It only shows the differences: it does not change files yet.
@@ -17,4 +18,5 @@ First release, with packages for Linux, Windows and Macs with Apple Silicon.
 - Local MPD clients can queue selected albums or the whole library, inspect batch progress and paged jobs, stop and resume batches, and retry jobs.
 - `mcat tag --all` queues the whole library, `mcat tag --queue DIR...` the albums in some folders (albums already fixed are skipped unless you add `--force`), and `mcat jobs` follows the batches, lists jobs to review or failed, and stops, resumes or retries them.
 - `mcat tag --undo-batch ID` undoes a whole queue batch after a preview and a confirmation, one album at a time. Songs changed after the batch wrote them stay as they are and are listed. The undo is a new batch that can be undone in turn; a batch still running must be stopped first.
+- Undoing a batch also moves the covers it downloaded to the trash, listed in the preview, unless they changed since. A batch that only downloaded covers can be undone too.
 - The service starts at login. `mcat status` and the About box show which version is running.
