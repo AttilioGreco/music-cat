@@ -25,9 +25,9 @@ use protocol::{
     Connection, Error, Fields, Result, dupe_songs, edition_songs, outputs, quote, tag_search_id,
 };
 pub use protocol::{
-    DupeGroup, DupeSong, DupeState, Duplicates, Edition, EditionGroup, EditionSong, Editions,
-    JobStatus, Output, Playback, Song, Status, TagAlbum, TagChange, TagChangeFile, TagProposal,
-    TagSearch, TagSong, TagState, TagTracks, TagValues,
+    DupeGroup, DupeSong, DupeState, Edition, EditionGroup, EditionSong, Editions, JobStatus,
+    Output, Playback, Song, Status, TagAlbum, TagChange, TagChangeFile, TagProposal, TagSearch,
+    TagSong, TagState, TagTracks, TagValues,
 };
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +42,7 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const DISCOVER_COMMAND: &str = "mcat_discover";
 const DUPES_COMMAND: &str = "mcat_dupes";
 const DUPES_TRASH_COMMAND: &str = "mcat_dupes_trash";
+const DUPES_TRASH_ALL_COMMAND: &str = "mcat_dupes_trash_all";
 const EDITIONS_COMMAND: &str = "mcat_editions";
 const EDITIONS_TRASH_COMMAND: &str = "mcat_editions_trash";
 const TAG_COMMAND: &str = "mcat_tag";
@@ -185,6 +186,10 @@ pub enum Action {
         group: usize,
         keep: usize,
     },
+    TrashAllDuplicates {
+        scan: u64,
+        pairs: Vec<(usize, usize)>,
+    },
     SearchTags {
         uri: String,
         only: Option<String>,
@@ -325,6 +330,11 @@ impl DaemonInfo {
     }
 }
 
+pub struct Duplicates {
+    pub status: JobStatus<DupeGroup>,
+    pub supports_trash_all: bool,
+}
+
 pub enum Event {
     Connected {
         can_discover: bool,
@@ -379,6 +389,7 @@ struct Library {
     albums: Arc<Vec<Album>>,
     artist_tag: ArtistTag,
     can_list_duplicates: bool,
+    supports_trash_all_duplicates: bool,
     can_list_editions: bool,
     can_fix_tags: bool,
     can_write_tags: bool,
@@ -471,8 +482,12 @@ impl Refresh {
         if self.duplicates {
             let duplicates = library
                 .can_list_duplicates
-                .then(|| Duplicates::from_fields(conn.command(DUPES_COMMAND)?))
-                .transpose()?;
+                .then(|| protocol::Duplicates::from_fields(conn.command(DUPES_COMMAND)?))
+                .transpose()?
+                .map(|status| Duplicates {
+                    status,
+                    supports_trash_all: library.supports_trash_all_duplicates,
+                });
             let editions = library
                 .can_list_editions
                 .then(|| Editions::from_fields(conn.command(EDITIONS_COMMAND)?))
@@ -578,6 +593,7 @@ fn command_loop(
             )?;
             let announced = |command| commands.values("command").any(|name| name == command);
             library.can_list_duplicates = announced(DUPES_COMMAND);
+            library.supports_trash_all_duplicates = announced(DUPES_TRASH_ALL_COMMAND);
             library.can_list_editions = announced(EDITIONS_COMMAND);
             library.can_fix_tags = announced(TAG_SEARCH_COMMAND);
             library.can_write_tags = announced(TAG_APPLY_COMMAND);
@@ -792,7 +808,8 @@ impl Action {
             | Self::ScanEditions
             | Self::CancelEditions
             | Self::TrashEditions { .. }
-            | Self::TrashDuplicates { .. } => Refresh {
+            | Self::TrashDuplicates { .. }
+            | Self::TrashAllDuplicates { .. } => Refresh {
                 duplicates: true,
                 ..Refresh::default()
             },
@@ -860,8 +877,14 @@ impl Action {
                 });
             }
             Self::TrashDuplicates { scan, group, keep } => {
-                conn.command(&format!("{DUPES_TRASH_COMMAND} {scan} {group} {keep}"))?;
-                return Ok(());
+                format!("{DUPES_TRASH_COMMAND} {scan} {group} {keep}")
+            }
+            Self::TrashAllDuplicates { scan, pairs } => {
+                let mut command = format!("{DUPES_TRASH_ALL_COMMAND} {scan}");
+                for (group, keep) in pairs {
+                    let _ = write!(command, " {group}:{keep}");
+                }
+                command
             }
             Self::LoadDuplicateSongs { scan, group } => {
                 let result = conn

@@ -130,13 +130,19 @@ brani della libreria, in sola lettura. `mcat_dupes` mostra stato, avanzamento e
 gruppi trovati, `mcat_dupes_songs` elenca le copie di un gruppo e
 `mcat_dupes_trash SCAN GROUP KEEP` ricontrolla i file del gruppo, aggiorna
 playlist e coda, sposta le copie nel cestino del desktop e avvia una scansione
-incrementale. `mcat_dupes_cancel` richiede l'annullamento. Dopo lo spostamento,
+incrementale. `mcat_dupes_trash_all SCAN GROUP:KEEP ...` convalida tutte le
+coppie prima di spostare i file. Elabora i gruppi in sequenza, preserva i brani
+da tenere in ciascun gruppo e usa un solo avanzamento, resoconto e scansione
+incrementale per l'intero lotto. Il lettore MPD accetta righe di lunghezza
+dinamica e il comando non impone un limite al numero di coppie.
+`mcat_dupes_cancel` richiede l'annullamento tra un file e l'altro. Dopo lo spostamento,
 `mcat_dupes` riporta il conteggio delle copie spostate e i file saltati con la
 relativa causa. I risultati e gli indici dei gruppi restano in memoria fino
 alla ricerca successiva. I cambi di stato sono visibili ai client che indicano
 esplicitamente `mcat_dupes` in `idle`. Poiché la porta MPD
-non ha autenticazione, `mcat_dupes_trash` è accettato solo da client sulla stessa
-macchina (indirizzo loopback o uguale a quello locale della connessione); agli altri
+non ha autenticazione, `mcat_dupes_trash` e `mcat_dupes_trash_all` sono accettati
+solo da client sulla stessa macchina (indirizzo loopback o uguale a quello
+locale della connessione). Agli altri il daemon
 risponde `permission denied` e non compare in `commands`. Il daemon chiude inoltre
 la connessione davanti a una richiesta HTTP, per evitare che una pagina web nel
 browser dell'utente invii comandi MPD nel corpo di un POST.

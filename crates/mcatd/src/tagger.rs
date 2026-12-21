@@ -1442,9 +1442,13 @@ mod tests {
             command(&mut client, &format!("mcat_tag_undo {id}")).await,
             "ACK [56@0] {mcat_tag_undo} a tag change is already running\n"
         );
-        for trash in ["mcat_dupes_trash", "mcat_editions_trash"] {
+        for (trash, args) in [
+            ("mcat_dupes_trash", "1 0 0"),
+            ("mcat_dupes_trash_all", "1 0:0"),
+            ("mcat_editions_trash", "1 0 0"),
+        ] {
             assert_eq!(
-                command(&mut client, &format!("{trash} 1 0 0")).await,
+                command(&mut client, &format!("{trash} {args}")).await,
                 format!("ACK [56@0] {{{trash}}} a tag change is already running\n")
             );
         }
@@ -1566,7 +1570,7 @@ mod tests {
         let held = hold_transitions(&fixture.server).await;
         fixture
             .server
-            .start_trash(&["1".into(), "0".into(), "0".into()], |_| {
+            .start_trash_group(&["1".into(), "0".into(), "0".into()], |_| {
                 panic!("a loaded song must not reach the trash")
             })
             .unwrap();

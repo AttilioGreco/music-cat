@@ -88,6 +88,7 @@ const COMMANDS: &[(&str, usize, usize)] = &[
     ("mcat_dupes_scan", 0, 0),
     ("mcat_dupes_songs", 2, 2),
     ("mcat_dupes_trash", 3, 3),
+    ("mcat_dupes_trash_all", 2, MANY),
     ("mcat_editions", 0, 0),
     ("mcat_editions_cancel", 0, 0),
     ("mcat_editions_scan", 0, 0),
@@ -481,6 +482,7 @@ fn local_only(command: &str) -> bool {
         command,
         "config"
             | "mcat_dupes_trash"
+            | "mcat_dupes_trash_all"
             | "mcat_editions_trash"
             | "mcat_tag"
             | "mcat_tag_apply"
@@ -878,6 +880,7 @@ impl Server {
             "mcat_dupes_scan" => self.start_dupes()?,
             "mcat_dupes_songs" => self.list_dupe_songs(&args, out)?,
             "mcat_dupes_trash" => self.trash_dupes(&args)?,
+            "mcat_dupes_trash_all" => self.trash_all_dupes(&args)?,
             "mcat_editions" => self.list_editions(out),
             "mcat_editions_cancel" => self.cancel_editions(),
             "mcat_editions_scan" => self.start_editions()?,
@@ -1634,13 +1637,14 @@ mod tests {
             None,
         )?;
         let denied = "ACK [4@0] {mcat_dupes_trash} permission denied\n";
+        let denied_all = "ACK [4@0] {mcat_dupes_trash_all} permission denied\n";
         let mut remote = connect_as(&server, false);
         let mut local = connect(&server);
         for client in [&mut remote, &mut local] {
             client.read_line(&mut String::new()).await?;
         }
         remote
-            .write_all(b"commands\nconfig\nmcat_dupes_trash 1 0 0\nmcat_version\n")
+            .write_all(b"commands\nconfig\nmcat_dupes_trash 1 0 0\nmcat_dupes_trash_all 1 0:0\nmcat_version\n")
             .await?;
         let commands = read_response(&mut remote).await?;
         assert!(commands.contains("command: mcat_dupes\n"));
@@ -1652,6 +1656,7 @@ mod tests {
             "ACK [4@0] {config} permission denied\n"
         );
         assert_eq!(read_response(&mut remote).await?, denied);
+        assert_eq!(read_response(&mut remote).await?, denied_all);
         assert_eq!(
             read_response(&mut remote).await?,
             "ACK [4@0] {mcat_version} permission denied\n"
@@ -1660,11 +1665,16 @@ mod tests {
             .write_all(b"command_list_begin\nmcat_dupes_trash 1 0 0\ncommand_list_end\n")
             .await?;
         assert_eq!(read_response(&mut remote).await?, denied);
+        remote
+            .write_all(b"command_list_begin\nmcat_dupes_trash_all 1 0:0\ncommand_list_end\n")
+            .await?;
+        assert_eq!(read_response(&mut remote).await?, denied_all);
         local
             .write_all(b"commands\nconfig\nmcat_dupes_trash 1 0 0\nmcat_version\n")
             .await?;
         let commands = read_response(&mut local).await?;
         assert!(commands.contains("command: mcat_dupes_trash\n"));
+        assert!(commands.contains("command: mcat_dupes_trash_all\n"));
         assert!(commands.contains("command: config\n"));
         assert!(commands.contains("command: mcat_version\n"));
         assert_eq!(
@@ -1682,6 +1692,27 @@ mod tests {
         browser.read_line(&mut String::new()).await?;
         browser.write_all(b"POST / HTTP/1.1\nping\n").await?;
         assert_eq!(browser.read_line(&mut String::new()).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn trash_all_protocol_reads_thousands_of_pairs() -> anyhow::Result<()> {
+        use std::fmt::Write as _;
+
+        let fixture = super::dupes::tests::Fixture::new(&[("A/one.wav", 16), ("B/one.wav", 16)]);
+        let mut client = connect(&fixture.server);
+        client.read_line(&mut String::new()).await?;
+        let mut command = String::from("mcat_dupes_trash_all 1");
+        for group in 0..10_000 {
+            write!(command, " {group}:0")?;
+        }
+        command.push_str(" malformed\nping\n");
+        client.write_all(command.as_bytes()).await?;
+        assert_eq!(
+            read_response(&mut client).await?,
+            "ACK [2@0] {mcat_dupes_trash_all} expected duplicate group:keep pair\n"
+        );
+        assert_eq!(read_response(&mut client).await?, "OK\n");
         Ok(())
     }
 
@@ -1708,6 +1739,7 @@ mod tests {
             "find title \"HTTP/1\"",
             "GET",
             "mcat_dupes_trash 1 0 0",
+            "mcat_dupes_trash_all 1 0:0",
         ] {
             let (command, args) = split_command(line);
             assert!(!is_http_request(command, args), "{line}");
