@@ -1,4 +1,10 @@
-use std::{io::Write as _, path::Path, sync::Arc};
+use std::{
+    io::Write as _,
+    panic::{self, AssertUnwindSafe},
+    path::Path,
+    sync::Arc,
+    thread,
+};
 
 use mcat_core::{
     Library,
@@ -7,10 +13,11 @@ use mcat_core::{
 
 use super::{
     Error, Result, Server, number,
-    tagger::{optional_number, optional_text, text},
+    tagger::{Expected, list_change, optional_number, optional_text, text},
 };
 
 const NO_BATCH: Error = Error(50, "no such tag batch");
+const UNDO_RUNNING: Error = Error(56, "a tag batch undo is already running");
 const JOB_PAGE_SIZE: usize = 100;
 
 impl Server {
@@ -111,6 +118,7 @@ impl Server {
             });
             let _ = writeln!(out, "waiting: {}", u8::from(wait.is_some()));
             optional_number(out, "wait_seconds", wait);
+            let undo = self.tag_queue.undo_progress();
             for batch in batches {
                 let _ = write!(
                     out,
@@ -125,6 +133,10 @@ impl Server {
                     batch.failed,
                     batch.skipped,
                 );
+                text(out, "label", &batch.label);
+                if let Some((_, remaining)) = undo.filter(|&(id, _)| id == batch.id) {
+                    let _ = writeln!(out, "undo_remaining: {remaining}");
+                }
                 if let Some(album) = batch.current_album {
                     text(out, "current_directory", &album.directory);
                     text(out, "current_artist", &album.artist);
@@ -134,6 +146,9 @@ impl Server {
             return Ok(());
         }
 
+        if let [batch] = args {
+            return self.list_batch_changes(number(batch)?, out);
+        }
         let [batch, status, ..] = args else {
             return Err(Error::arg("expected batch, status and optional offset"));
         };
@@ -158,6 +173,93 @@ impl Server {
             optional_number(out, "operation", job.operation_id);
         }
         Ok(())
+    }
+
+    // The changes of a batch, for previewing its undo and reading the outcome of one.
+    // A batch can hold hundreds of changes: read them on another connection, so playback
+    // never waits for the state lock meanwhile.
+    fn list_batch_changes(&self, batch: i64, out: &mut Vec<u8>) -> Result<()> {
+        let active = self.state.lock().unwrap().tag_change;
+        let library = Library::open(&self.db_path, &self.music_dir)?;
+        library.tag_batch_summary(batch)?.ok_or(NO_BATCH)?;
+        for id in library.tag_batch_operations(batch)? {
+            let change = library.retag_change(id)?.ok_or(NO_BATCH)?;
+            list_change(&change, active, out);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn undo_tag_batch(
+        self: &Arc<Self>,
+        batch: &str,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let source = number(batch)?;
+        if !self.tag_queue.begin_undo() {
+            return Err(UNDO_RUNNING);
+        }
+        let created = self
+            .write_tag_queue(move |library| library.create_undo_batch(source))
+            .await
+            .and_then(|created| created.map_err(undo_batch_error));
+        let (batch, operations) = created.inspect_err(|_| self.tag_queue.end_undo())?;
+        let queued = operations.len();
+        self.tag_queue.set_undo(batch, queued);
+        let server = Arc::clone(self);
+        let spawned = thread::Builder::new()
+            .name("tag-undo".into())
+            .spawn(move || server.run_undo_batch(batch, &operations));
+        if spawned.is_err() {
+            self.tag_queue.end_undo();
+            return Err(Error(52, "tag batch undo failed to start"));
+        }
+        self.tag_jobs_changed();
+        let _ = write!(out, "batch: {batch}\noperations: {queued}\n");
+        Ok(())
+    }
+
+    fn run_undo_batch(self: &Arc<Self>, batch: i64, operations: &[i64]) {
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            self.undo_operations(batch, operations);
+        }));
+        if result.is_err() {
+            tracing::error!(batch, "Tag batch undo panicked");
+        }
+        self.tag_queue.end_undo();
+        self.tag_jobs_changed();
+    }
+
+    // Each operation takes the same admission as `mcat_tag_undo`, one at a time, so playback
+    // and scans get their turn in between. A restart drops the operations not yet started;
+    // running the command again undoes them, because finished ones have nothing left to undo.
+    fn undo_operations(self: &Arc<Self>, batch: i64, operations: &[i64]) {
+        let queue = &self.tag_queue;
+        for &operation in operations {
+            loop {
+                let revision = queue.revision();
+                if queue.shutting_down() {
+                    return;
+                }
+                match self.admit_tag_change(|library| {
+                    library
+                        .undo_batch_operation(operation, batch)?
+                        .ok_or(Error(50, "nothing to undo"))
+                }) {
+                    Ok(id) => {
+                        self.run_tag_change(id, &Expected::new());
+                        break;
+                    }
+                    Err(Error(50, "nothing to undo")) => break,
+                    Err(Error(56, _)) => queue.wait(revision),
+                    Err(error) => {
+                        tracing::error!(batch, operation, ?error, "Tag batch undo stopped");
+                        return;
+                    }
+                }
+            }
+            queue.undo_step();
+            let _ = self.tag_events.send(());
+        }
     }
 
     pub(super) async fn stop_tag_jobs(self: &Arc<Self>, batch: &str) -> Result<()> {
@@ -195,6 +297,19 @@ impl Server {
     fn tag_jobs_changed(&self) {
         let _ = self.tag_events.send(());
         self.tag_queue.wake();
+    }
+}
+
+fn undo_batch_error(error: mcat_core::Error) -> Error {
+    match error {
+        mcat_core::Error::TagQueue(reason) if reason.ends_with("is active") => {
+            Error(50, "tag batch is active: stop it first")
+        }
+        mcat_core::Error::TagQueue(_) => NO_BATCH,
+        mcat_core::Error::Retag(reason) if reason == "nothing to undo" => {
+            Error(50, "nothing to undo")
+        }
+        error => error.into(),
     }
 }
 

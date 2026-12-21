@@ -112,6 +112,7 @@ const COMMANDS: &[(&str, usize, usize)] = &[
     ("mcat_tag_search", 1, 9),
     ("mcat_tag_tracks", 2, 2),
     ("mcat_tag_undo", 1, 1),
+    ("mcat_tag_undo_batch", 1, 1),
     ("mcat_version", 0, 0),
     ("move", 2, 2),
     ("moveid", 2, 2),
@@ -512,6 +513,7 @@ fn local_only(command: &str) -> bool {
             | "mcat_tag_search"
             | "mcat_tag_tracks"
             | "mcat_tag_undo"
+            | "mcat_tag_undo_batch"
             | "mcat_version"
     )
 }
@@ -921,6 +923,7 @@ impl Server {
             "mcat_tag_search" => self.start_tag_search(&args, out)?,
             "mcat_tag_tracks" => self.list_tag_tracks(&args, out)?,
             "mcat_tag_undo" => self.undo_tag_change(&args[0], out)?,
+            "mcat_tag_undo_batch" => self.undo_tag_batch(&args[0], out).await?,
             "mcat_version" => self.write_version(out),
             "albumart" | "readpicture" => {
                 self.artwork(command, &args, *binary_limit, out).await?;

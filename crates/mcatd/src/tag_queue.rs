@@ -118,6 +118,12 @@ struct Control {
     searching: bool,
     active: Option<(i64, Arc<AtomicBool>)>,
     service_wait_until: Option<Instant>,
+    undo: Option<Undo>,
+}
+
+struct Undo {
+    batch: i64,
+    remaining: usize,
 }
 
 impl Queue {
@@ -137,14 +143,15 @@ impl Queue {
 
     fn signal(&self, control: &mut Control) {
         control.revision = control.revision.wrapping_add(1);
-        self.changed.notify_one();
+        // The worker and a batch undo wait on the same condition.
+        self.changed.notify_all();
     }
 
-    fn revision(&self) -> u64 {
+    pub(super) fn revision(&self) -> u64 {
         self.control.lock().unwrap().revision
     }
 
-    fn wait(&self, revision: u64) {
+    pub(super) fn wait(&self, revision: u64) {
         drop(
             self.changed
                 .wait_while(self.control.lock().unwrap(), |control| {
@@ -177,10 +184,60 @@ impl Queue {
 
     fn accepts_claims(&self) -> bool {
         let control = self.control.lock().unwrap();
-        !control.shutdown && !control.searching && control.stops_pending == 0
+        !control.shutdown
+            && !control.searching
+            && control.stops_pending == 0
+            && control.undo.is_none()
     }
 
-    fn shutting_down(&self) -> bool {
+    // No new job is claimed until the undo ends.
+    pub(super) fn begin_undo(&self) -> bool {
+        let mut control = self.control.lock().unwrap();
+        if control.undo.is_some() {
+            return false;
+        }
+        control.undo = Some(Undo {
+            batch: 0,
+            remaining: 0,
+        });
+        self.signal(&mut control);
+        true
+    }
+
+    // The undo writes into albums the worker may be fixing, so a running job is cancelled
+    // (requeued unless it already holds a write). Only once the undo is accepted: a refused
+    // request must not cost the job its search.
+    pub(super) fn set_undo(&self, batch: i64, remaining: usize) {
+        let mut control = self.control.lock().unwrap();
+        control.undo = Some(Undo { batch, remaining });
+        if let Some((_, cancel)) = &control.active {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.signal(&mut control);
+    }
+
+    pub(super) fn undo_step(&self) {
+        if let Some(undo) = &mut self.control.lock().unwrap().undo {
+            undo.remaining = undo.remaining.saturating_sub(1);
+        }
+    }
+
+    pub(super) fn end_undo(&self) {
+        let mut control = self.control.lock().unwrap();
+        control.undo = None;
+        self.signal(&mut control);
+    }
+
+    /// The batch being undone and how many of its operations are left.
+    pub(super) fn undo_progress(&self) -> Option<(i64, usize)> {
+        let control = self.control.lock().unwrap();
+        control
+            .undo
+            .as_ref()
+            .map(|undo| (undo.batch, undo.remaining))
+    }
+
+    pub(super) fn shutting_down(&self) -> bool {
         self.control.lock().unwrap().shutdown
     }
 }
@@ -332,7 +389,7 @@ impl Server {
             let stop_pending = {
                 let mut control = queue.control.lock().unwrap();
                 control.active = Some((job.batch_id, Arc::clone(&cancel)));
-                control.stops_pending > 0 || control.shutdown
+                control.stops_pending > 0 || control.shutdown || control.undo.is_some()
             };
             // A stop that finished before the job was published could not cancel it.
             let stopped = stop_pending

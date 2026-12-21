@@ -537,18 +537,25 @@ impl Server {
         expected: Expected,
         create: impl FnOnce(&mut Library) -> Result<i64>,
     ) -> Result<()> {
-        let id = self.with_tag_mutation(|state| {
+        let id = self.admit_tag_change(create)?;
+        let _ = writeln!(out, "change: {id}");
+        let server = Arc::clone(self);
+        tokio::task::spawn_blocking(move || server.run_tag_change(id, &expected));
+        Ok(())
+    }
+
+    pub(super) fn admit_tag_change(
+        &self,
+        create: impl FnOnce(&mut Library) -> Result<i64>,
+    ) -> Result<i64> {
+        self.with_tag_mutation(|state| {
             if state.tag_recovery_pending {
                 return Err(CHANGE_BUSY);
             }
             let id = create(&mut state.library)?;
             self.reserve_tag_change(state, id);
             Ok(id)
-        })??;
-        let _ = writeln!(out, "change: {id}");
-        let server = Arc::clone(self);
-        tokio::task::spawn_blocking(move || server.run_tag_change(id, &expected));
-        Ok(())
+        })?
     }
 
     pub(super) fn with_tag_mutation<T>(
@@ -579,7 +586,7 @@ impl Server {
         let _ = self.tag_events.send(());
     }
 
-    fn run_tag_change(self: &Arc<Self>, id: i64, expected: &Expected) {
+    pub(super) fn run_tag_change(self: &Arc<Self>, id: i64, expected: &Expected) {
         match panic::catch_unwind(AssertUnwindSafe(|| self.write_tag_change(id, expected))) {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
@@ -766,7 +773,7 @@ fn year_value(values: &Values) -> Option<String> {
     }
 }
 
-fn list_change(change: &RetagChange, active: Option<i64>, out: &mut Vec<u8>) {
+pub(super) fn list_change(change: &RetagChange, active: Option<i64>, out: &mut Vec<u8>) {
     // The journal can finish before the scan has published the new tags.
     let running = active == Some(change.id);
     let _ = writeln!(out, "change: {}\ncreated: {}", change.id, change.created_at);

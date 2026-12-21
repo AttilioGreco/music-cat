@@ -413,7 +413,7 @@ pub struct RetagFile {
 
 const MISSING_AFTER_INTERRUPTION: &str = "missing after interruption";
 pub(crate) const INTERRUPTED: &str = "interrupted";
-const RETAG_UNDOABLE: &str =
+pub(crate) const RETAG_UNDOABLE: &str =
     "o.status = 'done' AND f.hash_after IS NOT NULL AND f.original_tags IS NOT NULL
      AND (f.status = 'written'
           OR (f.status = 'conflict' AND f.reason = 'missing after interruption'))
@@ -698,6 +698,14 @@ impl Library {
     }
 
     pub fn undo_retag(&mut self, operation: i64) -> LibraryResult<i64> {
+        self.undo_retag_in(operation, None)
+    }
+
+    pub(crate) fn undo_retag_in(
+        &mut self,
+        operation: i64,
+        batch: Option<i64>,
+    ) -> LibraryResult<i64> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -710,10 +718,10 @@ impl Library {
             return Err(Error::Retag("cannot undo a running operation".into()));
         }
         tx.execute(
-            "INSERT INTO retag_operations (created_at, status, release_mbid, label, undo_of)
-             SELECT unixepoch(), 'running', release_mbid, label, id
+            "INSERT INTO retag_operations (created_at, status, release_mbid, label, undo_of, batch_id)
+             SELECT unixepoch(), 'running', release_mbid, label, id, ?2
              FROM retag_operations WHERE id = ?1",
-            [operation],
+            params![operation, batch],
         )?;
         let undo = tx.last_insert_rowid();
         let files = {

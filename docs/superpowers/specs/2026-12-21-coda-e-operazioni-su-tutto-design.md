@@ -144,13 +144,34 @@ l'immagine c'è ma ha un nome che non riconosciamo; nelle altre manca.
   Usa l'annullamento della fase 6 per ciascuna, quindi i file modificati dopo restano e
   vengono segnalati.
 - Gli annullamenti formano un nuovo lotto, visibile nella stessa pagina.
+- Un lotto `active` non si annulla: il lavoratore potrebbe scrivere al suo interno, quindi va
+  prima fermato. Un lotto fermato o finito sì.
+- Il nuovo lotto nasce `done`, con l'etichetta "Undo of batch N" e senza lavori. Le sue operazioni
+  si possono annullare a loro volta, con lo stesso comando. Le operazioni senza più nulla da
+  annullare si saltano, quindi ripetere il comando non crea lavoro vuoto. Se non resta nulla,
+  risposta `nothing to undo`.
+- Il comando risponde subito con `batch` e `operations`. Un thread del daemon annulla le
+  operazioni una alla volta, con la stessa ammissione, lo stesso giornale, la stessa scrittura e la
+  stessa riscansione di `mcat_tag_undo`. Tra un'operazione e l'altra aspetta, senza ritentare a
+  vuoto, se un'altra modifica dei tag, una scansione o un cestino tiene l'ammissione.
+- Il lavoratore della coda non riceve nuovi lavori finché l'annullamento non finisce, e il lavoro
+  in corso che non ha ancora scritto viene rimesso in coda. Non si trattiene l'ammissione per
+  tutto l'annullamento, così la riproduzione e le scansioni passano tra un'operazione e l'altra.
+- Un solo annullamento di lotto alla volta.
+- Se il daemon si riavvia a metà, il giornale ripara la scrittura in corso come sempre. Le
+  operazioni non ancora iniziate non riprendono da sole, per non scrivere sui file dopo un riavvio
+  che l'utente non ha visto. Si ripete `mcat tag --undo-batch N`: le operazioni già annullate non
+  hanno più nulla da annullare e restano solo le altre. L'elenco delle operazioni da fare vive in
+  memoria: non serve una migrazione.
 
 ### Comandi
 - `mcat_tag_queue <directory> <artist> <album> [...]`: crea un lotto con questi album.
   `mcat_tag_queue_all` mette in coda tutti gli album della libreria,
   `mcat_tag_queue_folders <directory> [...]` quelli dentro le cartelle.
 - `mcat_tag_jobs [batch]`: stato dei lotti, contatori per stato, album in corso, elenco `review` e `failed`.
-- `mcat_tag_jobs_stop`, `mcat_tag_jobs_resume`, `mcat_tag_jobs_retry <job>`.
+  Durante l'annullamento di un lotto, il lotto dell'annullamento mostra `undo_remaining`.
+  `mcat_tag_jobs <batch>` elenca invece le modifiche del lotto, come `mcat_tag_changes`.
+- `mcat_tag_jobs_stop`, `mcat_tag_jobs_resume`, `mcat_tag_jobs_retry <job>`, `mcat_tag_undo_batch <batch>`.
 
 ### GUI
 - Pagina Albums: una casella su ogni copertina, più "Select all" e "Fix tags of selected"

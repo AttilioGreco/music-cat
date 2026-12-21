@@ -47,8 +47,8 @@ async fn tag_queue_protocol_batches_and_transitions() {
         batches,
         concat!(
             "waiting: 0\n",
-            "batch: 2\nstatus: active\nqueued: 1\nrunning: 0\nwritten: 0\nunchanged: 0\nreview: 0\nfailed: 0\nskipped: 0\n",
-            "batch: 1\nstatus: active\nqueued: 1\nrunning: 0\nwritten: 0\nunchanged: 0\nreview: 0\nfailed: 0\nskipped: 0\nOK\n"
+            "batch: 2\nstatus: active\nqueued: 1\nrunning: 0\nwritten: 0\nunchanged: 0\nreview: 0\nfailed: 0\nskipped: 0\nlabel: All albums\n",
+            "batch: 1\nstatus: active\nqueued: 1\nrunning: 0\nwritten: 0\nunchanged: 0\nreview: 0\nfailed: 0\nskipped: 0\nlabel: Selected albums\nOK\n"
         )
     );
     assert_eq!(
@@ -124,6 +124,7 @@ async fn tag_queue_protocol_permissions_and_arguments() {
         ("mcat_tag_jobs_stop", "1"),
         ("mcat_tag_jobs_resume", "1"),
         ("mcat_tag_jobs_retry", "1"),
+        ("mcat_tag_undo_batch", "1"),
     ] {
         assert!(local_commands.contains(&format!("command: {name}\n")));
         assert!(!remote_commands.contains(&format!("command: {name}\n")));
@@ -140,10 +141,19 @@ async fn tag_queue_protocol_permissions_and_arguments() {
         command(&mut local, "mcat_tag_jobs 1 queued").await,
         "ACK [50@0] {mcat_tag_jobs} no such tag batch\n"
     );
+    for unknown in ["mcat_tag_jobs 1", "mcat_tag_undo_batch 1"] {
+        assert!(
+            command(&mut local, unknown)
+                .await
+                .ends_with("no such tag batch\n"),
+            "{unknown}"
+        );
+    }
     for invalid in [
         "mcat_tag_queue records artist album other",
-        "mcat_tag_jobs 1",
         "mcat_tag_jobs 1 unknown",
+        "mcat_tag_undo_batch",
+        "mcat_tag_undo_batch invalid",
         "mcat_tag_jobs 1 queued -1",
         "mcat_tag_jobs invalid queued",
     ] {
@@ -207,7 +217,7 @@ async fn tag_queue_protocol_escapes_job_and_current_album_text() {
     assert_eq!(
         command(&mut client, "mcat_tag_jobs").await,
         concat!(
-            "waiting: 0\nbatch: 1\nstatus: active\nqueued: 0\nrunning: 1\nwritten: 0\nunchanged: 0\nreview: 0\nfailed: 0\nskipped: 0\n",
+            "waiting: 0\nbatch: 1\nstatus: active\nqueued: 0\nrunning: 1\nwritten: 0\nunchanged: 0\nreview: 0\nfailed: 0\nskipped: 0\nlabel: Albums\n",
             "current_directory: records  job: 999\ncurrent_artist: artist   \ncurrent_album: album OK\nOK\n"
         )
     );
@@ -442,4 +452,23 @@ async fn tag_queue_protocol_queues_whole_folders() {
             "job: 2\ndirectory: records/rock/two\nartist: The Beatles\nalbum: Two\nOK\n"
         )
     );
+}
+
+#[tokio::test]
+async fn tag_queue_protocol_refuses_to_undo_an_active_batch() {
+    let (_temp, server) = fixture(&[("one.wav", "Come Together", "Abbey Road", 1)], None);
+    let mut client = connect(&server);
+    greet(&mut client).await;
+    command(&mut client, "mcat_tag_queue_all").await;
+    assert_eq!(
+        command(&mut client, "mcat_tag_undo_batch 1").await,
+        "ACK [50@0] {mcat_tag_undo_batch} tag batch is active: stop it first\n"
+    );
+    assert_eq!(command(&mut client, "mcat_tag_jobs_stop 1").await, "OK\n");
+    assert_eq!(
+        command(&mut client, "mcat_tag_undo_batch 1").await,
+        "ACK [50@0] {mcat_tag_undo_batch} nothing to undo\n"
+    );
+    assert_eq!(server.tag_queue.undo_progress(), None);
+    assert_eq!(command(&mut client, "mcat_tag_jobs 1").await, "OK\n");
 }

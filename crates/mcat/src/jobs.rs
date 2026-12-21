@@ -82,6 +82,19 @@ fn print_batches(out: &mut impl Write, lines: &[String]) -> Result<()> {
         writeln!(out, "No tag batches yet.")?;
     }
     for batch in batches {
+        // An undo batch has no albums of its own: its counts would all read zero.
+        if let Some(source) = value(batch, "label").strip_prefix("Undo of batch ") {
+            write!(
+                out,
+                "Batch {}: undo of batch {source}",
+                value(batch, "batch")
+            )?;
+            match value(batch, "undo_remaining") {
+                "" => writeln!(out)?,
+                left => writeln!(out, ", {left} changes left")?,
+            }
+            continue;
+        }
         writeln!(
             out,
             "Batch {} ({}): {} queued, {} running, {} written, {} unchanged, {} to review, {} failed, {} skipped",
@@ -236,7 +249,7 @@ mod tests {
                 "waiting: 1\nwait_seconds: 125\n",
                 "batch: 2\nstatus: active\nqueued: 590\nrunning: 1\nwritten: 5\nunchanged: 2\nreview: 1\nfailed: 1\nskipped: 0\n",
                 "current_directory: x\ncurrent_artist: AC\\DC \"Live\"\ncurrent_album: Back\tin Black\n",
-                "batch: 1\nstatus: done\nqueued: 0\nrunning: 0\nwritten: 9\nunchanged: 0\nreview: 0\nfailed: 0\nskipped: 1\n",
+                "batch: 1\nstatus: done\nqueued: 0\nrunning: 0\nwritten: 9\nunchanged: 0\nreview: 0\nfailed: 0\nskipped: 1\nlabel: All albums\n",
             )
             .into()
         });
@@ -253,6 +266,14 @@ mod tests {
         );
         let (_, out, _) = run_jobs(&[], |_| "waiting: 0\n".into());
         assert_eq!(out, "No tag batches yet.\n");
+        let undo = "status: done\nqueued: 0\nrunning: 0\nwritten: 0\nunchanged: 0\nreview: 0\nfailed: 0\nskipped: 0\nlabel: Undo of batch 1\n";
+        let (_, out, _) = run_jobs(&[], |_| {
+            format!("waiting: 0\nbatch: 4\n{undo}undo_remaining: 3\nbatch: 3\n{undo}")
+        });
+        assert_eq!(
+            out,
+            "Batch 4: undo of batch 1, 3 changes left\nBatch 3: undo of batch 1\n"
+        );
     }
 
     #[test]

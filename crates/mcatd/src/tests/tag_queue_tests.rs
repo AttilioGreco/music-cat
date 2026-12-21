@@ -599,6 +599,49 @@ async fn tag_queue_stops_during_search_and_resumes() {
 }
 
 #[tokio::test]
+async fn tag_queue_claims_nothing_while_a_batch_undo_runs() {
+    let stub = Stub::with_bodies(good_replies().into());
+    let (_temp, server) = album(&stub);
+    assert!(server.tag_queue.begin_undo());
+    assert!(!server.tag_queue.begin_undo());
+    let batch = enqueue(&server);
+    let _worker = server
+        .spawn_tag_worker(Duration::from_secs(60), Duration::from_millis(5))
+        .unwrap();
+    sleep(Duration::from_millis(200)).await;
+    let summary = server
+        .state
+        .lock()
+        .unwrap()
+        .library
+        .tag_batch_summary(batch)
+        .unwrap()
+        .unwrap();
+    assert_eq!((summary.queued, summary.running), (1, 0));
+    server.tag_queue.end_undo();
+    job(&server, batch, TagJobStatus::Written).await;
+}
+
+#[tokio::test]
+async fn tag_queue_refused_batch_undo_leaves_the_running_job_alone() {
+    let (stub, release_response) = Stub::with_first_response_held(good_replies().into());
+    let (_temp, server) = album(&stub);
+    let batch = enqueue(&server);
+    let _worker = server.start_tag_worker().unwrap();
+    stub.request();
+    for refused in ["99", &batch.to_string()] {
+        assert!(
+            server
+                .undo_tag_batch(refused, &mut Vec::new())
+                .await
+                .is_err()
+        );
+    }
+    release_response.send(()).unwrap();
+    job(&server, batch, TagJobStatus::Written).await;
+}
+
+#[tokio::test]
 async fn tag_queue_shutdown_requeues_a_search_without_waiting_for_transport() {
     let (stub, release_response) = Stub::with_first_response_held(vec![hits(&[RELEASE_ID])]);
     let (_temp, server) = album(&stub);
@@ -849,4 +892,269 @@ async fn tag_queue_reviews_if_a_song_is_unreadable() {
     );
     assert_eq!(reviewed.operation_id, None);
     assert_eq!(fs::read(other).unwrap(), before);
+}
+
+fn two_albums() -> (tempfile::TempDir, Arc<Server>) {
+    fixture(
+        &[
+            ("a.mp3", "Song A", "First", 1),
+            ("b.mp3", "Song B", "Second", 1),
+        ],
+        None,
+    )
+}
+
+// Writes the tags of every album through the journal, as the worker would.
+fn written_batch(server: &Server) -> (i64, Vec<i64>) {
+    let mut state = server.state.lock().unwrap();
+    let library = &mut state.library;
+    let albums = library.tag_albums().unwrap();
+    let (batch, _) = library
+        .create_tag_batch("Albums", &albums)
+        .unwrap()
+        .unwrap();
+    let mut operations = Vec::new();
+    for _ in &albums {
+        let job = library.claim_tag_job().unwrap().unwrap();
+        let edits: Vec<_> = library
+            .tag_album_tracks(&job.album)
+            .unwrap()
+            .into_iter()
+            .map(|track| (track.path, [(Field::Title, vec!["Fixed".into()])].into()))
+            .collect();
+        let operation = library
+            .create_tag_job_retag(job.id, "", "Fix", &edits)
+            .unwrap();
+        for (path, _) in &edits {
+            let staged = library.stage_retag(operation, path, None).unwrap().unwrap();
+            library.commit_retag(staged).unwrap();
+        }
+        library.finish_retag(operation).unwrap();
+        library
+            .finish_tag_job(job.id, TagJobStatus::Written, None, Some(operation))
+            .unwrap();
+        operations.push(operation);
+    }
+    (batch, operations)
+}
+
+// Undo puts the tags back, not the bytes: the container can end up with other padding.
+fn read_all(server: &Server) -> Vec<retag::Values> {
+    ["a.mp3", "b.mp3"]
+        .map(|name| retag::read_values(&server.music_dir.join("records").join(name)).unwrap())
+        .into()
+}
+
+async fn undo_finished(client: &mut Client) -> String {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let jobs = command(client, "mcat_tag_jobs").await;
+            if !jobs.contains("undo_remaining") {
+                return jobs;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+fn title(server: &Server, name: &str) -> Option<String> {
+    let path = server.music_dir.join("records").join(name);
+    retag::read_values(&path).unwrap()[&Field::Title]
+        .first()
+        .cloned()
+}
+
+#[tokio::test]
+async fn tag_queue_undo_batch_restores_files_and_can_be_undone() {
+    let (_temp, server) = two_albums();
+    let _worker = server.start_tag_worker().unwrap();
+    let original = read_all(&server);
+    let (batch, operations) = written_batch(&server);
+    let written = read_all(&server);
+    assert_ne!(written, original);
+    let mut client = connect(&server);
+    greet(&mut client).await;
+
+    assert_eq!(
+        command(&mut client, &format!("mcat_tag_undo_batch {batch}")).await,
+        "batch: 2\noperations: 2\nOK\n"
+    );
+    let jobs = undo_finished(&mut client).await;
+    assert!(
+        jobs.contains("batch: 2\nstatus: done\nqueued: 0\nrunning: 0\nwritten: 0"),
+        "{jobs}"
+    );
+    assert_eq!(read_all(&server), original);
+    let listing = command(&mut client, "mcat_tag_jobs 2").await;
+    let undo_of: Vec<_> = listing
+        .lines()
+        .filter(|line| line.starts_with("undo_of: "))
+        .collect();
+    assert_eq!(
+        undo_of,
+        [
+            format!("undo_of: {}", operations[0]),
+            format!("undo_of: {}", operations[1])
+        ]
+    );
+    assert_eq!(listing.matches("written: 1\n").count(), 2, "{listing}");
+    assert_eq!(title(&server, "a.mp3").as_deref(), Some("Song A"));
+
+    assert_eq!(
+        command(&mut client, &format!("mcat_tag_undo_batch {batch}")).await,
+        "ACK [50@0] {mcat_tag_undo_batch} nothing to undo\n"
+    );
+    assert_eq!(
+        command(&mut client, "mcat_tag_undo_batch 2").await,
+        "batch: 3\noperations: 2\nOK\n"
+    );
+    undo_finished(&mut client).await;
+    assert_eq!(read_all(&server), written);
+    assert_eq!(
+        command(&mut client, "mcat_tag_undo_batch 2").await,
+        "ACK [50@0] {mcat_tag_undo_batch} nothing to undo\n"
+    );
+}
+
+#[tokio::test]
+async fn tag_queue_undo_batch_keeps_and_reports_files_changed_later() {
+    let (_temp, server) = two_albums();
+    let (batch, _) = written_batch(&server);
+    let later = server.music_dir.join("records/b.mp3");
+    edit_mp3(&later, |tag| tag.set_title("Edited later".into()));
+    let kept = fs::read(&later).unwrap();
+    let mut client = connect(&server);
+    greet(&mut client).await;
+
+    command(&mut client, &format!("mcat_tag_undo_batch {batch}")).await;
+    undo_finished(&mut client).await;
+    assert_eq!(fs::read(&later).unwrap(), kept);
+    assert_eq!(title(&server, "a.mp3").as_deref(), Some("Song A"));
+    let listing = command(&mut client, "mcat_tag_jobs 2").await;
+    assert_eq!(
+        listing
+            .matches("written: 1\nskipped: 0\nconflict: 0\n")
+            .count(),
+        1,
+        "{listing}"
+    );
+    assert_eq!(
+        listing
+            .matches("written: 0\nskipped: 0\nconflict: 1\n")
+            .count(),
+        1,
+        "{listing}"
+    );
+    let skipped = listing
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("change: "))
+        .unwrap();
+    let detail = command(&mut client, &format!("mcat_tag_changes {skipped}")).await;
+    assert!(detail.contains("file: records/"), "{detail}");
+    assert!(detail.contains("status: conflict\nreason:"), "{detail}");
+}
+
+#[tokio::test]
+async fn tag_queue_undo_batch_waits_for_admission() {
+    let (_temp, server) = two_albums();
+    let _worker = server.start_tag_worker().unwrap();
+    let original = read_all(&server);
+    let (batch, _) = written_batch(&server);
+    let mut client = connect(&server);
+    greet(&mut client).await;
+
+    server.state.lock().unwrap().scanning = true;
+    assert_eq!(
+        command(&mut client, &format!("mcat_tag_undo_batch {batch}")).await,
+        "batch: 2\noperations: 2\nOK\n"
+    );
+    assert_eq!(
+        command(&mut client, "mcat_tag_undo_batch 1").await,
+        "ACK [56@0] {mcat_tag_undo_batch} a tag batch undo is already running\n"
+    );
+    // The worker must leave the albums alone until the undo is over.
+    {
+        let mut state = server.state.lock().unwrap();
+        let albums = state.library.tag_albums().unwrap();
+        state.library.create_tag_batch("Later", &albums).unwrap();
+    }
+    server.tag_queue.wake();
+    sleep(Duration::from_millis(100)).await;
+    let jobs = command(&mut client, "mcat_tag_jobs").await;
+    assert!(
+        jobs.contains("label: Undo of batch 1\nundo_remaining: 2\n"),
+        "{jobs}"
+    );
+    assert!(
+        jobs.contains("batch: 3\nstatus: active\nqueued: 2\nrunning: 0\n"),
+        "{jobs}"
+    );
+    assert_ne!(read_all(&server), original);
+
+    server.state.lock().unwrap().scanning = false;
+    server.tag_queue.wake();
+    undo_finished(&mut client).await;
+    assert_eq!(read_all(&server), original);
+}
+
+#[tokio::test]
+async fn tag_queue_undo_batch_resumes_by_running_again_after_a_restart() {
+    let (_temp, server) = two_albums();
+    let original = read_all(&server);
+    let (batch, _) = written_batch(&server);
+    let worker = server.start_tag_worker().unwrap();
+    let mut client = connect(&server);
+    greet(&mut client).await;
+
+    let held = hold_transitions(&server).await;
+    command(&mut client, &format!("mcat_tag_undo_batch {batch}")).await;
+    timeout(Duration::from_secs(3), async {
+        while !command(&mut client, "mcat_tag_jobs 2")
+            .await
+            .contains("state: running")
+        {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(worker);
+    held.send(()).unwrap();
+    timeout(Duration::from_secs(5), async {
+        while server.tag_queue.undo_progress().is_some() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (db, music) = (server.db_path.clone(), server.music_dir.clone());
+    drop(client);
+    drop(server);
+
+    // The first operation finished and the second never started.
+    let server = fixture_server(Library::open(&db, &music).unwrap(), db, music, None);
+    let partial = read_all(&server);
+    assert_ne!(partial, original);
+    assert_ne!(partial[0], original[0]);
+    assert_eq!(partial[1], original[1]);
+    assert!(
+        !server
+            .state
+            .lock()
+            .unwrap()
+            .library
+            .has_running_retags()
+            .unwrap()
+    );
+    let mut client = connect(&server);
+    greet(&mut client).await;
+    assert_eq!(
+        command(&mut client, &format!("mcat_tag_undo_batch {batch}")).await,
+        "batch: 3\noperations: 1\nOK\n"
+    );
+    undo_finished(&mut client).await;
+    assert_eq!(read_all(&server), original);
 }

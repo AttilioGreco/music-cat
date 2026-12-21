@@ -211,7 +211,7 @@ I comandi MPD della coda sono riservati ai client locali e usano
   alcun lavoro, il daemon risponde con un `ACK`.
 - `mcat_tag_jobs` restituisce `waiting` (0 o 1) e, durante la pausa per il
   servizio di ricerca, `wait_seconds` arrotondato per eccesso. Seguono i lotti
-  dal più recente, con `batch`, `status` e il conteggio per ciascuno stato
+  dal più recente, con `batch`, `status`, `label` e il conteggio per ciascuno stato
   dei lavori. Se un album è in esecuzione, il lotto include
   `current_directory`, `current_artist` e `current_album`.
 - `mcat_tag_jobs <batch> <status> [offset]` restituisce fino a 100 lavori
@@ -221,6 +221,36 @@ I comandi MPD della coda sono riservati ai client locali e usano
 - `mcat_tag_jobs_stop <batch>` ferma il lotto, `mcat_tag_jobs_resume <batch>`
   lo riattiva e `mcat_tag_jobs_retry <job>` rimette in coda un lavoro
   `review` o `failed`. In caso di successo rispondono con `OK`.
+- `mcat_tag_jobs <batch>` elenca le modifiche del lotto, dalla più recente,
+  con gli stessi campi di `mcat_tag_changes <id>` senza i file. Serve a
+  vedere quanti album e file si possono ancora annullare e l'esito di un
+  annullamento.
+- `mcat_tag_undo_batch <batch>` annulla il lotto, tranne se è `active`
+  (`ACK 50`: va prima fermato). Risponde subito con `batch`, il nuovo lotto
+  `done` con etichetta "Undo of batch N" e senza lavori, e `operations`, il
+  numero di operazioni da annullare. Se nessuna ha più nulla da annullare
+  risponde `nothing to undo`. Un solo annullamento di lotto alla volta
+  (`ACK 56`).
+
+### Annullare un lotto
+
+Un thread dedicato annulla le operazioni dalla più recente. Ognuna passa
+dalla stessa ammissione di `mcat_tag_undo` (dupes, edizioni, stato), crea
+l'operazione di annullamento collegata al nuovo lotto, scrive e riscansiona
+con `run_tag_change`, poi rilascia l'ammissione. Se l'ammissione è occupata
+da un'altra modifica, una scansione o un cestino, il thread aspetta su
+`Queue::wait` e si sveglia quando uno di loro finisce, senza polling. Il
+lavoratore della coda non prende nuovi lavori finché l'annullamento è in
+corso e il lavoro che sta cercando viene rimesso in coda. I file cambiati
+dopo la scrittura restano come sono: l'operazione di annullamento li
+registra come `conflict`. L'esito per file è in `mcat_tag_changes <id>`
+di ciascuna operazione.
+
+L'avanzamento è `undo_remaining` nel lotto dell'annullamento in
+`mcat_tag_jobs`, con un evento `mcat_tag` a ogni operazione. Lo stato vive in
+memoria. Se il daemon si chiude, il giornale ripara l'operazione in corso
+come per ogni modifica; le altre non partono da sole al riavvio. Ripetere il
+comando le annulla, perché quelle già annullate vengono saltate.
 
 ## Player
 

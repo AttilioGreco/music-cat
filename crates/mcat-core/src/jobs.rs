@@ -6,7 +6,11 @@ use rusqlite::{
 };
 use walkdir::WalkDir;
 
-use crate::{Error, Library, Result, Track, library::is_audio, retag::INTERRUPTED};
+use crate::{
+    Error, Library, Result, Track,
+    library::is_audio,
+    retag::{INTERRUPTED, RETAG_UNDOABLE},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TagAlbum {
@@ -148,6 +152,11 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         )
     }
 
+    // Without it every undoability check scans the whole journal.
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS retag_operations_undo ON retag_operations(undo_of)
+            WHERE undo_of IS NOT NULL",
+    )?;
     if migrated(conn)? {
         return Ok(());
     }
@@ -541,6 +550,59 @@ impl Library {
             read_job,
         )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Records an empty finished batch for undoing `batch` and returns it with the
+    /// operations to undo, newest first. Undoing in the new batch lets the undo be undone.
+    pub fn create_undo_batch(&mut self, batch: i64) -> Result<(i64, Vec<i64>)> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let status: Option<TagBatchStatus> = tx
+            .query_row(
+                "SELECT status FROM tag_batches WHERE id = ?1",
+                [batch],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match status {
+            None => return Err(Error::TagQueue(format!("tag batch {batch} is missing"))),
+            // The worker may be writing into it: it has to be stopped first.
+            Some(TagBatchStatus::Active) => {
+                return Err(Error::TagQueue(format!("tag batch {batch} is active")));
+            }
+            Some(_) => {}
+        }
+        let operations = {
+            let mut query = tx.prepare(&format!(
+                "SELECT o.id FROM retag_operations o
+                 WHERE o.batch_id = ?1 AND EXISTS (
+                     SELECT 1 FROM retag_files f WHERE f.operation_id = o.id AND {RETAG_UNDOABLE})
+                 ORDER BY o.id DESC"
+            ))?;
+            query
+                .query_map([batch], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()?
+        };
+        if operations.is_empty() {
+            return Err(Error::Retag("nothing to undo".into()));
+        }
+        tx.execute(
+            "INSERT INTO tag_batches (created_at, label, status)
+             VALUES (unixepoch(), ?1, 'done')",
+            [format!("Undo of batch {batch}")],
+        )?;
+        let undo = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok((undo, operations))
+    }
+
+    /// Returns None if the operation has nothing left to undo, as after a repeated undo.
+    pub fn undo_batch_operation(&mut self, operation: i64, batch: i64) -> Result<Option<i64>> {
+        match self.undo_retag_in(operation, Some(batch)) {
+            Err(Error::Retag(reason)) if reason == "nothing to undo" => Ok(None),
+            result => result.map(Some),
+        }
     }
 
     /// Includes earlier attempts and orders operations newest first for undo.

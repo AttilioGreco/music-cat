@@ -479,3 +479,62 @@ fn tag_queue_does_not_recover_past_an_unresolved_interactive_change() {
     db.recover_tag_jobs().unwrap();
     assert!(db.claim_tag_job().unwrap().is_some());
 }
+
+fn write_job(db: &mut Library, key: TagAlbum, edits: &[(String, Values)]) -> (i64, i64) {
+    let (batch, _) = db.create_tag_batch("Fix", &[key]).unwrap().unwrap();
+    let job = db.claim_tag_job().unwrap().unwrap();
+    let op = db
+        .create_tag_job_retag(job.id, "release", "Record", edits)
+        .unwrap();
+    for (path, _) in edits {
+        let staged = db.stage_retag(op, path, None).unwrap().unwrap();
+        db.commit_retag(staged).unwrap();
+    }
+    db.finish_retag(op).unwrap();
+    db.finish_tag_job(job.id, Written, None, Some(op)).unwrap();
+    (batch, op)
+}
+
+#[test]
+fn tag_queue_undoes_a_batch_in_a_new_batch_and_skips_what_is_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let (key, edits) = album_with_songs(dir.path(), &["song.flac"]);
+    let path = dir.path().join(&edits[0].0);
+    let original = read_values(&path).unwrap();
+    let mut db = open(dir.path());
+    let (batch, op) = write_job(&mut db, key, &edits);
+    let (active, _) = db
+        .create_tag_batch("Waiting", &[album("Other")])
+        .unwrap()
+        .unwrap();
+    for refused in [active, batch + 100] {
+        assert!(matches!(
+            db.create_undo_batch(refused),
+            Err(crate::Error::TagQueue(_))
+        ));
+    }
+
+    let (undo, operations) = db.create_undo_batch(batch).unwrap();
+    assert_eq!(operations, [op]);
+    let summary = db.tag_batch_summary(undo).unwrap().unwrap();
+    assert_eq!(summary.label, format!("Undo of batch {batch}"));
+    assert_eq!(summary.status, Done);
+    assert_eq!(summary.queued + summary.running + summary.written, 0);
+    let undone = db.undo_batch_operation(op, undo).unwrap().unwrap();
+    assert_eq!(db.tag_batch_operations(undo).unwrap(), [undone]);
+    assert_eq!(db.retag_change(undone).unwrap().unwrap().undo_of, Some(op));
+    let staged = db.stage_retag(undone, &edits[0].0, None).unwrap().unwrap();
+    db.commit_retag(staged).unwrap();
+    db.finish_retag(undone).unwrap();
+    assert_eq!(
+        read_values(&path).unwrap()[&Field::Title],
+        original[&Field::Title]
+    );
+
+    assert!(matches!(
+        db.create_undo_batch(batch),
+        Err(crate::Error::Retag(reason)) if reason == "nothing to undo"
+    ));
+    assert_eq!(db.undo_batch_operation(op, undo).unwrap(), None);
+    assert_eq!(db.create_undo_batch(undo).unwrap().1, [undone]);
+}

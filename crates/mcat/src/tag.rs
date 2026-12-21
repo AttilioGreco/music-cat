@@ -9,7 +9,7 @@ use super::{Ack, Connection, State, confirmed, ensure_done, escape_controls, num
 
 #[derive(clap::Args)]
 pub(super) struct Args {
-    #[arg(value_name = "PATH", required_unless_present_any = ["undo", "changes", "all", "queue"])]
+    #[arg(value_name = "PATH", required_unless_present_any = ["undo", "undo_batch", "changes", "all", "queue"])]
     path: Option<String>,
     /// Select songs with this album tag (empty for songs without an album)
     #[arg(long, value_name = "ALBUM", requires = "path")]
@@ -30,17 +30,24 @@ pub(super) struct Args {
     #[arg(
         long,
         value_name = "ID",
-        conflicts_with_all = ["path", "changes", "only", "artist", "album", "release", "songs", "apply"]
+        conflicts_with_all = ["path", "changes", "undo_batch", "only", "artist", "album", "release", "songs", "apply"]
     )]
     undo: Option<u64>,
+    /// Preview the changes of queue batch ID in reverse and ask before restoring them
+    #[arg(
+        long,
+        value_name = "ID",
+        conflicts_with_all = ["path", "changes", "only", "artist", "album", "release", "songs", "apply", "all", "queue"]
+    )]
+    undo_batch: Option<u64>,
     /// List recent tag changes
     #[arg(long, conflicts_with_all = ["path", "only", "artist", "album", "release", "songs", "apply"])]
     changes: bool,
     /// Queue every album for unattended fixing (follow it with mcat jobs)
-    #[arg(long, conflicts_with_all = ["path", "only", "artist", "album", "release", "songs", "apply", "undo", "changes"])]
+    #[arg(long, conflicts_with_all = ["path", "only", "artist", "album", "release", "songs", "apply", "undo", "undo_batch", "changes"])]
     all: bool,
     /// Queue the albums in these folders for unattended fixing
-    #[arg(long, value_name = "DIR", num_args = 1.., conflicts_with_all = ["path", "only", "artist", "album", "release", "songs", "apply", "undo", "changes", "all"])]
+    #[arg(long, value_name = "DIR", num_args = 1.., conflicts_with_all = ["path", "only", "artist", "album", "release", "songs", "apply", "undo", "undo_batch", "changes", "all"])]
     queue: Vec<String>,
 }
 
@@ -81,6 +88,14 @@ impl Args {
                 number::<u64>(&queued, "batch")?
             )?;
             return Ok(true);
+        }
+        if let Some(batch) = self.undo_batch {
+            return undo_batch(
+                connection,
+                out,
+                (input, stdin_terminal && stdout_terminal),
+                batch,
+            );
         }
         if self.apply.is_some() || self.undo.is_some() || self.changes {
             ensure!(
@@ -415,6 +430,150 @@ fn write_tags(
     }
     let id: u64 = number(&connection.command(command)?, "change")?;
     print_write_report(out, &wait_for_write(connection, id)?)
+}
+
+/// The albums that can still be undone in a batch and the songs in them.
+fn batch_undo_preview(connection: &mut Connection, batch: u64) -> Result<(usize, usize)> {
+    let changes = connection.command(&format!("mcat_tag_jobs {batch}"))?;
+    let mut preview = (0, 0);
+    for change in sections(&changes, "change: ").filter(|change| value(change, "can_undo") == "1") {
+        preview = (
+            preview.0 + 1,
+            preview.1 + number::<usize>(change, "undoable")?,
+        );
+    }
+    Ok(preview)
+}
+
+fn undo_batch(
+    connection: &mut Connection,
+    out: &mut impl Write,
+    (input, terminal): (impl BufRead, bool),
+    batch: u64,
+) -> Result<bool> {
+    ensure!(
+        connection
+            .command("commands")?
+            .iter()
+            .any(|line| line == "command: mcat_tag_undo_batch"),
+        "This daemon cannot undo a batch: it must be up to date and run on this computer."
+    );
+    let batches = connection.command("mcat_tag_jobs")?;
+    if sections(&batches, "batch: ").any(|found| {
+        value(found, "batch") == batch.to_string() && value(found, "status") == "active"
+    }) {
+        writeln!(
+            out,
+            "Batch {batch} is still active. Stop it first with mcat jobs --stop {batch}."
+        )?;
+        return Ok(false);
+    }
+    let (albums, songs) = batch_undo_preview(connection, batch)?;
+    if albums == 0 {
+        writeln!(out, "There is nothing left to undo.")?;
+        return Ok(true);
+    }
+    writeln!(
+        out,
+        "Batch {batch}: {albums} albums, {songs} songs will get their earlier tags back.\n\
+         Songs changed since the batch wrote them stay as they are."
+    )?;
+    if !confirm_write(
+        out,
+        input,
+        terminal,
+        &format!("Put the earlier tags back on {songs} songs in {albums} albums?"),
+        true,
+    )? {
+        return Ok(true);
+    }
+    if batch_undo_preview(connection, batch)? != (albums, songs) {
+        writeln!(
+            out,
+            "Tags have changed since this preview. Run the command again."
+        )?;
+        return Ok(false);
+    }
+    let started = connection.command(&format!("mcat_tag_undo_batch {batch}"))?;
+    let undo: u64 = number(&started, "batch")?;
+    let total: usize = number(&started, "operations")?;
+    wait_for_batch_undo(connection, undo, total)?;
+    print_batch_undo_report(connection, out, undo, total)
+}
+
+fn wait_for_batch_undo(connection: &mut Connection, undo: u64, total: usize) -> Result<()> {
+    let terminal = io::stderr().is_terminal();
+    loop {
+        let batches = connection.command("mcat_tag_jobs")?;
+        let remaining = sections(&batches, "batch: ")
+            .find(|found| value(found, "batch") == undo.to_string())
+            .map(|found| value(found, "undo_remaining"))
+            .filter(|remaining| !remaining.is_empty());
+        let Some(remaining) = remaining else {
+            break;
+        };
+        if terminal {
+            let remaining: usize = remaining.parse()?;
+            eprint!(
+                "\rRestoring tags… {} of {total} albums\x1b[K",
+                total.saturating_sub(remaining)
+            );
+        }
+        connection.idle("mcat_tag", terminal)?;
+    }
+    if terminal {
+        eprint!("\r\x1b[K");
+    }
+    Ok(())
+}
+
+fn print_batch_undo_report(
+    connection: &mut Connection,
+    out: &mut impl Write,
+    undo: u64,
+    total: usize,
+) -> Result<bool> {
+    let changes = connection.command(&format!("mcat_tag_jobs {undo}"))?;
+    let (mut albums, mut restored, mut kept) = (0, 0, Vec::new());
+    for change in sections(&changes, "change: ") {
+        albums += 1;
+        restored += number::<usize>(change, "written")?;
+        if number::<usize>(change, "skipped")? + number::<usize>(change, "conflict")? == 0 {
+            continue;
+        }
+        let detail =
+            connection.command(&format!("mcat_tag_changes {}", value(change, "change")))?;
+        for file in sections(&detail, "file: ") {
+            let reason = match value(file, "status") {
+                "skipped" | "conflict" => escape_controls(value(file, "reason")),
+                _ => continue,
+            };
+            let path = escape_controls(value(file, "file"));
+            kept.push(if reason.is_empty() {
+                path
+            } else {
+                format!("{path}: {reason}")
+            });
+        }
+    }
+    writeln!(out, "Restored {restored} songs in {albums} albums.")?;
+    if !kept.is_empty() {
+        writeln!(out, "Kept {} songs that changed since:", kept.len())?;
+        for file in &kept {
+            writeln!(out, "  {file}")?;
+        }
+    }
+    let unprocessed = total.saturating_sub(albums);
+    if unprocessed > 0 {
+        writeln!(
+            out,
+            "{unprocessed} albums were not processed. Run the command again to finish them."
+        )?;
+    }
+    if restored > 0 {
+        writeln!(out, "To undo: mcat tag --undo-batch {undo}")?;
+    }
+    Ok(kept.is_empty() && unprocessed == 0)
 }
 
 fn confirm_write(
@@ -996,6 +1155,188 @@ mod tests {
                 "change: 30\nstate: done\nwritten: 1\nskipped: 0\nconflict: 0\n".into()
             }
             _ => panic!("unexpected command {command}"),
+        }
+    }
+
+    const SOURCE_CHANGES: &str = concat!(
+        "change: 11\nstate: done\nwritten: 2\nskipped: 0\nconflict: 0\ncan_undo: 1\nundoable: 2\n",
+        "change: 10\nstate: done\nwritten: 1\nskipped: 0\nconflict: 0\ncan_undo: 1\nundoable: 1\n",
+        "change: 9\nstate: done\nwritten: 1\nskipped: 0\nconflict: 0\ncan_undo: 0\nundoable: 0\n",
+    );
+
+    fn batch_undo_reply(undone: &'static str) -> impl FnMut(&str) -> String + Send {
+        let mut polls = 0;
+        move |command| match command {
+            "commands" => "command: mcat_tag_undo_batch\n".into(),
+            "mcat_tag_jobs" => {
+                polls += 1;
+                match polls {
+                    1 => "waiting: 0\nbatch: 5\nstatus: done\nbatch: 3\nstatus: done\n".into(),
+                    2 => "waiting: 0\nbatch: 6\nstatus: done\nundo_remaining: 1\n".into(),
+                    _ => "waiting: 0\nbatch: 6\nstatus: done\n".into(),
+                }
+            }
+            "mcat_tag_jobs 3" => SOURCE_CHANGES.into(),
+            "mcat_tag_undo_batch 3" => "batch: 6\noperations: 2\n".into(),
+            "idle mcat_tag" => "changed: mcat_tag\n".into(),
+            "mcat_tag_jobs 6" => undone.into(),
+            "mcat_tag_changes 20" => concat!(
+                "change: 20\nstate: done\n",
+                "file: records/one.flac\nstatus: written\n",
+                "file: records/two.flac\nstatus: conflict\nreason: changed since the write\n",
+            )
+            .into(),
+            _ => panic!("unexpected command {command}"),
+        }
+    }
+
+    #[test]
+    fn tag_undo_batch_previews_confirms_waits_and_reports_kept_files() {
+        let undone = concat!(
+            "change: 21\nstate: done\nundo_of: 11\nwritten: 2\nskipped: 0\nconflict: 0\n",
+            "change: 20\nstate: done\nundo_of: 10\nwritten: 1\nskipped: 0\nconflict: 1\n",
+        );
+        let (result, out, seen) = run_tag(
+            &["--undo-batch", "3"],
+            (true, true),
+            batch_undo_reply(undone),
+        );
+        assert!(!result.unwrap(), "kept files make the exit status fail");
+        assert_eq!(
+            out,
+            concat!(
+                "Batch 3: 2 albums, 3 songs will get their earlier tags back.\n",
+                "Songs changed since the batch wrote them stay as they are.\n",
+                "Put the earlier tags back on 3 songs in 2 albums? [y/N] ",
+                "Restored 3 songs in 2 albums.\n",
+                "Kept 1 songs that changed since:\n",
+                "  records/two.flac: changed since the write\n",
+                "To undo: mcat tag --undo-batch 6\n",
+            )
+        );
+        assert_eq!(
+            seen.iter()
+                .filter(|command| *command == "mcat_tag_undo_batch 3")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn tag_undo_batch_reports_albums_the_daemon_did_not_reach() {
+        let undone = "change: 21\nstate: done\nundo_of: 11\nwritten: 2\nskipped: 0\nconflict: 0\n";
+        let (result, out, _) = run_tag(
+            &["--undo-batch", "3"],
+            (true, true),
+            batch_undo_reply(undone),
+        );
+        assert!(!result.unwrap());
+        assert!(
+            out.ends_with(
+                "1 albums were not processed. Run the command again to finish them.\nTo undo: mcat tag --undo-batch 6\n"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn tag_undo_batch_asks_before_writing_and_needs_a_terminal() {
+        for terminals in [(true, false), (false, true), (false, false)] {
+            let (result, out, seen) =
+                run_tag(&["--undo-batch", "3"], terminals, batch_undo_reply(""));
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "Run this from a terminal: it asks before it writes."
+            );
+            assert!(!out.contains("[y/N] Restored"), "{out}");
+            assert!(
+                !seen
+                    .iter()
+                    .any(|command| command == "mcat_tag_undo_batch 3")
+            );
+        }
+    }
+
+    #[test]
+    fn tag_undo_batch_refuses_an_active_batch_and_an_empty_one() {
+        let (result, out, seen) =
+            run_tag(
+                &["--undo-batch", "3"],
+                (true, true),
+                |command| match command {
+                    "commands" => "command: mcat_tag_undo_batch\n".into(),
+                    "mcat_tag_jobs" => "waiting: 0\nbatch: 3\nstatus: active\n".into(),
+                    _ => panic!("unexpected command {command}"),
+                },
+            );
+        assert!(!result.unwrap());
+        assert_eq!(
+            out,
+            "Batch 3 is still active. Stop it first with mcat jobs --stop 3.\n"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|command| command.starts_with("mcat_tag_undo_batch "))
+        );
+
+        let (result, out, _) = run_tag(
+            &["--undo-batch", "3"],
+            (true, true),
+            |command| match command {
+                "commands" => "command: mcat_tag_undo_batch\n".into(),
+                "mcat_tag_jobs" => "waiting: 0\nbatch: 3\nstatus: done\n".into(),
+                "mcat_tag_jobs 3" => "change: 9\nstate: done\ncan_undo: 0\nundoable: 0\n".into(),
+                _ => panic!("unexpected command {command}"),
+            },
+        );
+        assert!(result.unwrap());
+        assert_eq!(out, "There is nothing left to undo.\n");
+    }
+
+    #[test]
+    fn tag_undo_batch_stops_if_the_batch_changed_after_the_preview() {
+        let mut previews = 0;
+        let (result, out, seen) =
+            run_tag(
+                &["--undo-batch", "3"],
+                (true, true),
+                |command| match command {
+                    "commands" => "command: mcat_tag_undo_batch\n".into(),
+                    "mcat_tag_jobs" => "waiting: 0\nbatch: 3\nstatus: done\n".into(),
+                    "mcat_tag_jobs 3" => {
+                        previews += 1;
+                        let undoable = if previews == 1 { 2 } else { 1 };
+                        format!("change: 11\nstate: done\ncan_undo: 1\nundoable: {undoable}\n")
+                    }
+                    _ => panic!("unexpected command {command}"),
+                },
+            );
+        assert!(!result.unwrap());
+        assert!(
+            out.ends_with("Tags have changed since this preview. Run the command again.\n"),
+            "{out}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|command| command.starts_with("mcat_tag_undo_batch "))
+        );
+    }
+
+    #[test]
+    fn tag_undo_batch_conflicts_with_other_actions() {
+        for args in [
+            &["--undo-batch", "3", "--undo", "4"][..],
+            &["--undo-batch", "3", "--all"],
+            &["--undo-batch", "3", "--changes"],
+            &["--undo-batch", "3", "records"],
+        ] {
+            assert!(
+                Cli::try_parse_from(["mcat", "tag"].into_iter().chain(args.iter().copied()))
+                    .is_err(),
+                "{args:?}"
+            );
         }
     }
 
