@@ -1,0 +1,63 @@
+---
+import { Image } from 'astro:assets';
+import Base from '../../layouts/Base.astro';
+import queue from '../../assets/queue.png';
+import artist from '../../assets/artist.png';
+---
+<Base title="Playing music with music-cat" description="How to play, queue and search your music in the music-cat window, how to play on Sonos, and how to use MPD apps.">
+	<div class="guide max-w-2xl py-10">
+		<p><a href="/manual/">Manual</a></p>
+		<h1 class="mt-2 text-4xl font-bold tracking-tight">Playing music</h1>
+		<p>
+			Open <b>music-cat</b>. The first time, it sets up the background service, which then starts at every login.
+			If your music is not in the default Music folder, <a href="/manual/reference/#settings">choose it in the settings</a>.
+		</p>
+
+		<h2 id="window">The window</h2>
+		<p>
+			The library is shown as a grid of album covers. Open an album to see its songs, or an artist to see their albums.
+			The bar at the bottom shows the song that is playing and has the play, pause, skip, seek and volume controls.
+		</p>
+		<p>
+			The keyboard works too: <b>Space</b> plays and pauses, the arrow keys seek and change the volume,
+			<b>Ctrl+F</b> searches, and <b>F6</b> moves between the sidebar, the content and the player.
+		</p>
+		<Image src={artist} widths={[640, 960]} sizes="(min-width: 672px) 672px, 100vw" alt="An artist page with two albums" class="mt-6 rounded-xl border border-line" />
+		<p>
+			Close the window whenever you like. The music goes on, because the service plays it, not the window.
+		</p>
+
+		<h2 id="queue">The play queue</h2>
+		<p>
+			Playing an album replaces the queue with that album. <b>Add to queue</b> puts a song or album after the current
+			one without stopping the music. Open the queue panel to see what is coming, reorder it by dragging, or remove songs.
+		</p>
+		<Image src={queue} widths={[640, 960]} sizes="(min-width: 672px) 672px, 100vw" alt="An album page with its songs, and the play queue open on the right" class="mt-6 rounded-xl border border-line" />
+
+		<h2 id="playlists">Playlists and search</h2>
+		<p>
+			Playlists are in the sidebar. Search, with <b>Ctrl+F</b>, looks through your whole library as you type.
+			Playlists are saved as ordinary MPD playlists, so you can <a href="/manual/reference/#settings">point music-cat at the folder of an existing MPD</a> and keep the ones you have.
+		</p>
+
+		<h2 id="sonos">Playing on Sonos</h2>
+		<p>
+			Sonos rooms on your network appear in the output menu next to your sound card. Choose one and the music plays
+			there. If you switch while a song is playing, it carries on from the same point.
+		</p>
+		<ul class="list">
+			<li>Your computer and the speakers must be on the same network.</li>
+			<li>On Windows and Mac, allow music-cat when the firewall or macOS asks about the local network.</li>
+			<li>The speakers fetch the songs from your computer through a small web server inside music-cat. Every request needs a secret code that changes each time the service starts.</li>
+			<li>If the rooms are not found, use <b>Search devices</b> in the menu, or <a href="/manual/reference/#settings">list the speakers' addresses</a> in the settings.</li>
+		</ul>
+
+		<h2 id="mpd">MPD apps</h2>
+		<p>
+			music-cat answers on port 6600, like MPD. Point any MPD app at <code>localhost</code> and it works: for example
+			<code>mpc status</code> or <code>ncmpcpp</code>. If you already run a real MPD on that port, the music-cat window
+			connects to it instead of starting its own service, and works as a window for your MPD.
+		</p>
+		<p>The cleaning tools (duplicates, tags) need the music-cat service and do not work with a plain MPD.</p>
+	</div>
+</Base>

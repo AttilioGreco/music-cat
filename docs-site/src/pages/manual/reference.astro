@@ -1,0 +1,77 @@
+---
+import Base from '../../layouts/Base.astro';
+
+const repo = 'https://github.com/AttilioGreco/music-cat';
+const commands = [
+	['mcat status', 'Show which service is running, its version and where it is installed.'],
+	['mcat tag PATH', 'Search MusicBrainz for a folder or a song and list proposals. Options: --only ALBUM, --artist NAME, --album TITLE, --release ID.'],
+	['mcat tag PATH --songs N', 'Show the song-by-song changes of proposal N.'],
+	['mcat tag PATH --apply N', 'Preview proposal N, ask, then write the tags.'],
+	['mcat tag --changes', 'List recent tag changes.'],
+	['mcat tag --undo ID', 'Preview change ID in reverse, ask, then restore the tags.'],
+	['mcat tag --undo-batch ID', 'The same for a whole queue batch.'],
+	['mcat tag --all', 'Queue every album for unattended fixing.'],
+	['mcat tag --queue DIR...', 'Queue the albums in these folders.'],
+	['--force', 'With --all or --queue: also queue albums that were already fixed.'],
+	['mcat jobs', 'List batches and their progress.'],
+	['mcat jobs BATCH', 'List the jobs of a batch that need review or failed.'],
+	['mcat jobs --stop BATCH', 'Stop a batch.'],
+	['mcat jobs --resume BATCH', 'Resume a stopped batch.'],
+	['mcat jobs --retry JOB', 'Queue a review or failed job again.'],
+	['mcat dupes', 'Show the duplicate groups found.'],
+	['mcat dupes --editions', 'Show alternate editions of the same album instead.'],
+	['mcat dupes --rescan', 'Start a new duplicate search.'],
+	['mcat dupes --trash N', 'Move the other copies of group N to the trash (asks first).'],
+	['mcat dupes --trash-all', 'Move the other copies of every group to the trash, without asking.'],
+	['--keep K', 'With --trash or --trash-all: keep copy or edition number K. The default is 1.'],
+];
+const settings = [
+	['music_dir', 'The folder to play. Default: your Music folder.'],
+	['bind', 'Address and port of the MPD server. Default 127.0.0.1:6600, only your computer.'],
+	['http_bind', 'Address of the small web server that gives songs to Sonos. Requests need a secret code that changes at every start.'],
+	['sonos', 'A list of speaker addresses. Default: look for them on the network.'],
+	['db_path', 'Where the library database is kept. Default: in the data folder.'],
+	['playlist_dir', 'Where playlists are saved. Point it at an existing MPD playlist folder to reuse your playlists.'],
+	['output', 'The default output. "null" pretends to play, without a sound card.'],
+	['[metadata] backend', 'Where tags come from. Only "musicbrainz" exists, and it is the default.'],
+	['[musicbrainz] url', 'A MusicBrainz mirror, if you have one.'],
+	['[musicbrainz] contact', 'A website or email sent to MusicBrainz in the User-Agent, so they can reach whoever runs the program.'],
+	['[musicbrainz] cover_url', 'The Cover Art Archive address, for a mirror.'],
+];
+---
+<Base title="music-cat command line and settings" description="Every mcat command and every setting of the music-cat configuration file.">
+	<div class="guide max-w-2xl py-10">
+		<p><a href="/manual/">Manual</a></p>
+		<h1 class="mt-2 text-4xl font-bold tracking-tight">Command line and settings</h1>
+
+		<h2 id="mcat">The mcat command</h2>
+		<p>
+			<code>mcat</code> talks to the running service. Every command has <code>--help</code>. The tag and duplicate commands
+			are explained with examples in <a href="/manual/cleaning/">Cleaning your collection</a>.
+		</p>
+		<dl>
+			{commands.map(([cmd, text]) => <div><dt><code>{cmd}</code></dt><dd>{text}</dd></div>)}
+		</dl>
+
+		<h2 id="settings">The settings file</h2>
+		<p>
+			You only need it if the defaults do not suit you. It is a text file; where it lives for each system, and how to
+			restart the service after changing it, is in the <a href="/install/#settings">installation guide</a>. The
+			<a href={`${repo}/blob/main/deploy/config.toml.example`}>example file</a> has every setting, commented out.
+		</p>
+		<dl>
+			{settings.map(([key, text]) => <div><dt><code>{key}</code></dt><dd>{text}</dd></div>)}
+		</dl>
+		<pre><code>music_dir = "/data/music"
+
+[musicbrainz]
+contact = "me@example.com"</code></pre>
+		<p>On Windows write paths between single quotes, such as <code>'D:\Music'</code>.</p>
+
+		<h2 id="service">The service</h2>
+		<pre><code>mcatd service stop
+mcatd service start
+mcat status</code></pre>
+		<p>The About box in the window (the “i” at the bottom left) shows the same information as <code>mcat status</code>, and where the settings file goes.</p>
+	</div>
+</Base>

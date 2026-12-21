@@ -57,6 +57,10 @@ const features = [
 			The rest goes to the desktop trash, never straight to deletion. When you drop an edition, music-cat first checks
 			that the one you keep plays to the end, and songs found only in the other editions stay where they are.
 		</p>
+		<p class="mt-3 text-muted">
+			After a duplicate search finishes, <code>mcat dupes --trash-all</code> moves extra copies from every group to
+			the desktop trash without prompting. Use <code>--keep K</code> to keep root K in each group. The default is 1.
+		</p>
 	</section>
 
 	<section id="install" class="max-w-2xl py-10">
@@ -76,10 +80,19 @@ const features = [
 	</section>
 
 	<section class="max-w-2xl py-10">
+		<h2 class="text-2xl font-bold tracking-tight">Read the manual</h2>
+		<p class="mt-3 text-muted">
+			How music-cat works, how to clean a collection step by step, and every command:
+			<a href="/manual/" class="text-accent underline">open the manual</a>.
+		</p>
+	</section>
+
+	<section class="max-w-2xl py-10">
 		<h2 class="text-2xl font-bold tracking-tight">Where it is today</h2>
 		<p class="mt-3 text-muted">
-			music-cat is young. Playback, queue, playlists, search, covers, Sonos and the duplicate clean-up work today.
-			Next comes fixing wrong or missing tags with data from MusicBrainz. It is developed and used on Linux; Windows and Mac are new.
+			music-cat is young. Playback, queue, playlists, search, covers, Sonos, the duplicate clean-up and fixing tags
+			with MusicBrainz work today; selecting albums for the tag queue in the window comes next. It is developed and used
+			on Linux; Windows and Mac are new.
 		</p>
 	</section>
 

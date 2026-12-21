@@ -1,0 +1,141 @@
+---
+import { Image } from 'astro:assets';
+import Base from '../../layouts/Base.astro';
+import duplicates from '../../assets/duplicates.png';
+import editions from '../../assets/editions.png';
+---
+<Base title="Cleaning your music collection with music-cat" description="Find duplicates and extra editions, fix tags with MusicBrainz, fill in missing covers, run it in the background and undo anything.">
+	<div class="guide max-w-2xl py-10">
+		<p><a href="/manual/">Manual</a></p>
+		<h1 class="mt-2 text-4xl font-bold tracking-tight">Cleaning your collection</h1>
+		<p>
+			Work calmly: try a few albums, look at the preview, then queue more. Nothing here deletes your music, and
+			everything that writes can be undone.
+		</p>
+		<ul class="flex flex-wrap gap-x-5 gap-y-2">
+			<li><a href="#duplicates">Duplicates</a></li>
+			<li><a href="#editions">Editions</a></li>
+			<li><a href="#tags">Fixing tags</a></li>
+			<li><a href="#queue">The tag queue</a></li>
+			<li><a href="#force">Doing an album again</a></li>
+			<li><a href="#covers">Covers</a></li>
+			<li><a href="#undo">Undo</a></li>
+		</ul>
+
+		<h2 id="duplicates">Duplicates</h2>
+		<p>
+			Open <b>Duplicates</b> in the window, or run <code>mcat dupes</code>. music-cat searches in the background and
+			lists groups of <b>identical copies</b>: the same folder saved twice. For each group you choose which copy to keep.
+		</p>
+		<p>
+			The other copies go to the desktop trash, not straight to deletion, so you can still get them back. The window asks
+			for confirmation before it trashes a group.
+		</p>
+		<Image src={duplicates} widths={[640, 960]} sizes="(min-width: 672px) 672px, 100vw" alt="The Duplicates page showing one group of two identical copies of an album, with the copy to keep selected" class="mt-6 rounded-xl border border-line" />
+		<pre><code>mcat dupes                 # show the groups found
+mcat dupes --rescan        # search again
+mcat dupes --trash 2       # trash the other copies of group 2 (asks first)
+mcat dupes --trash 2 --keep 3   # keep the third copy instead of the first</code></pre>
+		<p>
+			To clean everything at once, use the <b>Move all other copies to trash</b> button, or
+			<code>mcat dupes --trash-all</code>. It does not ask: for each group it keeps copy 1, or the one you name with
+			<code>--keep K</code>, and trashes the rest.
+		</p>
+
+		<h2 id="editions">Editions</h2>
+		<p>
+			The same album often exists in several editions: the Japanese pressing, the American one, the remaster.
+			Choose <b>Find editions</b> in the window, or run <code>mcat dupes --editions</code>, and keep the one you prefer.
+		</p>
+		<Image src={editions} widths={[640, 960]} sizes="(min-width: 672px) 672px, 100vw" alt="The Duplicates page on the Other editions tab" class="mt-6 rounded-xl border border-line" />
+		<p>When you drop an edition, music-cat is careful:</p>
+		<ul class="list">
+			<li>It first checks that the edition you keep plays to the end.</li>
+			<li>Songs that exist only in the other editions (bonus tracks, for instance) stay where they are.</li>
+			<li>The rest goes to the trash.</li>
+		</ul>
+
+		<h2 id="tags">Fixing tags</h2>
+		<p>
+			Tags are the artist, album, title and track number stored in each file. music-cat can correct them in FLAC, MP3
+			and M4A files, using <a href="https://musicbrainz.org">MusicBrainz</a>.
+		</p>
+		<p>
+			In the window, open an album and choose <b>Fix tags</b>. music-cat searches MusicBrainz, shows the best matches,
+			and shows song by song what would change. Nothing is written until you press <b>Write tags</b>. If the search
+			does not find the right release, use <b>Search with other words</b>.
+		</p>
+		<p>On the command line the same steps are:</p>
+		<pre><code>mcat tag ~/Music/Some\ Album            # search and list proposals
+mcat tag ~/Music/Some\ Album --songs 1  # show the song changes of proposal 1
+mcat tag ~/Music/Some\ Album --apply 1  # preview proposal 1, ask, then write</code></pre>
+		<p>
+			A few more options narrow the search: <code>--artist</code>, <code>--album</code> and <code>--release ID</code>
+			(a MusicBrainz release), and <code>--only ALBUM</code> to select the songs with one album tag.
+		</p>
+		<p>The rules music-cat follows:</p>
+		<ul class="list">
+			<li>Titles only change in <b>case and punctuation</b> (for example “the wall” becomes “The Wall”). Never in their words.</li>
+			<li>Only <b>strong, unambiguous matches</b> are written by the background queue. If two releases fit, or the match is weak, the album is not touched.</li>
+			<li>Every write is recorded, so it can be undone.</li>
+		</ul>
+
+		<h2 id="queue">The tag queue</h2>
+		<p>
+			Once you trust the result, let music-cat do the rest in the background. A queue is called a <b>batch</b>.
+		</p>
+		<pre><code>mcat tag --all                          # queue every album
+mcat tag --queue ~/Music/Rock ~/Music/Jazz   # only the albums in these folders</code></pre>
+		<p>
+			It works at a human pace: one album at a time, at most one request per second to MusicBrainz. If you search for an
+			album yourself in the window, your search goes before the queued work. You can close the window, and even log out
+			and in again: the batch continues where it stopped.
+		</p>
+		<p>Each album ends in one of three ways: fixed, <b>review</b> (music-cat was not sure and left it alone), or <b>failed</b> (for example a network problem). Follow and manage batches with <code>mcat jobs</code>:</p>
+		<pre><code>mcat jobs              # list the batches and their progress
+mcat jobs 3            # the jobs of batch 3 that need review or failed
+mcat jobs --stop 3     # stop batch 3
+mcat jobs --resume 3   # resume it
+mcat jobs --retry 17   # queue job 17 again</code></pre>
+		<p>
+			Albums in review are for you: fix them by hand with <b>Fix tags</b>, choosing the right release yourself.
+		</p>
+
+		<h2 id="force">An album done once is done for good</h2>
+		<p>
+			When an album has been fixed, music-cat remembers it. Queueing the whole library again skips those albums, so
+			no request is repeated for nothing.
+		</p>
+		<p>
+			To process an album again, for instance because MusicBrainz now has better data or a better cover exists, add
+			<code>--force</code>. Tags and cover are done together.
+		</p>
+		<pre><code>mcat tag --queue ~/Music/Some\ Album --force</code></pre>
+
+		<h2 id="covers">Covers</h2>
+		<p>music-cat looks for a missing cover in this order:</p>
+		<ol>
+			<li><b>On your disk.</b> Art inside the song files comes first. Then images in the album folder with a descriptive name such as “front” or “cover”, a lone image, and the usual scan folders.</li>
+			<li><b>Online.</b> If the album has no cover and the tag queue matched it confidently, the front cover is downloaded from the <a href="https://coverartarchive.org">Cover Art Archive</a>.</li>
+		</ol>
+		<p>
+			Downloaded covers are saved in the album folder as <code>cover.jpg</code> or <code>cover.png</code>. An existing file
+			is never overwritten. Downloads are paced apart from the MusicBrainz requests, at most one per second, so a slow
+			cover does not hold back the tag searches.
+		</p>
+
+		<h2 id="undo">Undo</h2>
+		<p>Everything that changes your files can be reversed.</p>
+		<ul class="list">
+			<li><b>One change.</b> List recent changes with <code>mcat tag --changes</code>, then <code>mcat tag --undo ID</code> shows the earlier tags and asks before restoring them. The window has the same option.</li>
+			<li><b>A whole batch.</b> <code>mcat tag --undo-batch ID</code> says how many albums and songs the batch changed, asks, and puts the earlier tags back, one album at a time. A running batch must be stopped first.</li>
+			<li><b>Songs you changed since.</b> If you edited a song after the batch wrote it, it is left as it is and listed for you.</li>
+			<li><b>Covers.</b> Undoing a batch also moves the covers it downloaded to the trash, and lists them in the preview. A cover you replaced or edited since is kept. A batch that only downloaded covers can be undone too.</li>
+			<li><b>Undo of the undo.</b> An undo is itself a batch, so you can undo it in turn.</li>
+			<li><b>Duplicates</b> are in the desktop trash. Restore them from there.</li>
+		</ul>
+		<pre><code>mcat tag --changes
+mcat tag --undo 42
+mcat tag --undo-batch 3</code></pre>
+	</div>
+</Base>

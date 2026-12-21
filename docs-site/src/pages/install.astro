@@ -85,6 +85,9 @@ sudo apt remove music-cat</code></pre>
 		<pre><code>music_dir = 'D:\Music'</code></pre>
 		<p id="restart">Then restart the service:</p>
 		{restart.map(([name, commands]) => <><p class="label">{name}</p><pre><code>{commands}</code></pre></>)}
+		<p>Album lookup uses MusicBrainz by default. In <code>[metadata]</code>, the supported
+			<code>backend</code> value is <code>"musicbrainz"</code>. Use <code>[musicbrainz]</code> to set
+			a mirror <code>url</code> or a <code>contact</code> for the HTTP User-Agent.</p>
 		<p>The <a href={`${repo}/blob/main/deploy/config.toml.example`}>example file</a> lists every setting. Removing music-cat as described here leaves your music files where they are.</p>
 
 		<h2 id="problems">If something does not work</h2>
