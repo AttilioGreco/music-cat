@@ -5,7 +5,7 @@ use std::{
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use mcat_core::{
@@ -118,8 +118,10 @@ impl Search {
     }
 
     /// Maps each surviving path to its (group, song) so editions can tell byte-identical files apart.
+    /// Files touched since the scan started are left out: the scan's hash no longer vouches for them.
     /// `None` while the scan has no complete result.
-    pub(super) fn identical_ids(&self) -> Option<HashMap<&str, (usize, usize)>> {
+    pub(super) fn identical_ids(&self, root: &Path) -> Option<HashMap<&str, (usize, usize)>> {
+        let started = UNIX_EPOCH + Duration::from_nanos(self.id);
         matches!(self.state, SearchState::Done | SearchState::Trashing { .. }).then(|| {
             let songs = self.groups.iter().enumerate().flat_map(|(group, found)| {
                 found
@@ -127,12 +129,18 @@ impl Search {
                     .iter()
                     .enumerate()
                     .flat_map(move |(song, copies)| {
-                        copies.paths.iter().map(move |path| (path, (group, song)))
+                        copies
+                            .paths
+                            .iter()
+                            .map(move |path| (path, copies.size, (group, song)))
                     })
             });
             songs
-                .filter(|(path, _)| !self.removed.contains(*path))
-                .map(|(path, id)| (path.as_str(), id))
+                .filter(|(path, size, _)| {
+                    !self.removed.contains(*path)
+                        && untouched_since(&root.join(path), *size, started)
+                })
+                .map(|(path, _, id)| (path.as_str(), id))
                 .collect()
         })
     }
@@ -755,7 +763,22 @@ pub(super) fn real_dir(path: &Path) -> bool {
         && path.canonicalize().is_ok_and(|canonical| canonical == path)
 }
 
-fn identical_files(path: &Path, kept: &Path) -> bool {
+fn untouched_since(path: &Path, size: u64, since: SystemTime) -> bool {
+    let Ok(Some(metadata)) = dupes::file_metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    let changed = {
+        use std::os::unix::fs::MetadataExt;
+        let ctime = Duration::new(metadata.ctime().max(0) as u64, metadata.ctime_nsec() as u32);
+        UNIX_EPOCH + ctime > since
+    };
+    #[cfg(not(unix))]
+    let changed = false;
+    metadata.len() == size && !changed && metadata.modified().is_ok_and(|time| time <= since)
+}
+
+pub(super) fn identical_files(path: &Path, kept: &Path) -> bool {
     let files = || -> Option<bool> {
         let source = dupes::file_metadata(path).ok()??;
         let target = dupes::file_metadata(kept).ok()??;

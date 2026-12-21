@@ -20,7 +20,7 @@ use mcat_core::{
 use super::{
     Error, Result, Server,
     dupes::{
-        Search as DupeSearch, TrashReport, VerifiedFile, companion_tree, move_to_trash, real_dir,
+        TrashReport, VerifiedFile, companion_tree, identical_files, move_to_trash, real_dir,
         trash_path,
     },
     number,
@@ -323,7 +323,11 @@ impl Server {
             State::Failed => "failed",
             State::Cancelled => "cancelled",
         };
-        let ids = dupes.as_ref().and_then(DupeSearch::identical_ids);
+        let root = self.music_dir.canonicalize().ok();
+        let ids = dupes
+            .as_ref()
+            .zip(root)
+            .and_then(|(dupes, root)| dupes.identical_ids(&root));
         let _ = writeln!(out, "scan: {}", search.id);
         if ids.is_none() {
             let _ = writeln!(out, "identical_unknown: 1");
@@ -439,7 +443,7 @@ impl Server {
         trash: impl Fn(&Path) -> io::Result<()> + Send + 'static,
     ) -> Result<()> {
         let (scan, index, keep) = selection_args(args)?;
-        let (snapshot, removed) = {
+        let (snapshot, removed, hidden) = {
             let dupes = self.dupes.lock().unwrap();
             let mut search = self.editions.lock().unwrap();
             self.tag_change_busy()?;
@@ -458,6 +462,16 @@ impl Server {
                 .flat_map(|(_, edition)| &edition.songs)
                 .filter(|song| !search.removed.contains(&song.path))
                 .count();
+            // Hidden editions were never shown, so their songs only go if still byte-identical.
+            let hidden: HashSet<String> = dupes
+                .as_ref()
+                .and_then(|dupes| dupes.identical_ids(&snapshot.root))
+                .map(|ids| group.identical_copies(&search.removed, &ids))
+                .unwrap_or_default()
+                .into_iter()
+                .flat_map(|copy| &group.group.editions[copy].songs)
+                .map(|song| song.path.clone())
+                .collect();
             search.state = State::Trashing {
                 done: 0,
                 total,
@@ -465,11 +479,11 @@ impl Server {
             };
             search.report = Some(TrashReport::default());
             let _ = self.dupes_events.send(());
-            (snapshot, search.removed.clone())
+            (snapshot, search.removed.clone(), hidden)
         };
         let worker = Arc::clone(self);
         let task = tokio::task::spawn_blocking(move || {
-            worker.move_editions(&snapshot, index, keep, &removed, &trash)
+            worker.move_editions(&snapshot, index, keep, &removed, &hidden, &trash)
         });
         let server = Arc::clone(self);
         tokio::spawn(async move {
@@ -517,6 +531,7 @@ impl Server {
         index: usize,
         keep: usize,
         removed: &HashSet<String>,
+        hidden: &HashSet<String>,
         trash: &dyn Fn(&Path) -> io::Result<()>,
     ) {
         let group = &snapshot.groups[index];
@@ -577,6 +592,11 @@ impl Server {
                         .and_then(|file| {
                             if !self.music_root_matches(root) {
                                 return Err("copy changed or unavailable");
+                            }
+                            if hidden.contains(&copy.path)
+                                && !identical_files(&root.join(&copy.path), &file.path)
+                            {
+                                return Err("no longer identical to the kept one");
                             }
                             let (_, metadata) = &snapshot.files[&copy.path];
                             let copy = VerifiedFile::from_metadata(root, &copy.path, metadata)
@@ -805,6 +825,32 @@ mod tests {
         let listing = listing(&fixture);
         assert!(listing.contains("state: done\n"), "{listing}");
         assert!(!listing.contains("group:"), "{listing}");
+    }
+
+    #[tokio::test]
+    async fn a_file_changed_after_the_identical_search_is_listed() {
+        let fixture = fixture(&[("A", 3), ("B", 3)]);
+        find_identical(&fixture).await;
+        let path = fixture.music.join("B/one.wav");
+        let mut data = fs::read(&path).unwrap();
+        *data.last_mut().unwrap() = 1;
+        fs::write(path, data).unwrap();
+        scan(&fixture).await;
+        let listing = listing(&fixture);
+        assert_eq!(listing.matches("\nedition: ").count(), 2, "{listing}");
+        assert!(listing.contains("folder: B\n"), "{listing}");
+    }
+
+    #[tokio::test]
+    async fn hidden_identical_copy_is_trashed_while_still_identical() {
+        let fixture = fixture(&[("A", 3), ("B", 3), ("C", 3)]);
+        make_different(&fixture, "C");
+        find_identical(&fixture).await;
+        let id = scan(&fixture).await;
+        let keep = edition_for_folder(&listing(&fixture), "A").to_owned();
+        let result = run(&fixture, &id, &keep, fixture.rename_to_trash()).await;
+        assert!(result.contains("moved: 6\n"), "{result}");
+        assert!(!fixture.music.join("B/one.wav").exists());
     }
 
     #[tokio::test]
