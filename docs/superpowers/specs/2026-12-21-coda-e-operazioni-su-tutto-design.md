@@ -84,16 +84,34 @@ provare un servizio proprio (gRPC o altro), più veloce, e smettere di pesare su
 - Un solo compito nel daemon prende il lavoro `queued` più vecchio del lotto attivo e lo porta a
   termine prima del successivo. Al massimo una richiesta al secondo verso MusicBrainz:
   il client attuale già le mette in fila.
-- Per ogni album: cerca le proposte con la stessa funzione di "Fix tags", poi decide.
-  - **Scrive** se la confidenza è `strong` e la proposta non è `ambiguous`
-    (scarto con la seconda ≥ `AMBIGUOUS_GAP`). Usa la stessa scrittura della fase 6, con giornale,
-    verifiche e salto dei brani in riproduzione. Stato `written`, con `operation_id`.
-  - Se non c'è niente da cambiare lo stato è `unchanged`.
-  - Altrimenti lo stato è `review`, e `reason` dice il perché: "two releases are close",
-    "track count differs", "no match", "medium confidence".
-  - Errori di file o risposte non valide: `failed`, con il motivo. Si riprova a mano.
+- La coda riusa la ricerca di «Fix tags». Può recuperare l'edizione indicata nei tag e calcola
+  le distanze senza usare gli ID MusicBrainz dei file.
+- Richiede confidenza `strong` per il miglior risultato, un abbinamento completo e una distanza
+  inferiore a `0,20` per ogni coppia. Se un altro gruppo è a meno di `AMBIGUOUS_GAP` e ci sono
+  modifiche, l'album va in `review`.
+- Tra le proposte del gruppo migliore confronta le edizioni complete a meno di `AMBIGUOUS_GAP`
+  dalla migliore e scrive solo i valori proposti da tutte per lo stesso file e campo. I tag
+  discordanti restano intatti.
+- Non scrive mai l'ID dell'edizione né quelli delle sue tracce: la ricerca scarica solo i primi
+  risultati e un'edizione identica può mancare. Scrive gli ID del brano e del gruppo. Il giornale
+  registra una stringa vuota come edizione.
+- Un titolo cambia solo nelle maiuscole o nella punteggiatura. Se cambiano le parole ("(remix)",
+  una versione dal vivo, due parti fuse in una) il titolo e l'ID del brano restano quelli del file
+  e si scrivono gli altri campi. Un brano con un titolo senza lettere né cifre manda l'album in `review`.
+- Se la cartella della musica non c'è (disco non montato) la coda aspetta e riprova ogni
+  30 secondi, senza consumare i lavori.
+- Prima della ricerca verifica artista e titolo dell'album dai tag su disco usando la chiave della
+  libreria. Se l'artista dell'album è vuoto usa l'artista del brano. Controlla la cartella e le
+  sottocartelle dei dischi con le estensioni della scansione. Un file audio fuori indice manda
+  l'album in `review`. Il controllo delle cartelle si ripete prima dell'ammissione.
+- Sia `written` sia `unchanged` richiedono lo stesso elenco di brani in libreria e file rimasti
+  invariati dalla ricerca. Se non restano modifiche l'album termina in `unchanged`. La scrittura
+  usa il giornale della fase 6, salta i brani in riproduzione e registra `operation_id`.
+- Lavori in `review` e scritture fallite riportano il motivo. I lavori `failed` si riprovano a mano.
 - Se il servizio è ancora occupato o irraggiungibile dopo tutti i tentativi del client (vedi
   "Attese e tentativi"), il lavoro torna `queued` e il lavoratore aspetta 5 minuti.
+- La pausa di 5 minuti protegge il servizio e vale per tutti i lotti: fermarne uno, riprenderlo
+  o aggiungerne altri non la accorcia.
 - Le ricerche che l'utente apre a mano dalla pagina "Fix tags" hanno la precedenza:
   il lavoratore aspetta che finiscano.
 - Al riavvio un lavoro rimasto `running` torna `queued`. I file sono già protetti dal ripristino
@@ -129,7 +147,8 @@ l'immagine c'è ma ha un nome che non riconosciamo; nelle altre manca.
 
 ### Comandi
 - `mcat_tag_queue <directory> <artist> <album> [...]`: crea un lotto con questi album.
-  `mcat_tag_queue_all` mette in coda tutti gli album della libreria.
+  `mcat_tag_queue_all` mette in coda tutti gli album della libreria,
+  `mcat_tag_queue_folders <directory> [...]` quelli dentro le cartelle.
 - `mcat_tag_jobs [batch]`: stato dei lotti, contatori per stato, album in corso, elenco `review` e `failed`.
 - `mcat_tag_jobs_stop`, `mcat_tag_jobs_resume`, `mcat_tag_jobs_retry <job>`.
 
@@ -141,7 +160,7 @@ l'immagine c'è ma ha un nome che non riconosciamo; nelle altre manca.
 - L'elenco "Needs review" apre la pagina "Fix tags" di quell'album, dove si sceglie a mano.
 
 ### CLI
-- `mcat tag --all`, `mcat tag DIR... --queue`, `mcat jobs` con `--stop`, `--resume`,
+- `mcat tag --all`, `mcat tag --queue DIR...`, `mcat jobs` con `--stop`, `--resume`,
   `--retry ID`, e `mcat tag --undo-batch ID`.
 
 ## Interfaccia
@@ -163,6 +182,12 @@ Emersi dalla revisione di "cestina tutto", esistevano già per il gruppo singolo
 - Il daemon legge righe di lunghezza illimitata: serve un tetto, soprattutto se ascolta sulla rete.
 - Se un altro programma toglie la copia tenuta proprio durante lo spostamento, resta solo quella
   nel cestino.
+- Seconda revisione della coda. Se un ripristino resta incompleto, per esempio perché la cartella
+  della musica è sparita a metà scrittura, la coda riprova ogni 30 secondi. Fino ad allora
+  restano bloccate scansioni e modifiche, non la riproduzione. Un album le cui edizioni vicine
+  non concordano su nulla finisce in `unchanged` e non in `review`: i file restano intatti.
+- Punto 7 della revisione della coda. Su Windows la verifica può non rilevare una modifica che
+  conserva la dimensione del file e la data di ultima modifica.
 
 ## Lasciato a chi costruisce
 - Come stimare il tempo rimanente.

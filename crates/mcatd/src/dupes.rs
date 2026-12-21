@@ -420,8 +420,8 @@ impl Server {
                 }
             };
             server.start_scan(false);
-            let mut search = server.dupes.lock().unwrap();
-            let search = search.as_mut().unwrap();
+            let mut slot = server.dupes.lock().unwrap();
+            let search = slot.as_mut().unwrap();
             if let (
                 SearchState::Trashing {
                     done,
@@ -435,6 +435,8 @@ impl Server {
             }
             search.state = state;
             let _ = server.dupes_events.send(());
+            drop(slot);
+            server.tag_queue.wake();
         });
         Ok(())
     }

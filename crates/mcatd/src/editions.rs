@@ -438,6 +438,8 @@ impl Server {
                 Ok(()) => State::Done,
             };
             let _ = server.dupes_events.send(());
+            drop(search);
+            server.tag_queue.wake();
         });
         Ok(())
     }

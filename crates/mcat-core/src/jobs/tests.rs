@@ -73,7 +73,8 @@ fn tag_queue_migrates_existing_journal() {
     let batch = db
         .create_tag_batch("New", &[album("First")])
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .0;
     assert!(db.tag_batch_operations(batch).unwrap().is_empty());
     assert_eq!(db.undo_retag(7).unwrap(), 8);
 }
@@ -86,11 +87,13 @@ fn tag_queue_claims_in_order_across_connections() {
     let early = first
         .create_tag_batch("Early", &[album("B"), album("A")])
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .0;
     let late = second
         .create_tag_batch("Late", &[album("C")])
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .0;
 
     let barrier = Barrier::new(2);
     let [one, two] = thread::scope(|scope| {
@@ -168,7 +171,8 @@ fn tag_queue_filters_duplicates_and_retries_with_counts() {
     let batch = db
         .create_tag_batch("Selection", &[a.clone(), a.clone(), b.clone()])
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .0;
     let selected = db.tag_jobs(batch, Queued, 1, 1).unwrap().pop().unwrap();
     assert_eq!(selected.album, b);
     assert_eq!(selected.position, 1);
@@ -230,7 +234,8 @@ fn tag_queue_filters_duplicates_and_retries_with_counts() {
     let later = db
         .create_tag_batch("Later", &[a, album("C")])
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .0;
     assert!(db.retry_tag_job(job.id).is_err());
     assert_eq!(db.tag_batch_summary(batch).unwrap().unwrap().status, Done);
     db.retry_tag_job(next.id).unwrap();
@@ -264,7 +269,7 @@ fn tag_queue_recovers_at_journal_boundaries() {
         )
         .unwrap();
         let mut db = open(music);
-        let batch = db.create_tag_batch(boundary, &[key]).unwrap().unwrap();
+        let batch = db.create_tag_batch(boundary, &[key]).unwrap().unwrap().0;
         let job = db.claim_tag_job().unwrap().unwrap();
         let updates: Values = [(Field::Title, vec!["New title".to_owned()])].into();
         let mut edits = vec![(path.clone(), updates.clone())];
@@ -394,4 +399,83 @@ fn tag_queue_uses_fix_tags_album_keys() {
             },
         ]
     );
+}
+
+fn album_with_songs(music: &Path, names: &[&str]) -> (TagAlbum, Vec<(String, Values)>) {
+    let key = album("Record");
+    fs::create_dir_all(music.join(&key.directory)).unwrap();
+    let updates: Values = [(Field::Title, vec!["New title".to_owned()])].into();
+    let edits = names
+        .iter()
+        .map(|name| {
+            let path = format!("{}/{name}", key.directory);
+            fs::write(
+                music.join(&path),
+                include_bytes!("../../tests/data/fixture.flac"),
+            )
+            .unwrap();
+            (path, updates.clone())
+        })
+        .collect();
+    (key, edits)
+}
+
+#[test]
+fn tag_queue_recovers_an_all_skipped_operation_as_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (key, edits) = album_with_songs(dir.path(), &["song.flac"]);
+    let mut db = open(dir.path());
+    let (batch, queued) = db.create_tag_batch("Skipped", &[key]).unwrap().unwrap();
+    assert_eq!(queued, 1);
+    let job = db.claim_tag_job().unwrap().unwrap();
+    let op = db
+        .create_tag_job_retag(job.id, "release", "Record", &edits)
+        .unwrap();
+    db.skip_unstaged_retag(op, &edits[0].0, "in use").unwrap();
+    db.finish_retag(op).unwrap();
+    drop(db);
+
+    let mut db = open(dir.path());
+    db.recover_tag_jobs().unwrap();
+    assert!(db.claim_tag_job().unwrap().is_none());
+    let failed = db.tag_jobs(batch, Failed, 1, 0).unwrap().pop().unwrap();
+    assert_eq!(failed.reason.as_deref(), Some("some files were in use"));
+    assert_eq!(failed.operation_id, Some(op));
+}
+
+#[test]
+fn tag_queue_classifies_a_failed_write_from_its_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (key, edits) = album_with_songs(dir.path(), &["one.flac", "two.flac"]);
+    let mut db = open(dir.path());
+    db.create_tag_batch("Partial", &[key]).unwrap().unwrap();
+    let job = db.claim_tag_job().unwrap().unwrap();
+    let op = db
+        .create_tag_job_retag(job.id, "release", "Record", &edits)
+        .unwrap();
+    let staged = db.stage_retag(op, &edits[0].0, None).unwrap().unwrap();
+    db.commit_retag(staged).unwrap();
+
+    let (status, reason) = db.recover_tag_job_outcome(op, "database error").unwrap();
+    assert_eq!(status, Written);
+    assert!(reason.unwrap().contains("only some files"));
+    db.finish_tag_job(job.id, status, None, Some(op)).unwrap();
+}
+
+#[test]
+fn tag_queue_does_not_recover_past_an_unresolved_interactive_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let music = dir.path().join("music");
+    let (key, edits) = album_with_songs(&music, &["song.flac"]);
+    let database = dir.path().join("library.db");
+    let mut db = Library::open(&database, &music).unwrap();
+    db.create_tag_batch("Queued", &[key]).unwrap().unwrap();
+    db.create_retag("release", "Interactive", &edits).unwrap();
+
+    let away = dir.path().join("away");
+    fs::rename(&music, &away).unwrap();
+    assert!(db.recover_tag_jobs().is_err());
+    fs::rename(&away, &music).unwrap();
+    db.recover_tag_jobs().unwrap();
+    assert!(db.claim_tag_job().unwrap().is_some());
 }

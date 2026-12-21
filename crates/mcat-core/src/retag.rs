@@ -412,6 +412,7 @@ pub struct RetagFile {
 }
 
 const MISSING_AFTER_INTERRUPTION: &str = "missing after interruption";
+pub(crate) const INTERRUPTED: &str = "interrupted";
 const RETAG_UNDOABLE: &str =
     "o.status = 'done' AND f.hash_after IS NOT NULL AND f.original_tags IS NOT NULL
      AND (f.status = 'written'
@@ -747,13 +748,17 @@ impl Library {
         Ok(undo)
     }
 
-    pub fn recover_retags(&mut self) -> LibraryResult<()> {
-        // Starting must not wait for the write lock when there is nothing to recover.
-        if !self.conn.query_row(
+    pub fn has_running_retags(&self) -> LibraryResult<bool> {
+        Ok(self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM retag_operations WHERE status = 'running')",
             [],
-            |row| row.get::<_, bool>(0),
-        )? {
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn recover_retags(&mut self) -> LibraryResult<()> {
+        // Starting must not wait for the write lock when there is nothing to recover.
+        if !self.has_running_retags()? {
             return Ok(());
         }
         let root = match self.root.canonicalize() {
@@ -805,7 +810,7 @@ impl Library {
                                 sync_retag_parent(&source)?;
                                 ("written", None)
                             } else if after.is_none() || (before.is_some() && hash == before) {
-                                ("skipped", Some("interrupted"))
+                                ("skipped", Some(INTERRUPTED))
                             } else {
                                 ("conflict", Some("changed during interruption"))
                             };

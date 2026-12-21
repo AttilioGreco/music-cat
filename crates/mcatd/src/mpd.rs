@@ -43,6 +43,10 @@ mod dupes;
 mod editions;
 #[path = "playlists.rs"]
 mod playlists;
+#[path = "tag_queue.rs"]
+mod tag_queue;
+#[path = "tag_queue_commands.rs"]
+mod tag_queue_commands;
 #[path = "tagger.rs"]
 mod tagger;
 
@@ -98,6 +102,13 @@ const COMMANDS: &[(&str, usize, usize)] = &[
     ("mcat_tag_apply", 2, 2),
     ("mcat_tag_cancel", 1, 1),
     ("mcat_tag_changes", 0, 1),
+    ("mcat_tag_jobs", 0, 3),
+    ("mcat_tag_jobs_resume", 1, 1),
+    ("mcat_tag_jobs_retry", 1, 1),
+    ("mcat_tag_jobs_stop", 1, 1),
+    ("mcat_tag_queue", 3, MANY),
+    ("mcat_tag_queue_all", 0, 0),
+    ("mcat_tag_queue_folders", 1, MANY),
     ("mcat_tag_search", 1, 9),
     ("mcat_tag_tracks", 2, 2),
     ("mcat_tag_undo", 1, 1),
@@ -181,6 +192,7 @@ struct State {
     scanning: bool,
     pending_scan: Option<bool>,
     tag_change: Option<i64>,
+    tag_recovery_pending: bool,
 }
 
 struct OutputSlot {
@@ -207,6 +219,7 @@ pub(crate) struct Server {
     dupes: Mutex<Option<dupes::Search>>,
     editions: Mutex<editions::Search>,
     tag_search: Mutex<Option<tagger::Search>>,
+    tag_queue: tag_queue::Queue,
     // Extension events must not wake bare idle, even if the standard event queue lags.
     dupes_events: watch::Sender<()>,
     tag_events: watch::Sender<()>,
@@ -340,6 +353,7 @@ pub async fn serve_with_paths(
     if last_scan.is_none() {
         server.start_scan(false);
     }
+    let _tag_worker = server.start_tag_worker()?;
     let mut watcher = tokio::task::JoinSet::new();
     let watch_server = Arc::clone(&server);
     watcher.spawn(async move {
@@ -399,9 +413,7 @@ fn create_server(
         config_path,
         metadata,
     } = paths;
-    if let Err(error) = library.recover_retags() {
-        tracing::error!(%error, "Cannot recover tag changes");
-    }
+    let tag_recovery_pending = tag_queue::recover(&mut library).is_err();
     let music_dir = std::path::absolute(music_dir)?;
     let playlists = playlists::Store::new(playlist_dir)?;
     let (events, _) = broadcast::channel(64);
@@ -456,10 +468,12 @@ fn create_server(
             scanning: false,
             pending_scan: None,
             tag_change: None,
+            tag_recovery_pending,
         }),
         dupes: Mutex::default(),
         editions: Mutex::default(),
         tag_search: Mutex::default(),
+        tag_queue: tag_queue::Queue::default(),
         dupes_events: watch::Sender::new(()),
         tag_events: watch::Sender::new(()),
         metadata,
@@ -488,6 +502,13 @@ fn local_only(command: &str) -> bool {
             | "mcat_tag_apply"
             | "mcat_tag_cancel"
             | "mcat_tag_changes"
+            | "mcat_tag_jobs"
+            | "mcat_tag_jobs_resume"
+            | "mcat_tag_jobs_retry"
+            | "mcat_tag_jobs_stop"
+            | "mcat_tag_queue"
+            | "mcat_tag_queue_all"
+            | "mcat_tag_queue_folders"
             | "mcat_tag_search"
             | "mcat_tag_tracks"
             | "mcat_tag_undo"
@@ -890,6 +911,13 @@ impl Server {
             "mcat_tag_apply" => self.apply_tag_change(&args, out)?,
             "mcat_tag_cancel" => self.cancel_tag_search(&args[0])?,
             "mcat_tag_changes" => self.list_tag_changes(&args, out)?,
+            "mcat_tag_jobs" => self.list_tag_jobs(&args, out)?,
+            "mcat_tag_jobs_resume" => self.resume_tag_jobs(&args[0]).await?,
+            "mcat_tag_jobs_retry" => self.retry_tag_job(&args[0]).await?,
+            "mcat_tag_jobs_stop" => self.stop_tag_jobs(&args[0]).await?,
+            "mcat_tag_queue" => self.queue_tags(&args, out).await?,
+            "mcat_tag_queue_all" => self.queue_all_tags(out).await?,
+            "mcat_tag_queue_folders" => self.queue_folder_tags(&args, out).await?,
             "mcat_tag_search" => self.start_tag_search(&args, out)?,
             "mcat_tag_tracks" => self.list_tag_tracks(&args, out)?,
             "mcat_tag_undo" => self.undo_tag_change(&args[0], out)?,
@@ -1217,7 +1245,11 @@ impl Server {
             let pending = state.pending_scan.take();
             state.scanning = pending.is_some();
             let _ = self.events.send("update");
-            let Some(next) = pending else { return };
+            let Some(next) = pending else {
+                drop(state);
+                self.tag_queue.wake();
+                return;
+            };
             force = next;
             let _ = self.events.send("update");
         }

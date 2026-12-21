@@ -157,6 +157,71 @@ tag attuali e proposti, e `mcat_tag_cancel` annulla la ricerca indicata. I
 comandi sono riservati ai client locali e gli aggiornamenti arrivano con
 `idle mcat_tag`. La ricerca successiva sostituisce le proposte in memoria.
 
+### Coda dei tag
+
+All’avvio il daemon ripristina il giornale delle modifiche, risolve i lavori
+rimasti in esecuzione e aggiorna le righe della libreria invalidate dal
+giornale. Se il ripristino fallisce, il lavoratore avvisa nel log e riprova
+ogni 30 secondi prima di prendere lavori. Un solo lavoratore prende gli album
+dei lotti attivi nell’ordine della coda e dorme in attesa di una notifica
+quando non può procedere. Seleziona i brani per cartella, incluse le
+sottocartelle dei dischi, titolo dell’album e artista.
+
+La coda usa la ricerca di «Fix tags» senza condividere il suo stato di
+avanzamento. La ricerca interattiva ha la precedenza all’avvio di un album e
+all’ammissione del risultato. La coda calcola le distanze senza gli ID
+MusicBrainz presenti nei file. Per scrivere richiede una proposta `strong`,
+uno scarto sufficiente dal secondo gruppo e un abbinamento completo con
+distanza inferiore a `0,20` per ogni coppia. Scrive solo i valori condivisi
+dalle edizioni complete del miglior gruppo entro la soglia di ambiguità.
+Non scrive gli ID dell’edizione e delle sue tracce, perché un’edizione
+identica può non essere tra i risultati scaricati. Un titolo cambia solo
+nelle maiuscole o nella punteggiatura, altrimenti restano titolo e ID del
+brano già presenti. Un titolo senza lettere né cifre manda
+l’album in `review`. Se la cartella della musica manca, la coda aspetta.
+Verifica la chiave dell’album dai tag su disco e controlla la presenza di
+file audio fuori indice nelle cartelle dell’album. Prima di scrivere o
+concludere in `unchanged` ricontrolla le cartelle, l’elenco dei brani in
+libreria e i file letti durante la ricerca.
+
+La scrittura usa il giornale associato al lotto e salta i brani in uso. Dopo
+la scrittura rilegge solo i file sostituiti secondo il giornale, aggiorna le
+righe esistenti e notifica i client con `database`. Il costo dipende dai file
+scritti nell’album. Le scansioni richieste dal client o dal monitor del
+filesystem continuano a seguire il percorso normale, che visita tutta la
+libreria anche quando i tag di molti file sono già aggiornati.
+
+L’ammissione della coda prende i lock nell’ordine controllo della coda,
+ricerca interattiva, duplicati, edizioni, stato del daemon. La scrittura usa
+i lock della riproduzione nell’ordine transizioni e stato, dopo aver preparato
+il file. Le ricerche, le attese e il calcolo degli hash non trattengono i lock
+del daemon. Se il servizio è occupato o irraggiungibile il lavoro torna in
+coda con una pausa di cinque minuti prima della prossima presa. Fermare un
+lotto annulla la ricerca o l’attesa e rimette il lavoro in coda. Una scrittura
+già iniziata termina normalmente. Se il processo si chiude mentre il
+giornale è aperto, il ripristino riprende al prossimo avvio.
+
+I comandi MPD della coda sono riservati ai client locali e usano
+`idle mcat_tag` per notificare le transizioni.
+
+- `mcat_tag_queue <directory> <artist> <album> [...]` accoda gli album indicati.
+  `mcat_tag_queue_all` accoda gli album della libreria,
+  `mcat_tag_queue_folders <directory> [...]` quelli dentro le cartelle indicate. La risposta contiene
+  `batch` e `queued`, il numero di lavori aggiunti. Se non viene aggiunto
+  alcun lavoro, il daemon risponde con un `ACK`.
+- `mcat_tag_jobs` restituisce `waiting` (0 o 1) e, durante la pausa per il
+  servizio di ricerca, `wait_seconds` arrotondato per eccesso. Seguono i lotti
+  dal più recente, con `batch`, `status` e il conteggio per ciascuno stato
+  dei lavori. Se un album è in esecuzione, il lotto include
+  `current_directory`, `current_artist` e `current_album`.
+- `mcat_tag_jobs <batch> <status> [offset]` restituisce fino a 100 lavori
+  dello stato richiesto, in ordine di accodamento. Ogni lavoro include
+  `job`, `directory`, `artist`, `album` e, se disponibili, `reason` e
+  `operation`. L'offset parte da zero.
+- `mcat_tag_jobs_stop <batch>` ferma il lotto, `mcat_tag_jobs_resume <batch>`
+  lo riattiva e `mcat_tag_jobs_retry <job>` rimette in coda un lavoro
+  `review` o `failed`. In caso di successo rispondono con `OK`.
+
 ## Player
 
 `mcatd` è la sorgente di verità: coda, brano corrente, stato. Gli output eseguono.

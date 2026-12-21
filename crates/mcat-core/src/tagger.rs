@@ -123,6 +123,8 @@ pub struct Track {
 pub struct Match {
     pub distance: f64,
     pub pairs: Vec<(usize, usize)>,
+    /// The distance for each entry in `pairs`, in the same order.
+    pub pair_distances: Vec<f64>,
     pub extra_songs: Vec<usize>,
     pub missing_tracks: Vec<usize>,
 }
@@ -316,7 +318,7 @@ fn ascii_key(text: &str) -> String {
         .collect()
 }
 
-pub(crate) fn text_key(text: &str) -> String {
+pub fn text_key(text: &str) -> String {
     static LATIN: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[\p{Latin}\p{M}]+").expect("valid Latin script pattern"));
     let folded = if text.is_ascii() {
@@ -493,7 +495,7 @@ fn match_release_in_year(songs: &[Song], release: &Release, current_year: i32) -
                 .collect()
         })
         .collect();
-    let mut pairs = hungarian(&costs);
+    let pairs = hungarian(&costs);
 
     let terms = search_terms(songs);
     let mut distance = Distance::default();
@@ -526,18 +528,23 @@ fn match_release_in_year(songs: &[Song], release: &Release, current_year: i32) -
 
     let mut matched_songs = vec![false; songs.len()];
     let mut matched_tracks = vec![false; tracks.len()];
-    for (row, column) in &mut pairs {
-        if transposed {
-            std::mem::swap(row, column);
-        }
-        distance.add(
-            2.0,
-            track_distance(&songs[*row], &tracks[*column], release.various_artists),
-        );
-        matched_songs[*row] = true;
-        matched_tracks[*column] = true;
-    }
-    pairs.sort_unstable();
+    let mut scored: Vec<_> = pairs
+        .into_iter()
+        .map(|(row, column)| {
+            let (song, track) = if transposed {
+                (column, row)
+            } else {
+                (row, column)
+            };
+            let score = track_distance(&songs[song], &tracks[track], release.various_artists);
+            distance.add(2.0, score);
+            matched_songs[song] = true;
+            matched_tracks[track] = true;
+            ((song, track), score)
+        })
+        .collect();
+    scored.sort_unstable_by_key(|&(pair, _)| pair);
+    let (pairs, pair_distances) = scored.into_iter().unzip();
     let extra_songs: Vec<_> = unmatched(matched_songs);
     let missing_tracks: Vec<_> = unmatched(matched_tracks);
     distance.add(0.9 * missing_tracks.len() as f64, 1.0);
@@ -545,6 +552,7 @@ fn match_release_in_year(songs: &[Song], release: &Release, current_year: i32) -
     Some(Match {
         distance: distance.value(),
         pairs,
+        pair_distances,
         extra_songs,
         missing_tracks,
     })
@@ -656,6 +664,52 @@ mod tests {
                     "{a:?} vs {b:?}: expected {expected}, got {actual}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn pair_distance_examples() {
+        let (songs, mut release) = fixture();
+        release.tracks.truncate(1);
+        release.tracks[0].title = "Home!".into();
+        release.various_artists = true;
+        for (case, title, artist, extra_seconds, expected) in [
+            ("punctuation", "Home", "Nirvana", 0, 0.000),
+            ("remaster", "Home (Remastered)", "Nirvana", 0, 0.071),
+            (
+                "featured artist in title",
+                "Home feat. Guest",
+                "Nirvana",
+                0,
+                0.023,
+            ),
+            (
+                "featured artist in credit",
+                "Home",
+                "Nirvana feat. Guest",
+                0,
+                0.013,
+            ),
+            ("five seconds longer", "Home", "Nirvana", 5, 0.000),
+            (
+                "remaster with guest and duration",
+                "Home (Remastered)",
+                "Nirvana feat. Guest",
+                5,
+                0.084,
+            ),
+            ("unrelated title", "ZZZZZZZZ", "Nirvana", 0, 0.333),
+        ] {
+            let mut song = songs[0].clone();
+            song.title = title.into();
+            song.artist = artist.into();
+            song.duration += Duration::from_secs(extra_seconds);
+            let matched = match_release(&[song], &release).unwrap();
+            let [actual] = matched.pair_distances[..] else {
+                panic!("expected one pair")
+            };
+            assert!((actual - expected).abs() < 0.0006, "{case}: {actual:.6}");
+            assert_eq!(actual < 0.20, case != "unrelated title", "{case}");
         }
     }
 

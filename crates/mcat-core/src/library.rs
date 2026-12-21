@@ -228,16 +228,7 @@ impl Library {
                     Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
                 })?
                 .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-            let mut save = tx.prepare(
-                "INSERT INTO tracks (path, mtime, title, artist, album, album_artist, genre,
-                    date, track_no, disc_no, duration_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                 ON CONFLICT(path) DO UPDATE SET
-                    mtime = excluded.mtime, title = excluded.title, artist = excluded.artist,
-                    album = excluded.album, album_artist = excluded.album_artist,
-                    genre = excluded.genre, date = excluded.date, track_no = excluded.track_no,
-                    disc_no = excluded.disc_no, duration_ms = excluded.duration_ms",
-            )?;
+            let mut save = tx.prepare(SAVE_TRACK)?;
             for entry in WalkDir::new(&self.root).follow_links(true) {
                 let entry = match entry {
                     Ok(entry) => entry,
@@ -276,13 +267,7 @@ impl Library {
                 }
                 let path = path.replace(std::path::MAIN_SEPARATOR, "/");
                 let modified = entry.metadata()?.modified()?;
-                let mtime = match modified.duration_since(UNIX_EPOCH) {
-                    Ok(elapsed) => elapsed.as_secs() as i64,
-                    Err(error) => {
-                        let elapsed = error.duration();
-                        -(elapsed.as_secs() as i64) - i64::from(elapsed.subsec_nanos() != 0)
-                    }
-                };
+                let mtime = track_mtime(modified);
                 // A failed tag read leaves the previous row available for the next scan.
                 let previous = unseen.remove(&path);
                 if !force && previous == Some(mtime) {
@@ -295,21 +280,7 @@ impl Library {
                         continue;
                     }
                 };
-                let tag = audio_tag(&audio);
-                let date = tag.and_then(tag_date);
-                save.execute(params![
-                    path,
-                    mtime,
-                    tag.and_then(Accessor::title).as_deref(),
-                    tag.and_then(Accessor::artist).as_deref(),
-                    tag.and_then(Accessor::album).as_deref(),
-                    tag.and_then(|tag| tag.get_string(ItemKey::AlbumArtist)),
-                    tag.and_then(Accessor::genre).as_deref(),
-                    date,
-                    tag.and_then(Accessor::track),
-                    tag.and_then(Accessor::disk),
-                    audio.properties().duration().as_millis() as i64,
-                ])?;
+                save_track(&mut save, &path, mtime, &audio)?;
                 if previous.is_some() {
                     stats.updated += 1;
                 } else {
@@ -324,6 +295,47 @@ impl Library {
         }
         tx.commit()?;
         Ok(stats)
+    }
+
+    /// Reindex the written paths, including replacements within the same second.
+    /// Startup also picks up rows invalidated by an interrupted journal operation.
+    pub fn refresh_retagged_tracks(&mut self, operation: Option<i64>) -> Result<usize> {
+        let paths = match operation {
+            Some(id) => {
+                let mut query = self.conn.prepare(
+                    "SELECT path FROM retag_files WHERE operation_id = ?1 AND status = 'written'",
+                )?;
+                query
+                    .query_map([id], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            }
+            None => {
+                let mut query = self
+                    .conn
+                    .prepare("SELECT path FROM tracks WHERE mtime = ?1")?;
+                query
+                    .query_map([i64::MIN], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            }
+        };
+        let mut updated = 0;
+        let mut save = self.conn.prepare(SAVE_TRACK)?;
+        for path in paths {
+            let file = self.root.join(&path);
+            let audio = fs::metadata(&file)
+                .map_err(Error::from)
+                .and_then(|meta| Ok((track_mtime(meta.modified()?), read_audio(&file)?)));
+            match audio {
+                Ok((mtime, audio)) => {
+                    save_track(&mut save, &path, mtime, &audio)?;
+                    updated += 1;
+                }
+                // Follow the scan's policy for unreadable audio. The invalidated row
+                // remains eligible for refresh when the file is available again.
+                Err(error) => tracing::warn!(path, %error, "Cannot refresh retagged track"),
+            }
+        }
+        Ok(updated)
     }
 
     pub fn track(&self, id: i64) -> Result<Option<Track>> {
@@ -436,6 +448,50 @@ fn append_filters(sql: &mut String, filters: &[(Tag, String)], substring: bool) 
             sql.push_str(&format!(" AND {column} = ?"));
         }
     }
+}
+
+const SAVE_TRACK: &str =
+    "INSERT INTO tracks (path, mtime, title, artist, album, album_artist, genre,
+                    date, track_no, disc_no, duration_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(path) DO UPDATE SET
+                    mtime = excluded.mtime, title = excluded.title, artist = excluded.artist,
+                    album = excluded.album, album_artist = excluded.album_artist,
+                    genre = excluded.genre, date = excluded.date, track_no = excluded.track_no,
+                    disc_no = excluded.disc_no, duration_ms = excluded.duration_ms";
+
+fn track_mtime(modified: std::time::SystemTime) -> i64 {
+    match modified.duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => elapsed.as_secs() as i64,
+        Err(error) => {
+            let elapsed = error.duration();
+            -(elapsed.as_secs() as i64) - i64::from(elapsed.subsec_nanos() != 0)
+        }
+    }
+}
+
+fn save_track(
+    save: &mut rusqlite::Statement<'_>,
+    path: &str,
+    mtime: i64,
+    audio: &TaggedFile,
+) -> Result<()> {
+    let tag = audio_tag(audio);
+    let date = tag.and_then(tag_date);
+    save.execute(params![
+        path,
+        mtime,
+        tag.and_then(Accessor::title).as_deref(),
+        tag.and_then(Accessor::artist).as_deref(),
+        tag.and_then(Accessor::album).as_deref(),
+        tag.and_then(|tag| tag.get_string(ItemKey::AlbumArtist)),
+        tag.and_then(Accessor::genre).as_deref(),
+        date,
+        tag.and_then(Accessor::track),
+        tag.and_then(Accessor::disk),
+        audio.properties().duration().as_millis() as i64,
+    ])?;
+    Ok(())
 }
 
 pub(crate) fn read_audio(path: &Path) -> Result<TaggedFile> {

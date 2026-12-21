@@ -12,4 +12,6 @@ First release, with packages for Linux, Windows and Macs with Apple Silicon.
 - One button in the window, or `mcat dupes --trash-all`, moves the extra copies of all duplicate groups to the desktop trash without prompting.
 - "Fix tags" compares an album with MusicBrainz. It only shows the differences: it does not change files yet.
 - Album lookup retries MusicBrainz rate limits, server errors, timeouts, and connection failures with cancellable backoff. The `[metadata]` backend defaults to MusicBrainz.
+- The daemon processes persisted tag batches in the background. It journals strong, unambiguous matches, sends uncertain albums to review, and refreshes the tracks it writes.
+- Local MPD clients can queue selected albums or the whole library, inspect batch progress and paged jobs, stop and resume batches, and retry jobs.
 - The service starts at login. `mcat status` and the About box show which version is running.

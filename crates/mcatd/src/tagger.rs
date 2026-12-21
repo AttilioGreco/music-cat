@@ -12,6 +12,7 @@ use std::{
 
 use mcat_core::{
     Library, Track,
+    jobs::TagAlbum,
     retag::{self, Field, RetagChange, Values},
     tagger::{
         Confidence, Match, Ranking, Release, SearchTerms, Song, rank, read_song, search_terms,
@@ -27,17 +28,18 @@ use super::{
 use crate::metadata::{Error as MetadataError, check_cancel, normalize_uuid};
 
 pub(super) const SUBSYSTEM: &str = "mcat_tag";
-const MAX_SONGS: usize = 300;
+pub(super) const MAX_SONGS: usize = 300;
 const MAX_HITS: usize = 5;
 const MAX_EXTRA_EDITIONS: usize = 3;
 // Distances are compared before rounding similarity for display.
-const AMBIGUOUS_GAP: f64 = 0.05;
+pub(super) const AMBIGUOUS_GAP: f64 = 0.05;
 const NO_SEARCH: Error = Error(50, "no such search");
 const NO_CHANGE: Error = Error(50, "no such change");
 const CHANGE_BUSY: Error = Error(56, "a tag change is already running");
 
 #[derive(Default)]
-struct Options {
+pub(super) struct Options {
+    unattended: Option<TagAlbum>,
     only: Option<String>,
     artist: Option<String>,
     album: Option<String>,
@@ -45,6 +47,13 @@ struct Options {
 }
 
 impl Options {
+    pub(super) fn unattended(album: TagAlbum) -> Self {
+        Self {
+            unattended: Some(album),
+            ..Self::default()
+        }
+    }
+
     fn parse(args: &[String]) -> Result<Self> {
         let mut options = Self::default();
         let (pairs, remainder) = args.as_chunks::<2>();
@@ -90,12 +99,12 @@ enum State {
     Cancelled,
 }
 
-struct Proposals {
+pub(super) struct Proposals {
     paths: Vec<String>,
     songs: Vec<Song>,
     frozen: Vec<Frozen>,
     releases: Vec<Release>,
-    ranking: Ranking,
+    pub(super) ranking: Ranking,
 }
 
 struct Frozen {
@@ -103,7 +112,29 @@ struct Frozen {
     values: std::result::Result<Values, String>,
 }
 
-type Expected = HashMap<String, (Metadata, Option<String>)>;
+pub(super) type Expected = HashMap<String, (Metadata, Option<String>)>;
+
+pub(super) enum Progress<'a> {
+    Skipped(usize),
+    Terms(&'a str, &'a str),
+    Total(usize),
+    More(usize),
+    Done,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum SearchError {
+    #[error(transparent)]
+    Metadata(#[from] MetadataError),
+    #[error("songs changed or unreadable, update the library")]
+    Unreadable,
+    #[error("no artist or album in the tags: give them by hand")]
+    NoTerms,
+}
+
+pub(super) fn ambiguous(gap: Option<f64>) -> bool {
+    gap.is_some_and(|gap| gap < AMBIGUOUS_GAP)
+}
 
 impl Server {
     pub(super) fn start_tag_search(
@@ -191,7 +222,18 @@ impl Server {
         let worker = Arc::clone(self);
         let worker_cancel = Arc::clone(&cancel);
         let task = tokio::task::spawn_blocking(move || {
-            worker.find_tag_proposals(tracks, options, &worker_cancel)
+            worker.find_tag_proposals(tracks, options, &worker_cancel, |progress| {
+                worker.update_tag_search(|search| match progress {
+                    Progress::Skipped(count) => search.skipped = count,
+                    Progress::Terms(artist, album) => {
+                        search.artist = artist.to_owned();
+                        search.album = album.to_owned();
+                    }
+                    Progress::Total(count) => search.total = count,
+                    Progress::More(count) => search.total += count,
+                    Progress::Done => search.done += 1,
+                });
+            })
         });
         let server = Arc::clone(self);
         tokio::spawn(async move {
@@ -210,6 +252,7 @@ impl Server {
                     }
                 };
             });
+            server.tag_queue.wake();
         });
         let _ = writeln!(out, "search: {id}");
         Ok(())
@@ -222,12 +265,17 @@ impl Server {
         let _ = self.tag_events.send(());
     }
 
-    fn find_tag_proposals(
+    pub(super) fn tag_search_running(slot: Option<&Search>) -> bool {
+        slot.is_some_and(|search| matches!(search.state, State::Searching))
+    }
+
+    pub(super) fn find_tag_proposals(
         &self,
         tracks: Vec<Track>,
         options: Options,
         cancel: &AtomicBool,
-    ) -> anyhow::Result<Proposals> {
+        progress: impl Fn(Progress<'_>),
+    ) -> std::result::Result<Proposals, SearchError> {
         let root = self.music_dir.canonicalize().ok();
         let mut paths = Vec::new();
         let mut songs = Vec::new();
@@ -240,10 +288,23 @@ impl Server {
             if let Some(root) = &root
                 && let Some(metadata) = library_file_metadata(root, &track)
                 && let Some(file) = VerifiedFile::from_metadata(root, &track.path, &metadata)
-                && let Ok(song) = read_song(&file.path)
+                && let Ok(mut song) = read_song(&file.path)
             {
+                if let Some(album) = &options.unattended {
+                    if !album.matches(
+                        &track.path,
+                        Some(&song.album_artist),
+                        Some(&song.artist),
+                        &song.album,
+                    ) {
+                        return Err(SearchError::Unreadable);
+                    }
+                    if song.album_artist.trim().is_empty() {
+                        song.album_artist.clear();
+                    }
+                }
                 let values = retag::read_values(&file.path).map_err(|error| error.to_string());
-                if file.unchanged() {
+                if file.unchanged() && (options.unattended.is_none() || values.is_ok()) {
                     paths.push(track.path);
                     songs.push(song);
                     frozen.push(Frozen { metadata, values });
@@ -252,18 +313,17 @@ impl Server {
             }
             skipped += 1;
         }
-        self.update_tag_search(|search| search.skipped = skipped);
+        progress(Progress::Skipped(skipped));
         check_cancel(cancel)?;
-        anyhow::ensure!(
-            !songs.is_empty(),
-            "songs changed or unreadable, update the library"
-        );
+        if songs.is_empty() || (options.unattended.is_some() && skipped > 0) {
+            return Err(SearchError::Unreadable);
+        }
 
         let client = &self.metadata;
         let mut releases = Vec::new();
         let fetch = |id: &str, required: bool| match client.release(id, cancel) {
             Ok(release) => {
-                self.update_tag_search(|search| search.done += 1);
+                progress(Progress::Done);
                 Ok(Some(release))
             }
             Err(MetadataError::NotFound) if !required => Ok(None),
@@ -287,6 +347,14 @@ impl Server {
             mut album,
             mut various_artists,
         } = search_terms(&songs);
+        if options.unattended.is_some() {
+            // A tagged release can be fetched, but IDs on disk cannot corroborate it.
+            for song in &mut songs {
+                song.release_id = None;
+                song.recording_id = None;
+                song.release_track_id = None;
+            }
+        }
         if let Some(value) = options.artist {
             various_artists = value.trim().eq_ignore_ascii_case("Various Artists");
             artist = value;
@@ -294,21 +362,17 @@ impl Server {
         if let Some(value) = options.album {
             album = value;
         }
-        self.update_tag_search(|search| {
-            search.artist.clone_from(&artist);
-            search.album.clone_from(&album);
-        });
+        progress(Progress::Terms(&artist, &album));
         let have_words = !artist.trim().is_empty() || !album.trim().is_empty();
-        anyhow::ensure!(
-            have_words || release_id.is_some(),
-            "no artist or album in the tags: give them by hand"
-        );
+        if !have_words && release_id.is_none() {
+            return Err(SearchError::NoTerms);
+        }
 
         let mut seen = HashSet::new();
         if let Some(id) = release_id {
             seen.insert(id.to_ascii_lowercase());
             if !have_words {
-                self.update_tag_search(|search| search.total = 1);
+                progress(Progress::Total(1));
             }
             releases.extend(fetch(&id, false)?);
         }
@@ -319,7 +383,7 @@ impl Server {
                 .filter(|hit| seen.insert(hit.id.to_ascii_lowercase()))
                 .take(MAX_HITS)
                 .collect();
-            self.update_tag_search(|search| search.total = seen.len());
+            progress(Progress::Total(seen.len()));
             for hit in hits {
                 releases.extend(fetch(&hit.id, false)?);
             }
@@ -348,7 +412,7 @@ impl Server {
                     .take(MAX_EXTRA_EDITIONS)
                     .collect();
                 if !hits.is_empty() {
-                    self.update_tag_search(|search| search.total += hits.len());
+                    progress(Progress::More(hits.len()));
                     for hit in hits {
                         releases.extend(fetch(&hit.id, false)?);
                     }
@@ -430,24 +494,7 @@ impl Server {
         let (release_id, label, edits, expected) = {
             let slot = self.tag_search.lock().unwrap();
             let (proposals, release, matched) = proposal(slot.as_ref(), id, index)?;
-            let mut edits = Vec::new();
-            let mut expected = Expected::new();
-            for &(song, track) in &matched.pairs {
-                let path = &proposals.paths[song];
-                let frozen = &proposals.frozen[song];
-                let (values, refusal) = match &frozen.values {
-                    Ok(old) => {
-                        let new = retag::changes(old, release, &release.tracks[track]);
-                        if new.is_empty() {
-                            continue;
-                        }
-                        (new, None)
-                    }
-                    Err(reason) => (Values::new(), Some(reason.clone())),
-                };
-                edits.push((path.clone(), values));
-                expected.insert(path.clone(), (frozen.metadata.clone(), refusal));
-            }
+            let (edits, expected) = proposals.edits(release, matched);
             (
                 release.id.clone(),
                 format!("{} - {}", release.artist, release.title),
@@ -477,7 +524,8 @@ impl Server {
     }
 
     pub(super) fn tag_change_busy(&self) -> Result<()> {
-        if self.state.lock().unwrap().tag_change.is_some() {
+        let state = self.state.lock().unwrap();
+        if state.tag_change.is_some() || state.tag_recovery_pending {
             return Err(CHANGE_BUSY);
         }
         Ok(())
@@ -489,33 +537,46 @@ impl Server {
         expected: Expected,
         create: impl FnOnce(&mut Library) -> Result<i64>,
     ) -> Result<()> {
-        let id = {
-            // Mutation admission takes dupes, editions, then state. Playback takes
-            // transitions before state and never needs the search locks.
-            let dupes = self.dupes.lock().unwrap();
-            let editions = self.editions.lock().unwrap();
-            let mut state = self.state.lock().unwrap();
-            if state.tag_change.is_some() {
+        let id = self.with_tag_mutation(|state| {
+            if state.tag_recovery_pending {
                 return Err(CHANGE_BUSY);
             }
-            if let Some(dupes) = dupes.as_ref() {
-                dupes.trash_busy()?;
-            }
-            editions.trash_busy()?;
-            if state.scanning {
-                return Err(Error(56, "the library is being updated, try again"));
-            }
             let id = create(&mut state.library)?;
-            state.tag_change = Some(id);
-            state.scanning = true;
-            let _ = self.events.send("update");
-            let _ = self.tag_events.send(());
-            id
-        };
+            self.reserve_tag_change(state, id);
+            Ok(id)
+        })??;
         let _ = writeln!(out, "change: {id}");
         let server = Arc::clone(self);
         tokio::task::spawn_blocking(move || server.run_tag_change(id, &expected));
         Ok(())
+    }
+
+    pub(super) fn with_tag_mutation<T>(
+        &self,
+        admit: impl FnOnce(&mut super::State) -> T,
+    ) -> Result<T> {
+        // Mutation admission takes dupes, editions, then state.
+        let dupes = self.dupes.lock().unwrap();
+        let editions = self.editions.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        if state.tag_change.is_some() {
+            return Err(CHANGE_BUSY);
+        }
+        if let Some(dupes) = dupes.as_ref() {
+            dupes.trash_busy()?;
+        }
+        editions.trash_busy()?;
+        if state.scanning {
+            return Err(Error(56, "the library is being updated, try again"));
+        }
+        Ok(admit(&mut state))
+    }
+
+    pub(super) fn reserve_tag_change(&self, state: &mut super::State, id: i64) {
+        state.tag_change = Some(id);
+        state.scanning = true;
+        let _ = self.events.send("update");
+        let _ = self.tag_events.send(());
     }
 
     fn run_tag_change(self: &Arc<Self>, id: i64, expected: &Expected) {
@@ -534,6 +595,8 @@ impl Server {
         let mut state = self.state.lock().unwrap();
         state.tag_change = None;
         let _ = self.tag_events.send(());
+        drop(state);
+        self.tag_queue.wake();
     }
 
     pub(super) fn recover_tag_changes(&self) {
@@ -547,7 +610,7 @@ impl Server {
         }
     }
 
-    fn write_tag_change(&self, id: i64, expected: &Expected) -> mcat_core::Result<()> {
+    pub(super) fn write_tag_change(&self, id: i64, expected: &Expected) -> mcat_core::Result<()> {
         let mut library = Library::open(&self.db_path, &self.music_dir)?;
         let mut interrupted = false;
         for file in library.retag_files(id)? {
@@ -727,23 +790,132 @@ fn list_change(change: &RetagChange, active: Option<i64>, out: &mut Vec<u8>) {
     );
 }
 
-fn text(out: &mut Vec<u8>, key: &str, value: &str) {
+pub(super) fn text(out: &mut Vec<u8>, key: &str, value: &str) {
     let _ = writeln!(out, "{key}: {}", tag(value));
 }
 
-fn optional_text(out: &mut Vec<u8>, key: &str, value: Option<&str>) {
+pub(super) fn optional_text(out: &mut Vec<u8>, key: &str, value: Option<&str>) {
     if let Some(value) = value.filter(|value| !value.is_empty()) {
         text(out, key, value);
     }
 }
 
-fn optional_number(out: &mut Vec<u8>, key: &str, value: Option<impl std::fmt::Display>) {
+pub(super) fn optional_number(out: &mut Vec<u8>, key: &str, value: Option<impl std::fmt::Display>) {
     if let Some(value) = value {
         let _ = writeln!(out, "{key}: {value}");
     }
 }
 
 impl Proposals {
+    pub(super) fn best_group(&self) -> impl Iterator<Item = (&Release, &Match)> {
+        self.ranking.albums.first().into_iter().flat_map(|album| {
+            album
+                .releases
+                .iter()
+                .map(|(index, matched)| (&self.releases[*index], matched))
+        })
+    }
+
+    /// Titles without letters or digits all compare equal, so they cannot confirm a match.
+    pub(super) fn has_untitled_song(&self) -> bool {
+        self.frozen.iter().any(|frozen| {
+            frozen.values.as_ref().is_ok_and(|values| {
+                let title = values.get(&Field::Title).map(|title| title.join(" "));
+                mcat_core::tagger::text_key(title.as_deref().unwrap_or_default()).is_empty()
+            })
+        })
+    }
+
+    pub(super) fn paths(&self) -> &[String] {
+        &self.paths
+    }
+
+    pub(super) fn files_unchanged(&self, root: &std::path::Path) -> bool {
+        root.canonicalize().is_ok_and(|root| {
+            self.paths.iter().zip(&self.frozen).all(|(path, frozen)| {
+                VerifiedFile::from_metadata(&root, path, &frozen.metadata)
+                    .is_some_and(|file| file.unchanged())
+            })
+        })
+    }
+
+    pub(super) fn edits(
+        &self,
+        release: &Release,
+        matched: &Match,
+    ) -> (Vec<(String, Values)>, Expected) {
+        let mut edits = Vec::new();
+        let mut expected = Expected::new();
+        for &(song, track) in &matched.pairs {
+            let path = &self.paths[song];
+            let frozen = &self.frozen[song];
+            let (values, refusal) = match &frozen.values {
+                Ok(old) => {
+                    let new = retag::changes(old, release, &release.tracks[track]);
+                    if new.is_empty() {
+                        continue;
+                    }
+                    (new, None)
+                }
+                Err(reason) => (Values::new(), Some(reason.clone())),
+            };
+            edits.push((path.clone(), values));
+            expected.insert(path.clone(), (frozen.metadata.clone(), refusal));
+        }
+        (edits, expected)
+    }
+
+    /// Keeps the edits every close pressing agrees on. A title may only change in case or
+    /// punctuation: other pressings add "(remix)" or merge parts, which only a person can judge.
+    /// Release-specific IDs are never written.
+    pub(super) fn unattended_edits(
+        &self,
+        candidates: &[(&Release, &Match)],
+    ) -> (Vec<(String, Values)>, Expected) {
+        let Some((&(release, matched), others)) = candidates.split_first() else {
+            return (Vec::new(), Expected::new());
+        };
+        let (mut edits, mut expected) = self.edits(release, matched);
+        for &(release, matched) in others {
+            let (other, _) = self.edits(release, matched);
+            let other: HashMap<_, _> = other.into_iter().collect();
+            edits.retain_mut(|(path, values)| {
+                values.retain(|field, value| {
+                    other.get(path).and_then(|values| values.get(field)) == Some(value)
+                });
+                if values.is_empty() {
+                    expected.remove(path);
+                }
+                !values.is_empty()
+            });
+        }
+        let title_key =
+            |title: &[String]| mcat_core::tagger::text_key(&title.join(" ").to_lowercase());
+        edits.retain_mut(|(path, values)| {
+            if values.is_empty() {
+                return true;
+            }
+            // Only a few search hits are fetched, so an identical pressing may be missing.
+            values.remove(&Field::ReleaseId);
+            values.remove(&Field::ReleaseTrackId);
+            if let Some(title) = values.get(&Field::Title) {
+                let index = self.paths.iter().position(|known| known == path);
+                let old = index.and_then(|index| self.frozen[index].values.as_ref().ok());
+                let old = old.and_then(|old| old.get(&Field::Title));
+                // Different words can mean another recording, such as a remix or a live take.
+                if !old.is_some_and(|old| title_key(old) == title_key(title)) {
+                    values.remove(&Field::Title);
+                    values.remove(&Field::RecordingId);
+                }
+            }
+            if values.is_empty() {
+                expected.remove(path);
+            }
+            !values.is_empty()
+        });
+        (edits, expected)
+    }
+
     fn list(&self, out: &mut Vec<u8>) {
         let confidence = if self.ranking.albums.is_empty() {
             "none"
@@ -754,10 +926,7 @@ impl Proposals {
                 Confidence::Low => "low",
             }
         };
-        let ambiguous = self
-            .ranking
-            .runner_up_gap
-            .is_some_and(|gap| gap < AMBIGUOUS_GAP);
+        let ambiguous = ambiguous(self.ranking.runner_up_gap);
         let _ = write!(
             out,
             "confidence: {confidence}\nambiguous: {}\n",
@@ -949,6 +1118,7 @@ mod tests {
         fs::create_dir_all(music.join("records")).unwrap();
         for &(name, title, album, track) in songs {
             let path = music.join("records").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
             let kind = if name.ends_with(".flac") {
                 fs::write(
                     &path,
@@ -1030,6 +1200,12 @@ mod tests {
         )
         .unwrap()
     }
+
+    #[path = "tag_queue_tests.rs"]
+    mod queue_tests;
+
+    #[path = "tag_queue_protocol_tests.rs"]
+    mod queue_protocol_tests;
 
     async fn greet(client: &mut Client) {
         let mut line = String::new();
@@ -1181,6 +1357,7 @@ mod tests {
         let matched = Match {
             distance: 0.0,
             pairs: vec![(0, 0)],
+            pair_distances: vec![0.0],
             extra_songs: vec![],
             missing_tracks: vec![],
         };

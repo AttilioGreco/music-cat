@@ -552,6 +552,20 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn with_bodies(responses: Vec<(&'static str, &'static str, String)>) -> Self {
+            Self::with_gate(responses, None)
+        }
+
+        pub(crate) fn with_first_response_held(
+            responses: Vec<(&'static str, &'static str, String)>,
+        ) -> (Self, mpsc::Sender<()>) {
+            let (release, gate) = mpsc::channel();
+            (Self::with_gate(responses, Some(gate)), release)
+        }
+
+        fn with_gate(
+            responses: Vec<(&'static str, &'static str, String)>,
+            mut gate: Option<mpsc::Receiver<()>>,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}/", listener.local_addr().unwrap());
             listener.set_nonblocking(true).unwrap();
@@ -584,6 +598,13 @@ pub(crate) mod tests {
                         request.push_str(&line);
                     }
                     let received = Instant::now();
+                    let held = gate.take();
+                    if let Some(gate) = &held {
+                        send.send((request.clone(), received, received)).unwrap();
+                        if gate.recv_timeout(Duration::from_secs(3)).is_err() {
+                            return;
+                        }
+                    }
                     let (status, headers, body) =
                         responses
                             .next()
@@ -607,7 +628,9 @@ pub(crate) mod tests {
                     }
                     let replied = Instant::now();
                     stream.write_all(body.as_bytes()).unwrap();
-                    send.send((request, received, replied)).unwrap();
+                    if held.is_none() {
+                        send.send((request, received, replied)).unwrap();
+                    }
                 }
             });
             Self {

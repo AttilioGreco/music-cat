@@ -4,8 +4,9 @@ use rusqlite::{
     Connection, OptionalExtension, Row, TransactionBehavior, params,
     types::{FromSql, FromSqlError, FromSqlResult, ValueRef},
 };
+use walkdir::WalkDir;
 
-use crate::{Error, Library, Result};
+use crate::{Error, Library, Result, Track, library::is_audio, retag::INTERRUPTED};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TagAlbum {
@@ -14,11 +15,34 @@ pub struct TagAlbum {
     pub album: String,
 }
 
+impl TagAlbum {
+    pub fn matches(
+        &self,
+        path: &str,
+        album_artist: Option<&str>,
+        artist: Option<&str>,
+        title: &str,
+    ) -> bool {
+        album_key(path, album_artist, artist, title)
+            == Some((&self.directory, &self.artist, &self.album))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TagBatchStatus {
     Active,
     Stopped,
     Done,
+}
+
+impl TagBatchStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Stopped => "stopped",
+            Self::Done => "done",
+        }
+    }
 }
 
 impl FromSql for TagBatchStatus {
@@ -67,13 +91,23 @@ impl TagJobStatus {
     }
 }
 
-impl FromSql for TagJobStatus {
-    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        let status = value.as_str()?;
+impl std::str::FromStr for TagJobStatus {
+    type Err = ();
+
+    fn from_str(status: &str) -> std::result::Result<Self, Self::Err> {
         Self::ALL
             .into_iter()
             .find(|candidate| candidate.as_str() == status)
-            .ok_or(FromSqlError::InvalidType)
+            .ok_or(())
+    }
+}
+
+impl FromSql for TagJobStatus {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        value
+            .as_str()?
+            .parse()
+            .map_err(|()| FromSqlError::InvalidType)
     }
 }
 
@@ -154,8 +188,12 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
 }
 
 impl Library {
-    /// Returns None when every requested album already has a queued or running job.
-    pub fn create_tag_batch(&mut self, label: &str, albums: &[TagAlbum]) -> Result<Option<i64>> {
+    /// Returns the batch ID and the number of jobs inserted, or None if all were duplicates.
+    pub fn create_tag_batch(
+        &mut self,
+        label: &str,
+        albums: &[TagAlbum],
+    ) -> Result<Option<(i64, usize)>> {
         if albums.is_empty() {
             return Err(Error::TagQueue("no albums to queue".into()));
         }
@@ -190,7 +228,7 @@ impl Library {
             return Ok(None);
         }
         tx.commit()?;
-        Ok(Some(batch))
+        Ok(Some((batch, position as usize)))
     }
 
     /// Lists the distinct album keys for which the Albums page offers Fix tags.
@@ -202,29 +240,82 @@ impl Library {
         let mut albums = BTreeSet::new();
         while let Some(row) = rows.next()? {
             let path: String = row.get(0)?;
-            let directory = album_directory(&path);
             let title: String = row.get(3)?;
-            let album = title.trim();
-            if directory.is_empty() || album.is_empty() {
-                continue;
-            }
             let album_artist: Option<String> = row.get(1)?;
             let artist: Option<String> = row.get(2)?;
-            let artist = album_artist
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| artist.as_deref().unwrap_or_default().trim());
-            albums.insert(TagAlbum {
-                directory: directory.into(),
-                artist: artist.into(),
-                album: album.into(),
-            });
+            if let Some((directory, artist, album)) =
+                album_key(&path, album_artist.as_deref(), artist.as_deref(), &title)
+            {
+                albums.insert(TagAlbum {
+                    directory: directory.into(),
+                    artist: artist.into(),
+                    album: album.into(),
+                });
+            }
         }
         Ok(albums.into_iter().collect())
     }
 
+    pub fn tag_album_tracks(&self, album: &TagAlbum) -> Result<Vec<Track>> {
+        let mut tracks = self.tracks_under(&album.directory)?;
+        tracks.retain(|track| {
+            album.matches(
+                &track.path,
+                track.album_artist.as_deref(),
+                track.artist.as_deref(),
+                track.album.as_deref().unwrap_or_default(),
+            )
+        });
+        Ok(tracks)
+    }
+
+    pub fn tag_album_has_unindexed_audio(&self, album: &TagAlbum) -> Result<bool> {
+        let mut indexed = self
+            .conn
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM tracks WHERE path = ?1)")?;
+        // Every track in the key lives here or in one of these disc directories.
+        let entries = WalkDir::new(self.root.join(&album.directory))
+            .follow_links(true)
+            .max_depth(2)
+            .into_iter()
+            .filter_entry(|entry| {
+                entry.depth() != 1
+                    || !entry.file_type().is_dir()
+                    || entry.file_name().to_str().is_some_and(is_disc_folder)
+            });
+        for entry in entries {
+            let entry = entry?;
+            if entry.depth() == 0 && !entry.file_type().is_dir() {
+                return Err(Error::InvalidRoot(entry.into_path()));
+            }
+            if !entry.file_type().is_file() || !is_audio(entry.path()) {
+                continue;
+            }
+            let path = entry
+                .path()
+                .strip_prefix(&self.root)
+                .expect("walk root prefix");
+            let Some(path) = path.to_str() else {
+                return Ok(true);
+            };
+            let path = path.replace(std::path::MAIN_SEPARATOR, "/");
+            if !indexed.query_row([path], |row| row.get::<_, bool>(0))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn claim_tag_job(&mut self) -> Result<Option<TagJob>> {
+        // An idle queue must not wait for the write lock a library scan can hold for long.
+        if !self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM tag_jobs j JOIN tag_batches b ON b.id = j.batch_id
+                            WHERE j.status = 'queued' AND b.status = 'active')",
+            [],
+            |row| row.get(0),
+        )? {
+            return Ok(None);
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -264,9 +355,9 @@ impl Library {
             ));
         }
         let journal = job_journal(&tx, operation)?;
-        if (status == TagJobStatus::Written && journal.written == 0)
-            || (!matches!(status, TagJobStatus::Written | TagJobStatus::Failed)
-                && journal.has_changes())
+        if (status == TagJobStatus::Written) != (journal.written > 0)
+            || (journal.conflicts > 0
+                && !matches!(status, TagJobStatus::Written | TagJobStatus::Failed))
         {
             return Err(Error::TagQueue(
                 "tag job status does not match the journal".into(),
@@ -342,9 +433,36 @@ impl Library {
         Ok(())
     }
 
-    /// Call once at startup, before starting the queue worker.
-    pub fn recover_tag_jobs(&mut self) -> Result<()> {
+    fn recover_queue_journals(&mut self) -> Result<()> {
         self.recover_retags()?;
+        if self.has_running_retags()? {
+            return Err(Error::TagQueue("retag recovery is incomplete".into()));
+        }
+        Ok(())
+    }
+
+    /// Repairs a failed live write before classifying it from its journal.
+    pub fn recover_tag_job_outcome(
+        &mut self,
+        operation: i64,
+        failure: &str,
+    ) -> Result<(TagJobStatus, Option<String>)> {
+        self.recover_queue_journals()?;
+        Ok(job_journal(&self.conn, Some(operation))?
+            .recovered_outcome()
+            .unwrap_or_else(|| (TagJobStatus::Failed, Some(failure.into()))))
+    }
+
+    /// Recover before allowing the queue worker to claim another job.
+    pub fn recover_tag_jobs(&mut self) -> Result<()> {
+        self.recover_queue_journals()?;
+        if !self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM tag_jobs WHERE status = 'running')",
+            [],
+            |row| row.get(0),
+        )? {
+            return Ok(());
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -356,20 +474,11 @@ impl Library {
             )
             .optional()?;
         if let Some((job, batch, operation)) = running {
-            let journal = job_journal(&tx, operation)?;
-            let (status, reason, operation) = if journal.written > 0 {
-                let reason = (journal.skipped > 0 || journal.conflicts > 0)
-                    .then_some("tag operation wrote only some files before interruption");
-                (TagJobStatus::Written, reason, operation)
-            } else if journal.conflicts > 0 {
-                (
-                    TagJobStatus::Failed,
-                    Some("tag operation has recovery conflicts"),
-                    operation,
-                )
-            } else {
-                (TagJobStatus::Queued, None, None)
-            };
+            let (status, reason, operation) = job_journal(&tx, operation)?
+                .recovered_outcome()
+                .map_or((TagJobStatus::Queued, None, None), |(status, reason)| {
+                    (status, reason, operation)
+                });
             tx.execute(
                 "UPDATE tag_jobs SET status = ?2, reason = ?3, operation_id = ?4 WHERE id = ?1",
                 params![job, status.as_str(), reason, operation],
@@ -380,11 +489,9 @@ impl Library {
         Ok(())
     }
 
-    pub fn tag_batch_summary(&self, batch: i64) -> Result<Option<TagBatchSummary>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT b.id, b.created_at, b.label, b.status,
+    fn tag_batch_query(&self, condition: &str) -> Result<rusqlite::Statement<'_>> {
+        Ok(self.conn.prepare(&format!(
+            "SELECT b.id, b.created_at, b.label, b.status,
                     count(*) FILTER (WHERE j.status = 'queued'),
                     count(*) FILTER (WHERE j.status = 'running'),
                     count(*) FILTER (WHERE j.status = 'written'),
@@ -396,34 +503,21 @@ impl Library {
                     max(j.artist) FILTER (WHERE j.status = 'running'),
                     max(j.album) FILTER (WHERE j.status = 'running')
              FROM tag_batches b LEFT JOIN tag_jobs j ON j.batch_id = b.id
-             WHERE b.id = ?1 GROUP BY b.id",
-                [batch],
-                |row| {
-                    let current_album = match row.get(11)? {
-                        Some(directory) => Some(TagAlbum {
-                            directory,
-                            artist: row.get(12)?,
-                            album: row.get(13)?,
-                        }),
-                        None => None,
-                    };
-                    Ok(TagBatchSummary {
-                        id: row.get(0)?,
-                        created_at: row.get(1)?,
-                        label: row.get(2)?,
-                        status: row.get(3)?,
-                        queued: row.get::<_, i64>(4)? as usize,
-                        running: row.get::<_, i64>(5)? as usize,
-                        written: row.get::<_, i64>(6)? as usize,
-                        unchanged: row.get::<_, i64>(7)? as usize,
-                        review: row.get::<_, i64>(8)? as usize,
-                        failed: row.get::<_, i64>(9)? as usize,
-                        skipped: row.get::<_, i64>(10)? as usize,
-                        current_album,
-                    })
-                },
-            )
+             {condition} GROUP BY b.id ORDER BY b.id DESC"
+        ))?)
+    }
+
+    pub fn tag_batch_summary(&self, batch: i64) -> Result<Option<TagBatchSummary>> {
+        Ok(self
+            .tag_batch_query("WHERE b.id = ?1")?
+            .query_row([batch], read_batch_summary)
             .optional()?)
+    }
+
+    pub fn tag_batch_summaries(&self) -> Result<Vec<TagBatchSummary>> {
+        let mut query = self.tag_batch_query("")?;
+        let rows = query.query_map([], read_batch_summary)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn tag_jobs(
@@ -457,6 +551,31 @@ impl Library {
         let rows = query.query_map([batch], |row| row.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+}
+
+fn read_batch_summary(row: &Row<'_>) -> rusqlite::Result<TagBatchSummary> {
+    let current_album = match row.get(11)? {
+        Some(directory) => Some(TagAlbum {
+            directory,
+            artist: row.get(12)?,
+            album: row.get(13)?,
+        }),
+        None => None,
+    };
+    Ok(TagBatchSummary {
+        id: row.get(0)?,
+        created_at: row.get(1)?,
+        label: row.get(2)?,
+        status: row.get(3)?,
+        queued: row.get::<_, i64>(4)? as usize,
+        running: row.get::<_, i64>(5)? as usize,
+        written: row.get::<_, i64>(6)? as usize,
+        unchanged: row.get::<_, i64>(7)? as usize,
+        review: row.get::<_, i64>(8)? as usize,
+        failed: row.get::<_, i64>(9)? as usize,
+        skipped: row.get::<_, i64>(10)? as usize,
+        current_album,
+    })
 }
 
 fn read_job(row: &Row<'_>) -> rusqlite::Result<TagJob> {
@@ -499,11 +618,34 @@ struct JobJournal {
     written: i64,
     skipped: i64,
     conflicts: i64,
+    skip_reason: Option<String>,
 }
 
 impl JobJournal {
     fn has_changes(&self) -> bool {
         self.written > 0 || self.conflicts > 0
+    }
+
+    fn recovered_outcome(self) -> Option<(TagJobStatus, Option<String>)> {
+        if self.written > 0 {
+            let reason = (self.skipped > 0 || self.conflicts > 0)
+                .then(|| "tag operation wrote only some files before interruption".into());
+            Some((TagJobStatus::Written, reason))
+        } else if self.conflicts > 0 {
+            Some((
+                TagJobStatus::Failed,
+                Some("tag operation has recovery conflicts".into()),
+            ))
+        } else {
+            self.skip_reason.map(|reason| {
+                let reason = if reason == "in use" {
+                    "some files were in use".into()
+                } else {
+                    reason
+                };
+                (TagJobStatus::Failed, Some(reason))
+            })
+        }
     }
 }
 
@@ -514,20 +656,38 @@ fn job_journal(conn: &Connection, operation: Option<i64>) -> Result<JobJournal> 
     conn.query_row(
         "SELECT count(*) FILTER (WHERE f.status = 'written'),
                 count(*) FILTER (WHERE f.status = 'skipped'),
-                count(*) FILTER (WHERE f.status = 'conflict')
+                count(*) FILTER (WHERE f.status = 'conflict'),
+                min(coalesce(f.reason, 'some files could not be written'))
+                    FILTER (WHERE f.status = 'skipped' AND f.reason IS NOT ?2)
          FROM retag_operations o LEFT JOIN retag_files f ON f.operation_id = o.id
          WHERE o.id = ?1 AND o.status = 'done' GROUP BY o.id",
-        [operation],
+        params![operation, INTERRUPTED],
         |row| {
             Ok(JobJournal {
                 written: row.get(0)?,
                 skipped: row.get(1)?,
                 conflicts: row.get(2)?,
+                skip_reason: row.get(3)?,
             })
         },
     )
     .optional()?
     .ok_or_else(|| Error::TagQueue(format!("tag operation {operation} is still unresolved")))
+}
+
+fn album_key<'a>(
+    path: &'a str,
+    album_artist: Option<&'a str>,
+    artist: Option<&'a str>,
+    title: &'a str,
+) -> Option<(&'a str, &'a str, &'a str)> {
+    let directory = album_directory(path);
+    let title = title.trim();
+    let artist = album_artist
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| artist.unwrap_or_default().trim());
+    (!directory.is_empty() && !title.is_empty()).then_some((directory, artist, title))
 }
 
 // Match the Albums page's grouping of per-disc folders.
@@ -536,14 +696,21 @@ fn album_directory(path: &str) -> &str {
     let Some((parent, last)) = directory.rsplit_once('/') else {
         return directory;
     };
-    let lower = last.to_ascii_lowercase();
-    let is_disc = ["cd", "disc", "disk"].iter().any(|prefix| {
+    if is_disc_folder(last) {
+        parent
+    } else {
+        directory
+    }
+}
+
+fn is_disc_folder(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ["cd", "disc", "disk"].iter().any(|prefix| {
         lower.strip_prefix(prefix).is_some_and(|rest| {
             let rest = rest.trim();
             !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit())
         })
-    });
-    if is_disc { parent } else { directory }
+    })
 }
 
 #[cfg(test)]
