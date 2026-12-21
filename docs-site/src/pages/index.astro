@@ -6,11 +6,6 @@ import artist from '../assets/artist.png';
 import queue from '../assets/queue.png';
 
 const repo = 'https://github.com/AttilioGreco/music-cat';
-const downloads = [
-	['Windows', 'music-cat-windows-x86_64-setup.exe'],
-	['Mac (Apple Silicon)', 'music-cat-macos-arm64.dmg'],
-	['Debian, Ubuntu', 'music-cat-linux-x86_64.deb'],
-];
 const widths = [640, 960, 1280];
 const features = [
 	['Keeps playing with the window closed', 'A small background service owns the library, the queue and the sound. The window is only a view on top of it: open it, close it, the music goes on.'],
@@ -65,12 +60,12 @@ const features = [
 
 	<section id="install" class="max-w-2xl py-10">
 		<h2 class="text-2xl font-bold tracking-tight">Install</h2>
-		<p class="mt-3 text-muted">Ready-made packages, with everything inside:</p>
+		<p class="mt-3 text-muted">
+			The first release, with ready-made packages for Windows, Mac and Linux, is not out yet. Until then you can build
+			music-cat from source.
+		</p>
 		<ul class="mt-5 flex flex-wrap gap-3">
-			{downloads.map(([name, file]) => (
-				<li><a href={`${repo}/releases/latest/download/${file}`} class="block rounded-full border border-line bg-surface px-5 py-2.5 font-semibold hover:border-accent">{name}</a></li>
-			))}
-			<li><a href="/install/#linux" class="block rounded-full border border-line bg-surface px-5 py-2.5 font-semibold hover:border-accent">Other Linux</a></li>
+			<li><a href={`${repo}#from-source`} class="block rounded-full border border-line bg-surface px-5 py-2.5 font-semibold hover:border-accent">Build from source</a></li>
 		</ul>
 		<p class="mt-5 text-muted">
 			Windows and macOS stop the first launch, because the packages are not signed with a paid certificate.
