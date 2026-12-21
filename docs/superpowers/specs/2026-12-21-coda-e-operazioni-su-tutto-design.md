@@ -16,7 +16,7 @@ richiede ore: serve una coda che lavori in sottofondo, sopravviva ai riavvii e r
 ## Cosa non fa
 - Non scrive tag sugli album incerti: li mette in "da controllare a mano".
 - Non svuota il cestino e non cancella definitivamente.
-- Non usa altri servizi oltre a MusicBrainz. AcoustID (fase 8) userà la stessa coda più avanti.
+- Non usa altri servizi oltre a MusicBrainz e al suo Cover Art Archive. AcoustID (fase 8) userà la stessa coda più avanti.
 - Non tocca le "Other editions": il pulsante su tutto vale per le copie identiche.
   Si aggiunge dopo, se serve.
 
@@ -102,6 +102,25 @@ provare un servizio proprio (gRPC o altro), più veloce, e smettere di pesare su
 - Il ritmo di lettura dei file resta umano, come per le scansioni: un album alla volta,
   senza letture parallele.
 
+### Copertine
+Misura del 2026-12-21: 140 cartelle su 342 di `FROM_NAS` non mostrano la copertina. In circa 35
+l'immagine c'è ma ha un nome che non riconosciamo; nelle altre manca.
+- **Ricerca locale**, nel daemon, per `albumart`. Dopo i nomi di oggi: file con "front" o "cover"
+  nel nome, poi l'unica immagine della cartella, poi le stesse regole nelle sottocartelle di
+  scansioni ("covers", "scans", "artwork", "booklet"). Mai retro, libretto, CD o miniature.
+  Non guarda nella cartella superiore: lì di solito c'è la foto del gruppo.
+- **Download** da Cover Art Archive, dentro il lavoro di ogni album della coda, solo se l'album
+  non ha copertina né nei brani né nella cartella. Prima l'edizione scelta, poi il suo gruppo.
+- Un album incerto nei tag può avere lo stesso la copertina: se le proposte vicine sono edizioni
+  dello stesso album (stesso gruppo), si usa quella del gruppo. Altrimenti niente.
+- Si salva come `cover.jpg` (o `.png`) nella cartella, con scrittura atomica, mai sopra un file
+  esistente e solo se è un'immagine valida. I brani non si toccano. Se la cartella contiene
+  canzoni di album diversi non si scarica niente.
+- Attese e tentativi sono quelli delle ricerche. Se il download fallisce i tag restano scritti
+  e la copertina si riprova. "Nessuna copertina" si ricorda per 30 giorni.
+- Annullare il lotto manda nel cestino le copertine scaricate, se non sono cambiate.
+- La GUI richiede di nuovo la copertina quando arriva.
+
 ### Annullare un lotto
 - `mcat_tag_undo_batch <batch>` annulla le operazioni del lotto in ordine inverso.
   Usa l'annullamento della fase 6 per ciascuna, quindi i file modificati dopo restano e
@@ -133,8 +152,9 @@ Il server FigCraft va prima collegato a questo progetto.
 ## Ordine di lavoro
 1. Servizio di ricerca: trait, configurazione, attese e tentativi.
 2. Duplicati: cestina tutto. Piccolo e indipendente, nessuna tabella nuova.
-3. Coda dei tag: tabelle, lavoratore, comandi, CLI.
-4. GUI di selezione e Jobs, dopo i disegni in FigCraft.
+3. Copertine: ricerca locale.
+4. Coda dei tag: tabelle, lavoratore, comandi, CLI, download delle copertine.
+5. GUI di selezione e Jobs, dopo i disegni in FigCraft.
 
 ## Lasciato a chi costruisce
 - Come stimare il tempo rimanente.
