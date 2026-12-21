@@ -173,6 +173,9 @@ impl App {
                     .weak(),
                 );
             }
+            if status.identical_unknown {
+                ui.label(RichText::new("Search identical copies first to hide them here.").weak());
+            }
             ui.add_space(theme::PLAYER_GAP);
             ScrollArea::vertical().id_salt("edition-groups").show(ui, |ui| {
                 if let Some(moved) = status.moved {
@@ -424,6 +427,7 @@ mod tests {
             total: 0,
             moved: None,
             skipped: Vec::new(),
+            identical_unknown: false,
             groups: vec![EditionGroup {
                 index: 4,
                 editions: editions

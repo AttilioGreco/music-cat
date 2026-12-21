@@ -704,6 +704,7 @@ mod tests {
                 total: 0,
                 moved: None,
                 skipped: Vec::new(),
+                identical_unknown: false,
                 groups: [3, 5, 9]
                     .into_iter()
                     .map(|index| DupeGroup {

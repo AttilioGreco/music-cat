@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     fs::{self, Metadata},
     io::{self, Write as _},
@@ -18,7 +19,10 @@ use mcat_core::{
 
 use super::{
     Error, Result, Server,
-    dupes::{TrashReport, VerifiedFile, companion_tree, move_to_trash, real_dir, trash_path},
+    dupes::{
+        Search as DupeSearch, TrashReport, VerifiedFile, companion_tree, move_to_trash, real_dir,
+        trash_path,
+    },
     number,
 };
 use crate::local::verify_audio;
@@ -151,6 +155,34 @@ impl MatchedGroup {
         (frees, stays)
     }
 
+    /// Editions whose every song has a byte-identical twin in an earlier edition; the identical
+    /// copies tab already handles them, so they count as one edition here.
+    fn identical_copies(
+        &self,
+        removed: &HashSet<String>,
+        ids: &HashMap<&str, (usize, usize)>,
+    ) -> Vec<usize> {
+        let mut seen: Vec<Option<Vec<(usize, usize)>>> = Vec::new();
+        let mut copies = Vec::new();
+        for (index, edition) in self.group.editions.iter().enumerate() {
+            let key = edition
+                .songs
+                .iter()
+                .filter(|song| !removed.contains(&song.path))
+                .map(|song| ids.get(song.path.as_str()).copied())
+                .collect::<Option<Vec<_>>>()
+                .map(|mut key| {
+                    key.sort_unstable();
+                    key
+                });
+            if key.is_some() && seen.contains(&key) {
+                copies.push(index);
+            }
+            seen.push(key);
+        }
+        copies
+    }
+
     fn visible(&self, removed: &HashSet<String>) -> bool {
         (0..self.group.editions.len()).any(|keep| self.savings(keep, removed).0 > 0)
     }
@@ -278,6 +310,7 @@ impl Server {
     }
 
     pub(super) fn list_editions(&self, out: &mut Vec<u8>) {
+        let dupes = self.dupes.lock().unwrap();
         let search = self.editions.lock().unwrap();
         let state = match search.state {
             State::Idle => {
@@ -290,7 +323,12 @@ impl Server {
             State::Failed => "failed",
             State::Cancelled => "cancelled",
         };
-        let _ = write!(out, "scan: {}\nstate: {state}\n", search.id);
+        let ids = dupes.as_ref().and_then(DupeSearch::identical_ids);
+        let _ = writeln!(out, "scan: {}", search.id);
+        if ids.is_none() {
+            let _ = writeln!(out, "identical_unknown: 1");
+        }
+        let _ = writeln!(out, "state: {state}");
         // Groups are listed while files move too, so clients keep drawing them.
         if let State::Trashing { done, total, .. } = search.state {
             let _ = write!(out, "done: {done}\ntotal: {total}\n");
@@ -302,7 +340,26 @@ impl Server {
             return;
         };
         for (index, group) in snapshot.groups.iter().enumerate() {
-            if !group.visible(&search.removed) {
+            // Treating the duplicate editions' songs as gone keeps savings and visibility honest.
+            let copies = ids
+                .as_ref()
+                .map(|ids| group.identical_copies(&search.removed, ids))
+                .unwrap_or_default();
+            let removed = if copies.is_empty() {
+                Cow::Borrowed(&search.removed)
+            } else {
+                let mut removed = search.removed.clone();
+                for &copy in &copies {
+                    removed.extend(
+                        group.group.editions[copy]
+                            .songs
+                            .iter()
+                            .map(|song| song.path.clone()),
+                    );
+                }
+                Cow::Owned(removed)
+            };
+            if !group.visible(&removed) {
                 continue;
             }
             let _ = write!(
@@ -315,7 +372,7 @@ impl Server {
                 let (mut songs, mut bytes, mut duration) = (0, 0_u64, 0_u128);
                 let mut folders = HashSet::new();
                 for song in &edition.songs {
-                    if !search.removed.contains(&song.path) {
+                    if !removed.contains(&song.path) {
                         songs += 1;
                         bytes = bytes.saturating_add(song.size);
                         duration = duration.saturating_add(song.duration.as_nanos());
@@ -340,7 +397,7 @@ impl Server {
                         let _ = writeln!(out, "folder: {folder}");
                     }
                 }
-                let (frees, stays) = group.savings(keep, &search.removed);
+                let (frees, stays) = group.savings(keep, &removed);
                 let _ = write!(out, "frees: {frees}\nstays: {stays}\n");
             }
         }
@@ -703,7 +760,60 @@ mod tests {
             )
             .unwrap();
         }
+        // The fixture's files are all byte-identical; most tests want plain editions.
+        *fixture.server.dupes.lock().unwrap() = None;
         fixture
+    }
+
+    async fn find_identical(fixture: &Fixture) {
+        fixture.server.start_dupes().unwrap();
+        wait(fixture).await;
+    }
+
+    fn make_different(fixture: &Fixture, folder: &str) {
+        for name in &FILENAMES[..3] {
+            let path = fixture.music.join(folder).join(name);
+            let mut bytes = fs::read(&path).unwrap();
+            *bytes.last_mut().unwrap() = 1;
+            fs::write(path, bytes).unwrap();
+        }
+        reindex(fixture);
+    }
+
+    #[tokio::test]
+    async fn identical_copies_count_as_one_edition() {
+        let fixture = fixture(&[("A", 3), ("B", 3), ("C", 3)]);
+        make_different(&fixture, "C");
+        find_identical(&fixture).await;
+        scan(&fixture).await;
+        let listing = listing(&fixture);
+        assert!(!listing.contains("identical_unknown"), "{listing}");
+        assert_eq!(listing.matches("\nedition: ").count(), 2, "{listing}");
+        assert!(listing.contains("folder: A\n") && listing.contains("folder: C\n"));
+        assert!(!listing.contains("folder: B\n"));
+        assert!(listing.contains("frees: 192132\nstays: 0\n"), "{listing}");
+    }
+
+    #[tokio::test]
+    async fn only_identical_copies_leave_no_group() {
+        let fixture = fixture(&[("A", 3), ("B", 3)]);
+        find_identical(&fixture).await;
+        dispatch(&fixture, "mcat_editions_scan", &[], true)
+            .await
+            .unwrap();
+        wait(&fixture).await;
+        let listing = listing(&fixture);
+        assert!(listing.contains("state: done\n"), "{listing}");
+        assert!(!listing.contains("group:"), "{listing}");
+    }
+
+    #[tokio::test]
+    async fn editions_are_unchanged_until_identical_copies_are_searched() {
+        let fixture = fixture(&[("A", 3), ("B", 3)]);
+        scan(&fixture).await;
+        let listing = listing(&fixture);
+        assert!(listing.contains("identical_unknown: 1\n"), "{listing}");
+        assert_eq!(listing.matches("\nedition: ").count(), 2, "{listing}");
     }
 
     /// Records the files as they are now, as a library scan would.
@@ -835,7 +945,10 @@ mod tests {
                 "song: {copy}/one.wav\ntitle: Opening\ntime: 4\nkept: {kept}/one.wav\n"
             )));
             let result = run(&fixture, &id, keep, fixture.rename_to_trash()).await;
-            assert_eq!(result, format!("scan: {id}\nstate: done\nmoved: 3\n"));
+            assert_eq!(
+                result,
+                format!("scan: {id}\nidentical_unknown: 1\nstate: done\nmoved: 3\n")
+            );
             for name in FILENAMES[..3].iter().chain(&["cover.jpg"]) {
                 assert!(fixture.music.join(kept).join(name).is_file());
                 assert!(fixture.trash.join(copy).join(name).is_file());
@@ -1041,6 +1154,7 @@ mod tests {
     async fn commands_enforce_local_trash_and_mutual_exclusion() {
         let fixture = fixture(&[("A", 3), ("B", 3)]);
         let server = &fixture.server;
+        make_different(&fixture, "B");
         assert_eq!(listing(&fixture), "state: idle\n");
         for local in [false, true] {
             let commands = dispatch(&fixture, "commands", &[], local).await.unwrap();

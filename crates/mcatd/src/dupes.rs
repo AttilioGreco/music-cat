@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, Metadata},
     io::{self, Write as _},
     panic::{self, AssertUnwindSafe},
@@ -115,6 +115,26 @@ impl Search {
         song.paths
             .iter()
             .filter(|path| !self.removed.contains(*path))
+    }
+
+    /// Maps each surviving path to its (group, song) so editions can tell byte-identical files apart.
+    /// `None` while the scan has no complete result.
+    pub(super) fn identical_ids(&self) -> Option<HashMap<&str, (usize, usize)>> {
+        matches!(self.state, SearchState::Done | SearchState::Trashing { .. }).then(|| {
+            let songs = self.groups.iter().enumerate().flat_map(|(group, found)| {
+                found
+                    .songs
+                    .iter()
+                    .enumerate()
+                    .flat_map(move |(song, copies)| {
+                        copies.paths.iter().map(move |path| (path, (group, song)))
+                    })
+            });
+            songs
+                .filter(|(path, _)| !self.removed.contains(*path))
+                .map(|(path, id)| (path.as_str(), id))
+                .collect()
+        })
     }
 
     fn write_groups(&self, out: &mut Vec<u8>) {

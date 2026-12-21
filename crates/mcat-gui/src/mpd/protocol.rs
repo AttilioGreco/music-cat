@@ -160,6 +160,8 @@ pub struct JobStatus<G> {
     pub total: u64,
     pub moved: Option<u64>,
     pub skipped: Vec<(String, String)>,
+    /// The editions list still contains identical copies because that scan has not run.
+    pub identical_unknown: bool,
     pub groups: Vec<G>,
 }
 
@@ -184,6 +186,7 @@ impl<G> JobStatus<G> {
             total: 0,
             moved: None,
             skipped: Vec::new(),
+            identical_unknown: false,
             groups: Vec::new(),
         };
         let mut skipped = None;
@@ -193,6 +196,7 @@ impl<G> JobStatus<G> {
                 "done" => status.done = dupe_number(&value)?,
                 "total" => status.total = dupe_number(&value)?,
                 "moved" => status.moved = Some(dupe_number(&value)?),
+                "identical_unknown" => status.identical_unknown = value == "1",
                 "skipped" => skipped = Some(value),
                 "reason" => {
                     if let Some(path) = skipped.take() {
