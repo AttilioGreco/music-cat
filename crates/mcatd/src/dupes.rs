@@ -708,7 +708,9 @@ pub(super) mod tests {
                     music_dir: music.clone(),
                     playlist_dir: playlists.clone(),
                     config_path: None,
-                    musicbrainz: None,
+                    metadata: Box::new(
+                        crate::musicbrainz::Client::new(&Default::default()).unwrap(),
+                    ),
                 },
                 None,
                 OutputConfig::Null.into(),

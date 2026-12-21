@@ -1,9 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{
-        Mutex, TryLockError,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Mutex, TryLockError, atomic::AtomicBool},
     thread,
     time::{Duration, Instant},
 };
@@ -13,35 +10,18 @@ use mcat_core::tagger::{Release, Track};
 use serde::{Deserialize, de::DeserializeOwned};
 use ureq::http::{StatusCode, Uri, header::RETRY_AFTER};
 
+use crate::metadata::{Backend, Error, ReleaseHit, check_cancel, normalize_uuid};
+
 const VARIOUS_ARTISTS: &str = "89ad4ac3-39f7-470e-963a-56509c546377";
 const BODY_LIMIT: u64 = 16 * 1024 * 1024;
 const CANCEL_POLL: Duration = Duration::from_millis(50);
+const INITIAL_BACKOFF: Duration = Duration::from_millis(1200);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 #[derive(Default, Deserialize)]
 pub struct Config {
     pub url: Option<String>,
     pub contact: Option<String>,
-}
-
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub enum Error {
-    #[error("MusicBrainz is busy, try again later")]
-    Busy,
-    #[error("MusicBrainz request cancelled")]
-    Cancelled,
-    #[error("MusicBrainz release not found")]
-    NotFound,
-    #[error("MusicBrainz network error: {0}")]
-    Network(&'static str),
-    #[error("MusicBrainz: {0}")]
-    BadResponse(&'static str),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReleaseHit {
-    pub id: String,
-    pub group_id: String,
-    pub track_count: u32,
 }
 
 pub struct Client {
@@ -50,7 +30,8 @@ pub struct Client {
     last_end: Mutex<Option<Instant>>,
     cache: Mutex<HashMap<String, Release>>,
     spacing: Duration,
-    backoff: [Duration; 4],
+    initial_backoff: Duration,
+    max_backoff: Duration,
 }
 
 impl Client {
@@ -102,11 +83,14 @@ impl Client {
             last_end: Mutex::new(None),
             cache: Mutex::new(HashMap::new()),
             spacing: Duration::from_secs(1),
-            backoff: [3, 6, 12, 24].map(Duration::from_secs),
+            initial_backoff: INITIAL_BACKOFF,
+            max_backoff: MAX_BACKOFF,
         })
     }
+}
 
-    pub fn search(
+impl Backend for Client {
+    fn search(
         &self,
         artist: &str,
         album: &str,
@@ -136,7 +120,7 @@ impl Client {
         Ok(hits)
     }
 
-    pub fn release(&self, id: &str, cancel: &AtomicBool) -> Result<Release, Error> {
+    fn release(&self, id: &str, cancel: &AtomicBool) -> Result<Release, Error> {
         let id = uuid(id)?;
         check_cancel(cancel)?;
         if let Some(release) = self.cache.lock().unwrap().get(&id).cloned() {
@@ -156,7 +140,7 @@ impl Client {
         Ok(release)
     }
 
-    pub fn editions(&self, group_id: &str, cancel: &AtomicBool) -> Result<Vec<ReleaseHit>, Error> {
+    fn editions(&self, group_id: &str, cancel: &AtomicBool) -> Result<Vec<ReleaseHit>, Error> {
         let group_id = uuid(group_id)?;
         // ponytail: Fetch the first 100 editions only.
         let path = format!("/ws/2/release?fmt=json&release-group={group_id}&inc=media&limit=100");
@@ -166,7 +150,9 @@ impl Client {
             .map(|hit| hit.into_hit(&group_id))
             .collect()
     }
+}
 
+impl Client {
     fn get<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -174,8 +160,10 @@ impl Client {
         cancel: &AtomicBool,
     ) -> Result<T, Error> {
         let url = format!("{}{path}", self.url);
-        let mut backoff = self.backoff.into_iter();
+        let mut backoff = backoff(self.initial_backoff, self.max_backoff);
+        let mut attempt = 0;
         loop {
+            attempt += 1;
             let response = {
                 // Keep the gate until the response body has been read or discarded.
                 let mut last_end = loop {
@@ -195,15 +183,23 @@ impl Client {
                 response
             };
             check_cancel(cancel)?;
-            match response? {
-                Response::Body(body) => {
-                    return serde_json::from_slice(&body)
-                        .map_err(|_| Error::BadResponse("invalid JSON response"));
-                }
-                Response::RetryAfter(delay) => {
-                    let backoff = backoff.next().ok_or(Error::Busy)?;
-                    wait(backoff.max(delay), cancel)?;
-                }
+            let (error, status, retry_after) = match response {
+                Ok(Response::Body(body)) => match serde_json::from_slice(&body) {
+                    Ok(value) => return Ok(value),
+                    Err(_) => (Error::BadResponse("invalid JSON response"), None, None),
+                },
+                Ok(Response::Retry { status, after }) => (Error::Busy, Some(status), after),
+                Err(error) => (error, None, None),
+            };
+            if matches!(error, Error::Busy | Error::Network(_))
+                && let Some(base) = backoff.next()
+            {
+                let delay = jittered_wait(base, retry_after.unwrap_or_default());
+                tracing::warn!(reason = %error, ?status, attempt, wait = ?delay, "MusicBrainz request failed");
+                wait(delay, cancel)?;
+            } else {
+                tracing::warn!(reason = %error, ?status, attempt, "Giving up on MusicBrainz request");
+                return Err(error);
             }
         }
     }
@@ -216,13 +212,12 @@ impl Client {
             .call()
             .map_err(request_error)?;
         match response.status() {
-            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
-                let delay = response
+            status if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() => {
+                let after = response
                     .headers()
                     .get(RETRY_AFTER)
-                    .and_then(|value| retry_after(value.to_str().ok()?))
-                    .unwrap_or_default();
-                Ok(Response::RetryAfter(delay))
+                    .and_then(|value| retry_after(value.to_str().ok()?));
+                Ok(Response::Retry { status, after })
             }
             StatusCode::NOT_FOUND => Err(Error::NotFound),
             status if status.is_success() => response
@@ -240,24 +235,41 @@ impl Client {
 
 enum Response {
     Body(Vec<u8>),
-    RetryAfter(Duration),
+    Retry {
+        status: StatusCode,
+        after: Option<Duration>,
+    },
 }
 
 fn request_error(error: ureq::Error) -> Error {
-    tracing::debug!(%error, "MusicBrainz request failed");
     match error {
         ureq::Error::BodyExceedsLimit(_) => Error::BadResponse("response is too large"),
-        ureq::Error::Protocol(_) => Error::BadResponse("invalid HTTP response"),
+        ureq::Error::Protocol(_) | ureq::Error::BodyStalled => {
+            Error::BadResponse("invalid HTTP response")
+        }
+        ureq::Error::LargeResponseHeader(..) => {
+            Error::BadResponse("response headers are too large")
+        }
+        ureq::Error::RedirectFailed | ureq::Error::TooManyRedirects => {
+            Error::BadResponse("unexpected redirect")
+        }
         ureq::Error::Timeout(_) => Error::Network("request timed out"),
-        _ => Error::Network("request failed"),
+        ureq::Error::HostNotFound => Error::Network("host lookup failed"),
+        ureq::Error::Io(_) | ureq::Error::ConnectionFailed | ureq::Error::ConnectProxyFailed(_) => {
+            Error::Network("connection failed")
+        }
+        _ => Error::BadResponse("could not make HTTP request"),
     }
 }
 
-pub(crate) fn check_cancel(cancel: &AtomicBool) -> Result<(), Error> {
-    if cancel.load(Ordering::Relaxed) {
-        return Err(Error::Cancelled);
-    }
-    Ok(())
+fn backoff(initial: Duration, max: Duration) -> impl Iterator<Item = Duration> {
+    std::iter::successors(Some(initial), move |&delay| {
+        (delay < max).then(|| delay.mul_f64(1.4).min(max))
+    })
+}
+
+fn jittered_wait(base: Duration, retry_after: Duration) -> Duration {
+    base.max(retry_after) + base.mul_f64(fastrand::f64() * 0.2)
 }
 
 fn wait(delay: Duration, cancel: &AtomicBool) -> Result<(), Error> {
@@ -278,17 +290,8 @@ fn retry_after(value: &str) -> Option<Duration> {
     Some(Duration::from_secs(seconds).min(Duration::from_secs(60)))
 }
 
-pub(crate) fn uuid(id: &str) -> Result<String, Error> {
-    if id.len() == 36
-        && id.bytes().enumerate().all(|(index, byte)| match index {
-            8 | 13 | 18 | 23 => byte == b'-',
-            _ => byte.is_ascii_hexdigit(),
-        })
-    {
-        Ok(id.to_ascii_lowercase())
-    } else {
-        Err(Error::BadResponse("invalid MusicBrainz ID"))
-    }
+fn uuid(id: &str) -> Result<String, Error> {
+    normalize_uuid(id).ok_or(Error::BadResponse("invalid MusicBrainz ID"))
 }
 
 fn escape_term(term: &str) -> String {
@@ -520,7 +523,7 @@ pub(crate) mod tests {
     use std::{
         io::{self, BufRead, BufReader, Write},
         net::TcpListener,
-        sync::mpsc,
+        sync::{atomic::Ordering, mpsc},
     };
 
     pub(crate) const GROUP_ID: &str = "9162580e-5df4-32de-80cc-f45a8d8a9b1d";
@@ -585,10 +588,18 @@ pub(crate) mod tests {
                         responses
                             .next()
                             .unwrap_or(("500 Unexpected", "", String::new()));
-                    let reply = format!(
-                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n",
-                        body.len()
-                    );
+                    if status.is_empty() {
+                        drop(stream);
+                        send.send((request, received, Instant::now())).unwrap();
+                        continue;
+                    }
+                    let length = if headers.starts_with("Content-Length:") {
+                        String::new()
+                    } else {
+                        format!("Content-Length: {}\r\n", body.len())
+                    };
+                    let reply =
+                        format!("HTTP/1.1 {status}\r\n{length}Connection: close\r\n{headers}\r\n");
                     stream.write_all(reply.as_bytes()).unwrap();
                     // A distinct final body write makes it possible to measure spacing from completion.
                     if !body.is_empty() {
@@ -617,7 +628,8 @@ pub(crate) mod tests {
             )
             .unwrap();
             client.spacing = Duration::ZERO;
-            client.backoff = [Duration::from_millis(5); 4];
+            client.initial_backoff = Duration::from_micros(1200);
+            client.max_backoff = Duration::from_millis(30);
             client
         }
 
@@ -799,20 +811,104 @@ pub(crate) mod tests {
         let (first, _, replied) = stub.request();
         let (second, received, _) = stub.request();
         assert_eq!(first, second);
-        assert!(received.duration_since(replied) >= client.backoff[0]);
+        assert!(received.duration_since(replied) >= client.initial_backoff);
     }
 
     #[test]
-    fn permanent_busy_stops_retrying() {
-        let stub = Stub::start(vec![BUSY; 5]);
-        let client = stub.client();
-        assert_eq!(
-            client.search("", "Abbey Road", false, &AtomicBool::new(false)),
-            Err(Error::Busy)
-        );
-        for _ in 0..5 {
-            stub.request();
+    fn retries_server_error_and_dropped_connections() {
+        for failure in [
+            ("500 Internal Server Error", "", ""),
+            ("", "", ""),
+            ("200 OK", "Content-Length: 100\r\n", "{"),
+        ] {
+            let stub = Stub::start(vec![failure, OK]);
+            assert_eq!(
+                stub.client()
+                    .search("", "Abbey Road", false, &AtomicBool::new(false))
+                    .unwrap()
+                    .len(),
+                2
+            );
+            assert_eq!(stub.request().0, stub.request().0);
+            assert!(stub.requests.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn does_not_retry_not_found_or_invalid_responses() {
+        for (response, error) in [
+            (("404 Not Found", "", ""), Error::NotFound),
+            (
+                ("400 Bad Request", "", ""),
+                Error::BadResponse("unexpected HTTP status"),
+            ),
+            (
+                ("200 OK", "", "{"),
+                Error::BadResponse("invalid JSON response"),
+            ),
+        ] {
+            let stub = Stub::start(vec![response, OK]);
+            assert_eq!(
+                stub.client()
+                    .search("", "Abbey Road", false, &AtomicBool::new(false)),
+                Err(error)
+            );
+            stub.request();
+            assert!(stub.requests.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn stops_retrying_after_twelve_attempts() {
+        for (failure, error) in [
+            (BUSY, Error::Busy),
+            (("", "", ""), Error::Network("connection failed")),
+        ] {
+            let stub = Stub::start(vec![failure; 12]);
+            assert_eq!(
+                stub.client()
+                    .search("", "Abbey Road", false, &AtomicBool::new(false)),
+                Err(error)
+            );
+            for _ in 0..12 {
+                stub.request();
+            }
+            assert!(stub.requests.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn computes_eleven_backoff_waits() {
+        let waits: Vec<_> = backoff(INITIAL_BACKOFF, MAX_BACKOFF).collect();
+        assert_eq!(waits.len(), 11);
+        assert_eq!(waits[0], Duration::from_millis(1200));
+        assert_eq!(waits[1], Duration::from_millis(1680));
+        assert_eq!(waits[2], Duration::from_micros(2_352_000));
+        assert_eq!(waits[10], Duration::from_secs(30));
+    }
+
+    #[test]
+    fn jittered_wait_stays_within_bounds() {
+        let base = INITIAL_BACKOFF;
+        let retry_after = Duration::from_secs(5);
+        for _ in 0..32 {
+            let delay = jittered_wait(base, Duration::ZERO);
+            assert!((base..=base.mul_f64(1.2)).contains(&delay));
+            let delay = jittered_wait(base, retry_after);
+            assert!((retry_after..=retry_after + base.mul_f64(0.2)).contains(&delay));
+        }
+    }
+
+    #[test]
+    fn honors_longer_retry_after() {
+        let stub = Stub::start(vec![("502 Bad Gateway", "Retry-After: 1\r\n", ""), OK]);
+        let client = stub.client();
+        client
+            .search("", "Abbey Road", false, &AtomicBool::new(false))
+            .unwrap();
+        let (_, _, replied) = stub.request();
+        let (_, received, _) = stub.request();
+        assert!(received.duration_since(replied) >= Duration::from_secs(1));
         assert!(stub.requests.try_recv().is_err());
     }
 

@@ -9,4 +9,5 @@ First release, with packages for Linux, Windows and Macs with Apple Silicon.
 - Works with MPD clients, and the window works with a real MPD server.
 - Finds identical copies and extra editions of an album, and moves them to the trash when you confirm.
 - "Fix tags" compares an album with MusicBrainz. It only shows the differences: it does not change files yet.
+- Album lookup retries MusicBrainz rate limits, server errors, timeouts, and connection failures with cancellable backoff. The `[metadata]` backend defaults to MusicBrainz.
 - The service starts at login. `mcat status` and the About box show which version is running.

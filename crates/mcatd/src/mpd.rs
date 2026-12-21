@@ -29,7 +29,7 @@ use tokio::{
 use crate::{
     http::{self, Media},
     local::{CallbackGuard, LocalOutput, PlaybackSync},
-    musicbrainz,
+    metadata::Backend,
     output::{NullOutput, Output, OutputEvent},
     player::Player,
     sonos,
@@ -209,7 +209,7 @@ pub(crate) struct Server {
     // Extension events must not wake bare idle, even if the standard event queue lags.
     dupes_events: watch::Sender<()>,
     tag_events: watch::Sender<()>,
-    musicbrainz: musicbrainz::Client,
+    metadata: Box<dyn Backend>,
     transitions: Arc<Mutex<()>>,
     local: Option<Arc<PlaybackSync>>,
     sonos: Option<SonosDiscovery>,
@@ -302,34 +302,7 @@ pub struct ServerPaths {
     pub music_dir: PathBuf,
     pub playlist_dir: PathBuf,
     pub config_path: Option<PathBuf>,
-    pub musicbrainz: Option<musicbrainz::Client>,
-}
-
-pub async fn serve(
-    listener: TcpListener,
-    library: Library,
-    db_path: PathBuf,
-    music_dir: PathBuf,
-    last_scan: Option<SystemTime>,
-    output_config: impl Into<OutputsConfig>,
-    media: Option<(TcpListener, Arc<Media>)>,
-) -> io::Result<()> {
-    let playlist_dir = db_path.with_file_name("playlists");
-    serve_with_paths(
-        listener,
-        library,
-        ServerPaths {
-            db_path,
-            music_dir,
-            playlist_dir,
-            config_path: None,
-            musicbrainz: None,
-        },
-        last_scan,
-        output_config,
-        media,
-    )
-    .await
+    pub metadata: Box<dyn Backend>,
 }
 
 pub async fn serve_with_paths(
@@ -423,17 +396,11 @@ fn create_server(
         music_dir,
         playlist_dir,
         config_path,
-        musicbrainz,
+        metadata,
     } = paths;
     if let Err(error) = library.recover_retags() {
         tracing::error!(%error, "Cannot recover tag changes");
     }
-    let musicbrainz = match musicbrainz {
-        Some(client) => client,
-        None => {
-            musicbrainz::Client::new(&musicbrainz::Config::default()).map_err(io::Error::other)?
-        }
-    };
     let music_dir = std::path::absolute(music_dir)?;
     let playlists = playlists::Store::new(playlist_dir)?;
     let (events, _) = broadcast::channel(64);
@@ -494,7 +461,7 @@ fn create_server(
         tag_search: Mutex::default(),
         dupes_events: watch::Sender::new(()),
         tag_events: watch::Sender::new(()),
-        musicbrainz,
+        metadata,
         transitions,
         local,
         sonos,
@@ -1532,7 +1499,7 @@ mod tests {
                     music_dir: music_dir.clone(),
                     playlist_dir: temp.path().join("playlists"),
                     config_path: None,
-                    musicbrainz: None,
+                    metadata: Box::new(crate::musicbrainz::Client::new(&Default::default())?),
                 },
                 None,
                 OutputConfig::Null.into(),
@@ -1599,7 +1566,7 @@ mod tests {
                     music_dir: temp.path().to_owned(),
                     playlist_dir: temp.path().join("playlists"),
                     config_path: None,
-                    musicbrainz: None,
+                    metadata: Box::new(crate::musicbrainz::Client::new(&Default::default())?),
                 },
                 Some(SystemTime::now()),
                 config,
@@ -1660,7 +1627,7 @@ mod tests {
                 music_dir: temp.path().to_owned(),
                 playlist_dir: temp.path().join("playlists"),
                 config_path: Some(PathBuf::from("config\r\nfile.toml")),
-                musicbrainz: None,
+                metadata: Box::new(crate::musicbrainz::Client::new(&Default::default())?),
             },
             Some(SystemTime::now()),
             OutputConfig::Null.into(),

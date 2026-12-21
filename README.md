@@ -35,6 +35,9 @@ Music folder. To use another folder, set `music_dir` in the settings file and re
 `mcatd service stop` and `mcatd service start`. The About box shows where the settings file goes; it may not exist yet.
 Every option is in [config.toml.example](deploy/config.toml.example).
 
+Album lookup uses MusicBrainz by default. You can set `backend = "musicbrainz"` in the `[metadata]`
+section. The `[musicbrainz]` section accepts `url` for a mirror and `contact` for the HTTP User-Agent.
+
 The default port is 6600, the same as MPD. If an MPD server is already running there, the window uses that one.
 
 Run `mcat status`, or open the About box, to see which daemon is running, its build and where it is installed.

@@ -24,7 +24,7 @@ use super::{
     editions::{library_file_metadata, tag},
     number,
 };
-use crate::musicbrainz::{self, Error as MusicBrainzError};
+use crate::metadata::{Error as MetadataError, check_cancel, normalize_uuid};
 
 pub(super) const SUBSYSTEM: &str = "mcat_tag";
 const MAX_SONGS: usize = 300;
@@ -64,8 +64,7 @@ impl Options {
             }
         }
         if let Some(id) = &mut options.release {
-            *id =
-                musicbrainz::uuid(id).map_err(|_| Error::arg("invalid MusicBrainz release ID"))?;
+            *id = normalize_uuid(id).ok_or_else(|| Error::arg("invalid MusicBrainz release ID"))?;
         }
         Ok(options)
     }
@@ -254,20 +253,20 @@ impl Server {
             skipped += 1;
         }
         self.update_tag_search(|search| search.skipped = skipped);
-        musicbrainz::check_cancel(cancel)?;
+        check_cancel(cancel)?;
         anyhow::ensure!(
             !songs.is_empty(),
             "songs changed or unreadable, update the library"
         );
 
-        let client = &self.musicbrainz;
+        let client = &self.metadata;
         let mut releases = Vec::new();
         let fetch = |id: &str, required: bool| match client.release(id, cancel) {
             Ok(release) => {
                 self.update_tag_search(|search| search.done += 1);
                 Ok(Some(release))
             }
-            Err(MusicBrainzError::NotFound) if !required => Ok(None),
+            Err(MetadataError::NotFound) if !required => Ok(None),
             Err(error) => Err(error),
         };
         if let Some(id) = options.release {
@@ -930,7 +929,10 @@ mod tests {
             OutputConfig, ServerPaths, create_server,
             tests::{connect, connect_as, read_response},
         },
-        musicbrainz::tests::{BUSY, GROUP_ID, RELEASE, RELEASE_ID, Stub},
+        musicbrainz::{
+            self,
+            tests::{BUSY, GROUP_ID, RELEASE, RELEASE_ID, Stub},
+        },
     };
 
     const NEAREST: &str = "11111111-1111-1111-1111-111111111111";
@@ -1017,7 +1019,10 @@ mod tests {
                 music_dir: music,
                 playlist_dir,
                 config_path: None,
-                musicbrainz,
+                metadata: Box::new(
+                    musicbrainz
+                        .unwrap_or_else(|| musicbrainz::Client::new(&Default::default()).unwrap()),
+                ),
             },
             None,
             OutputConfig::Null.into(),
@@ -1753,7 +1758,7 @@ mod tests {
     async fn tag_search_fails_when_busy_and_can_cancel_a_retrying_request() {
         let stub = Stub::start(
             [
-                vec![BUSY; 5],
+                vec![BUSY; 12],
                 vec![("429 Too Many Requests", "Retry-After: 1\r\n", "")],
             ]
             .concat(),
@@ -1768,10 +1773,10 @@ mod tests {
         let id = start(&mut client, request).await;
         let failed = finished(&mut client, id).await;
         assert!(
-            failed.contains("state: failed\nerror: MusicBrainz is busy, try again later\n"),
+            failed.contains("state: failed\nerror: Metadata service is busy, try again later\n"),
             "{failed}"
         );
-        for _ in 0..5 {
+        for _ in 0..12 {
             stub.request();
         }
         let id = start(&mut client, request).await;
