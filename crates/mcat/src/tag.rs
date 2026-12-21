@@ -9,7 +9,7 @@ use super::{Ack, Connection, State, confirmed, ensure_done, escape_controls, num
 
 #[derive(clap::Args)]
 pub(super) struct Args {
-    #[arg(value_name = "PATH", required_unless_present_any = ["undo", "changes"])]
+    #[arg(value_name = "PATH", required_unless_present_any = ["undo", "changes", "all", "queue"])]
     path: Option<String>,
     /// Select songs with this album tag (empty for songs without an album)
     #[arg(long, value_name = "ALBUM", requires = "path")]
@@ -36,6 +36,12 @@ pub(super) struct Args {
     /// List recent tag changes
     #[arg(long, conflicts_with_all = ["path", "only", "artist", "album", "release", "songs", "apply"])]
     changes: bool,
+    /// Queue every album for unattended fixing (follow it with mcat jobs)
+    #[arg(long, conflicts_with_all = ["path", "only", "artist", "album", "release", "songs", "apply", "undo", "changes"])]
+    all: bool,
+    /// Queue the albums in these folders for unattended fixing
+    #[arg(long, value_name = "DIR", num_args = 1.., conflicts_with_all = ["path", "only", "artist", "album", "release", "songs", "apply", "undo", "changes", "all"])]
+    queue: Vec<String>,
 }
 
 impl Args {
@@ -58,6 +64,24 @@ impl Args {
         input: impl BufRead,
         (stdin_terminal, stdout_terminal): (bool, bool),
     ) -> Result<bool> {
+        if self.all || !self.queue.is_empty() {
+            let mut command = "mcat_tag_queue_all".to_owned();
+            if !self.all {
+                command = "mcat_tag_queue_folders".to_owned();
+                for folder in &self.queue {
+                    let uri = library_uri(connection, folder)?;
+                    command.push_str(&format!(" {}", mpd_quote(&uri)?));
+                }
+            }
+            let queued = connection.command(&command)?;
+            writeln!(
+                out,
+                "Queued {} albums in batch {}. Follow it with mcat jobs.",
+                number::<u64>(&queued, "queued")?,
+                number::<u64>(&queued, "batch")?
+            )?;
+            return Ok(true);
+        }
         if self.apply.is_some() || self.undo.is_some() || self.changes {
             ensure!(
                 connection
@@ -123,15 +147,7 @@ impl Args {
             Err(error) if error.downcast_ref::<Ack>().is_some_and(|ack| ack.code(50)) => Vec::new(),
             Err(error) => return Err(error),
         };
-        let uri = path_to_uri(path, || {
-            let config = connection.command("config")?;
-            let directory = value(&config, "music_directory");
-            ensure!(
-                !directory.is_empty(),
-                "The daemon did not report its music directory."
-            );
-            Ok(PathBuf::from(directory))
-        })?;
+        let uri = library_uri(connection, path)?;
         let quoted_uri = mpd_quote(&uri)?;
         let result = if proposal.is_some()
             && options.iter().all(|(_, option)| option.is_none())
@@ -221,6 +237,18 @@ impl Args {
         writeln!(out, "Nothing has been changed.")?;
         Ok(true)
     }
+}
+
+fn library_uri(connection: &mut Connection, path: &str) -> Result<String> {
+    path_to_uri(path, || {
+        let config = connection.command("config")?;
+        let directory = value(&config, "music_directory");
+        ensure!(
+            !directory.is_empty(),
+            "The daemon did not report its music directory."
+        );
+        Ok(PathBuf::from(directory))
+    })
 }
 
 fn path_to_uri(path: &str, music_directory: impl FnOnce() -> Result<PathBuf>) -> Result<String> {
@@ -447,7 +475,10 @@ fn wait_for_write(connection: &mut Connection, id: u64) -> Result<Vec<String>> {
     Ok(change)
 }
 
-fn sections<'a>(mut lines: &'a [String], marker: &'a str) -> impl Iterator<Item = &'a [String]> {
+pub(super) fn sections<'a>(
+    mut lines: &'a [String],
+    marker: &'a str,
+) -> impl Iterator<Item = &'a [String]> {
     if let Some(start) = lines.iter().position(|line| line.starts_with(marker)) {
         lines = &lines[start..];
     } else {
@@ -966,6 +997,36 @@ mod tests {
             }
             _ => panic!("unexpected command {command}"),
         }
+    }
+
+    #[test]
+    fn tag_all_queues_the_whole_library() {
+        let (result, out, seen) = run_tag(&["--all"], (false, false), |command| {
+            assert_eq!(command, "mcat_tag_queue_all");
+            "batch: 3\nqueued: 600\n".into()
+        });
+        assert!(result.unwrap());
+        assert_eq!(seen, ["mcat_tag_queue_all"]);
+        assert_eq!(
+            out,
+            "Queued 600 albums in batch 3. Follow it with mcat jobs.\n"
+        );
+    }
+
+    #[test]
+    fn tag_queue_sends_every_folder_quoted() {
+        let expected = r#"mcat_tag_queue_folders "rock/The \"Best\"" "no such/AC\\DC""#;
+        let (result, out, seen) = run_tag(
+            &["--queue", r#"rock/The "Best""#, r"no such/AC\DC"],
+            (false, false),
+            |_| "batch: 4\nqueued: 2\n".into(),
+        );
+        assert!(result.unwrap());
+        assert_eq!(seen, [expected]);
+        assert_eq!(
+            out,
+            "Queued 2 albums in batch 4. Follow it with mcat jobs.\n"
+        );
     }
 
     #[test]

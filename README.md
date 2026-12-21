@@ -11,6 +11,7 @@ A music player for the files you own, for Linux, Windows and Mac. Site: <https:/
 - Identical copies and extra editions of an album can be found and moved to the trash, from the window or with `mcat dupes`.
 - After a duplicate search finishes, `mcat dupes --trash-all [--keep K]` moves extra copies from every group to the desktop trash without prompting. It keeps root 1 in every group by default.
 - The tags of FLAC, MP3 and M4A albums can be corrected from MusicBrainz, from the "Fix tags" page or with `mcat tag`. Nothing is written before a preview and your confirmation, and every change can be undone.
+- `mcat tag --all` queues every album for tag fixing in the background, `mcat tag --queue DIR...` only those in some folders. `mcat jobs` shows the progress, lists the jobs that need review or failed, and stops or resumes a batch or retries a job.
 
 It is an early version.
 

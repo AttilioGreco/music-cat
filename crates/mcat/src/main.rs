@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 
+mod jobs;
 mod status;
 mod tag;
 
@@ -25,6 +26,8 @@ enum Command {
     Status,
     /// Preview MusicBrainz tag proposals for a folder or song
     Tag(tag::Args),
+    /// Follow and manage the queue of tag fixes
+    Jobs(jobs::Args),
     /// Find and manage duplicate music folders
     Dupes {
         /// Find alternate pressings of the same album
@@ -89,6 +92,7 @@ fn run(cli: Cli) -> Result<bool> {
     let (editions, rescan, trash, trash_all, keep) = match cli.command {
         Command::Status => return status::run(),
         Command::Tag(args) => return args.run(),
+        Command::Jobs(args) => return args.run(),
         Command::Dupes {
             editions,
             rescan,
