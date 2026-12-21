@@ -46,6 +46,27 @@ richiede ore: serve una coda che lavori in sottofondo, sopravviva ai riavvii e r
 - CLI: `mcat dupes --trash-all [--keep K]`. K vale per tutti i gruppi, di partenza 1.
 - Ferma interrompe tra un file e l'altro, come oggi.
 
+## Servizio di ricerca
+Decisione dell'utente del 2026-12-21: la ricerca sta dietro un trait, così un domani si può
+provare un servizio proprio (gRPC o altro), più veloce, e smettere di pesare su MusicBrainz.
+- Trait `metadata::Backend` con le tre operazioni usate oggi: `search`, `release`, `editions`.
+  Errori e tipi restituiti non dipendono da MusicBrainz. Il daemon usa solo il trait.
+- Configurazione: `[metadata] backend = "musicbrainz"`, che è anche il valore di partenza.
+  Un nome sconosciuto è un errore all'avvio. `[musicbrainz]` resta per `url` e `contact`.
+- Ritmo, tentativi e cache appartengono al singolo servizio: un servizio proprio non ha
+  bisogno di una richiesta al secondo.
+- Per ora esiste solo MusicBrainz: niente gRPC e niente parte cloud finché non serve.
+
+### Attese e tentativi
+- Si riprova per 429, ogni 5xx, timeout ed errori di rete. Non si riprova per 404, altri 4xx,
+  risposte non valide o annullamento.
+- Attese: 1,2 s, poi ogni volta × 1,4, fino a un massimo di 30 s. Se fallisce anche il
+  tentativo dopo l'attesa di 30 s, la richiesta è fallita. Sono 11 attese, circa 2 minuti.
+- `Retry-After`, se più lungo dell'attesa, ha la precedenza (al massimo 60 s).
+- Ogni tentativo fallito finisce nel log del daemon a livello `warn`: motivo, numero del
+  tentativo e attesa. Anche la rinuncia finale.
+- L'annullamento interrompe subito l'attesa.
+
 ## Coda dei tag
 ### Tabelle
 - `tag_batches(id, created_at, label, status)`: un lotto è un clic, cioè "questi album".
@@ -68,9 +89,9 @@ richiede ore: serve una coda che lavori in sottofondo, sopravviva ai riavvii e r
   - Se non c'è niente da cambiare lo stato è `unchanged`.
   - Altrimenti lo stato è `review`, e `reason` dice il perché: "two releases are close",
     "track count differs", "no match", "medium confidence".
-  - Errori di file o di rete: `failed`, con il motivo. Si riprova a mano.
-- Se MusicBrainz risponde ancora "busy" dopo i tentativi del client, il lavoro torna `queued`
-  e il lavoratore aspetta 5 minuti.
+  - Errori di file o risposte non valide: `failed`, con il motivo. Si riprova a mano.
+- Se il servizio è ancora occupato o irraggiungibile dopo tutti i tentativi del client (vedi
+  "Attese e tentativi"), il lavoro torna `queued` e il lavoratore aspetta 5 minuti.
 - Le ricerche che l'utente apre a mano dalla pagina "Fix tags" hanno la precedenza:
   il lavoratore aspetta che finiscano.
 - Al riavvio un lavoro rimasto `running` torna `queued`. I file sono già protetti dal ripristino
@@ -108,9 +129,10 @@ prima in FigCraft, in `design/music-cat.figcraft`, insieme alle schermate attual
 Il server FigCraft va prima collegato a questo progetto.
 
 ## Ordine di lavoro
-1. Duplicati: cestina tutto. Piccolo e indipendente, nessuna tabella nuova.
-2. Coda dei tag: tabelle, lavoratore, comandi, CLI.
-3. GUI di selezione e Jobs, dopo i disegni in FigCraft.
+1. Servizio di ricerca: trait, configurazione, attese e tentativi.
+2. Duplicati: cestina tutto. Piccolo e indipendente, nessuna tabella nuova.
+3. Coda dei tag: tabelle, lavoratore, comandi, CLI.
+4. GUI di selezione e Jobs, dopo i disegni in FigCraft.
 
 ## Lasciato a chi costruisce
 - Come stimare il tempo rimanente.
