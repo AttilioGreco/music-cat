@@ -77,8 +77,9 @@ provare un servizio proprio (gRPC o altro), più veloce, e smettere di pesare su
   `directory`, `artist` e `album` identificano l'album come la pagina "Fix tags" di oggi.
   `status`: `queued`, `running`, `written`, `unchanged`, `review`, `failed`, `skipped`.
 - `retag_operations` riceve la colonna `batch_id`, che può essere nulla, per annullare il lotto.
-- Gli album già sistemati (`written` non annullato, o `unchanged`) non vengono rimessi in coda se non con `--force`; deciso il 2026-12-21 al posto di una cache su disco di MusicBrainz
-  per 30 giorni, così una seconda passata non rifà le stesse richieste.
+- Un album già sistemato (`written` non annullato, o `unchanged`) non torna in coda: una seconda
+  passata non rifà le stesse richieste. `--force` lo rimette in coda, tag e copertina insieme.
+  Deciso il 2026-12-22 al posto di una cache su disco di MusicBrainz.
 
 ### Lavoratore
 - Un solo compito nel daemon prende il lavoro `queued` più vecchio del lotto attivo e lo porta a
@@ -134,8 +135,10 @@ l'immagine c'è ma ha un nome che non riconosciamo; nelle altre manca.
 - Si salva come `cover.jpg` (o `.png`) nella cartella, con scrittura atomica, mai sopra un file
   esistente e solo se è un'immagine valida. I brani non si toccano. Se la cartella contiene
   canzoni di album diversi non si scarica niente.
-- Attese e tentativi sono quelli delle ricerche. Se il download fallisce i tag restano scritti
-  e la copertina si riprova. "Nessuna copertina" si ricorda per 30 giorni.
+- Si scarica dopo che il lavoro è chiuso, senza bloccare scansioni e modifiche. Attese e
+  tentativi sono quelli delle ricerche. Se il download fallisce o la copertina non c'è, i tag
+  restano scritti e l'album resta sistemato: si riprova solo con `--force` (decisione
+  dell'utente del 2026-12-22, niente scadenze a 30 giorni).
 - Annullare il lotto manda nel cestino le copertine scaricate, se non sono cambiate.
 - La GUI richiede di nuovo la copertina quando arriva.
 

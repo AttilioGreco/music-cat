@@ -281,6 +281,50 @@ fn read_cover(
     })
 }
 
+/// Whether an album folder already shows a cover, from a song or from the files read_cover finds.
+pub(crate) fn has_cover(dir: &Path, songs: &[PathBuf]) -> io::Result<bool> {
+    if songs.iter().any(|song| has_embedded_picture(song)) {
+        return Ok(true);
+    }
+    let mut subfolders = Vec::new();
+    if scan_covers(dir, true, Some(&mut subfolders))?.is_some() {
+        return Ok(true);
+    }
+    Ok(subfolders
+        .iter()
+        .any(|folder| scan_covers(folder, true, None).is_ok_and(|cover| cover.is_some())))
+}
+
+/// Saves a downloaded JPEG or PNG as `cover.*` without replacing a file that is already there.
+pub(crate) fn save_cover(dir: &Path, image: &[u8]) -> io::Result<()> {
+    let name = if image.starts_with(&[0xff, 0xd8, 0xff]) {
+        "cover.jpg"
+    } else if image.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "cover.png"
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cover is not a JPEG or PNG image",
+        ));
+    };
+    let target = dir.join(name);
+    let temp = dir.join(format!(".{name}.tmp"));
+    let result = (|| {
+        let mut file = File::create(&temp)?;
+        file.write_all(image)?;
+        file.sync_all()?;
+        // ponytail: the check and the rename are not atomic; hard_link would be, but fails on
+        // FAT and some network mounts. The tag worker is the only writer of cover files.
+        if target.try_exists()? {
+            return Ok(());
+        }
+        fs::rename(&temp, &target)
+    })();
+    // Nothing is left behind after a rename, so this only cleans up the other paths.
+    let _ = fs::remove_file(&temp);
+    result
+}
+
 struct EmbeddedProbe {
     modified: SystemTime,
     size: u64,

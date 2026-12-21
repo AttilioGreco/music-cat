@@ -24,6 +24,11 @@ fn good_replies() -> [(&'static str, &'static str, String); 2] {
     [hits(&[RELEASE_ID]), ok(queue_release(RELEASE_ID, 2))]
 }
 
+/// The cover lookup after a written album: the release and its group have none.
+fn no_cover() -> [(&'static str, &'static str, String); 2] {
+    std::array::from_fn(|_| ("404 Not Found", "", String::new()))
+}
+
 fn album(stub: &Stub) -> (tempfile::TempDir, Arc<Server>) {
     fixture(
         &[
@@ -101,6 +106,7 @@ async fn tag_queue_writes_and_refreshes_album() {
     let stub = Stub::with_bodies(
         good_replies()
             .into_iter()
+            .chain(no_cover())
             .chain([hits(&[RELEASE_ID])])
             .collect(),
     );
@@ -259,6 +265,7 @@ async fn tag_queue_writes_only_shared_pressing_edits() {
         responses
             .iter()
             .cloned()
+            .chain(no_cover())
             .chain(responses.iter().cloned())
             .collect(),
     );
@@ -764,6 +771,15 @@ async fn tag_queue_continues_after_a_job_panics() {
         ) -> std::result::Result<Vec<ReleaseHit>, MetadataError> {
             self.client.editions(id, cancel)
         }
+
+        fn front_cover(
+            &self,
+            release_id: &str,
+            group_id: &str,
+            cancel: &AtomicBool,
+        ) -> std::result::Result<Option<Vec<u8>>, MetadataError> {
+            self.client.front_cover(release_id, group_id, cancel)
+        }
     }
 
     let stub = Stub::with_bodies(good_replies().into());
@@ -1162,4 +1178,144 @@ async fn tag_queue_undo_batch_resumes_by_running_again_after_a_restart() {
     );
     undo_finished(&mut client).await;
     assert_eq!(read_all(&server), original);
+}
+
+/// Serves the stub's metadata but a fixed cover, because the stub only speaks UTF-8.
+struct Covers {
+    client: musicbrainz::Client,
+    cover: Option<Vec<u8>>,
+    fail: bool,
+}
+
+impl crate::metadata::Backend for Covers {
+    fn search(
+        &self,
+        artist: &str,
+        album: &str,
+        various_artists: bool,
+        cancel: &AtomicBool,
+    ) -> std::result::Result<Vec<crate::metadata::ReleaseHit>, MetadataError> {
+        self.client.search(artist, album, various_artists, cancel)
+    }
+
+    fn release(
+        &self,
+        id: &str,
+        cancel: &AtomicBool,
+    ) -> std::result::Result<Release, MetadataError> {
+        self.client.release(id, cancel)
+    }
+
+    fn editions(
+        &self,
+        id: &str,
+        cancel: &AtomicBool,
+    ) -> std::result::Result<Vec<crate::metadata::ReleaseHit>, MetadataError> {
+        self.client.editions(id, cancel)
+    }
+
+    fn front_cover(
+        &self,
+        _release_id: &str,
+        _group_id: &str,
+        _cancel: &AtomicBool,
+    ) -> std::result::Result<Option<Vec<u8>>, MetadataError> {
+        if self.fail {
+            return Err(MetadataError::Network("connection failed"));
+        }
+        Ok(self.cover.clone())
+    }
+}
+
+fn with_covers(server: &Server, stub: &Stub, cover: Option<&[u8]>, fail: bool) -> Arc<Server> {
+    create_server(
+        Library::open(&server.db_path, &server.music_dir).unwrap(),
+        ServerPaths {
+            db_path: server.db_path.clone(),
+            music_dir: server.music_dir.clone(),
+            playlist_dir: server.db_path.with_file_name("playlists"),
+            config_path: None,
+            metadata: Box::new(Covers {
+                client: stub.client(),
+                cover: cover.map(<[u8]>::to_vec),
+                fail,
+            }),
+        },
+        None,
+        OutputConfig::Null.into(),
+        None,
+    )
+    .unwrap()
+}
+
+/// The cover is fetched after the job is settled, so wait for the worker to let go of it.
+async fn worker_idle(server: &Server) {
+    while !server.tag_queue.is_idle() {
+        sleep(Duration::from_millis(2)).await;
+    }
+}
+
+const JPEG: &[u8] = b"\xff\xd8\xff\xe0 jpeg";
+
+#[tokio::test]
+async fn tag_queue_downloads_a_missing_cover_for_written_and_unchanged_albums() {
+    for unchanged in [false, true] {
+        let stub = Stub::with_bodies(good_replies().into());
+        let (_temp, server) = if unchanged {
+            tagged_album(&stub).await
+        } else {
+            album(&stub)
+        };
+        let server = with_covers(&server, &stub, Some(JPEG), false);
+        let batch = enqueue(&server);
+        let _worker = server.start_tag_worker().unwrap();
+        let expect = if unchanged {
+            TagJobStatus::Unchanged
+        } else {
+            TagJobStatus::Written
+        };
+        job(&server, batch, expect).await;
+        worker_idle(&server).await;
+        let folder = server.music_dir.join("records");
+        assert_eq!(fs::read(folder.join("cover.jpg")).unwrap(), JPEG);
+        assert!(!folder.join(".cover.jpg.tmp").exists());
+    }
+}
+
+#[tokio::test]
+async fn tag_queue_keeps_existing_covers_and_ignores_bad_or_failed_downloads() {
+    // (existing file, downloaded bytes, download fails, expected files)
+    let png: &[u8] = b"\x89PNG\r\n\x1a\n png";
+    for (existing, cover, fail, expected) in [
+        (Some("cover.jpg"), Some(JPEG), false, vec!["cover.jpg"]),
+        (Some("folder.jpg"), Some(JPEG), false, vec!["folder.jpg"]),
+        (None, Some(b"<html>".as_slice()), false, vec![]),
+        (None, None, true, vec![]),
+        (None, None, false, vec![]),
+        (None, Some(png), false, vec!["cover.png"]),
+    ] {
+        let stub = Stub::with_bodies(good_replies().into());
+        let (_temp, server) = album(&stub);
+        let folder = server.music_dir.join("records");
+        if let Some(name) = existing {
+            fs::write(folder.join(name), b"mine").unwrap();
+        }
+        let server = with_covers(&server, &stub, cover, fail);
+        let batch = enqueue(&server);
+        let _worker = server.start_tag_worker().unwrap();
+        job(&server, batch, TagJobStatus::Written).await;
+        worker_idle(&server).await;
+        let mut files: Vec<_> = fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| {
+                name.ends_with(".jpg") || name.ends_with(".png") || name.ends_with(".tmp")
+            })
+            .collect();
+        files.sort();
+        assert_eq!(files, expected, "{existing:?} {fail}");
+        if existing.is_some() {
+            assert_eq!(fs::read(folder.join(existing.unwrap())).unwrap(), b"mine");
+        }
+    }
 }

@@ -17,7 +17,7 @@ use mcat_core::{
 };
 
 use super::{
-    Server,
+    Server, art,
     tagger::{AMBIGUOUS_GAP, Options, Proposals, SearchError, ambiguous},
 };
 use crate::metadata::Error as MetadataError;
@@ -127,6 +127,11 @@ struct Undo {
 }
 
 impl Queue {
+    #[cfg(test)]
+    pub(super) fn is_idle(&self) -> bool {
+        self.control.lock().unwrap().active.is_none()
+    }
+
     pub(super) fn service_wait_seconds(&self) -> Option<u64> {
         let remaining = self
             .control
@@ -407,8 +412,9 @@ impl Server {
             let _ = self.tag_events.send(());
             tracing::info!(job = job.id, batch = job.batch_id, album = %job.album.album, directory = %job.album.directory, "Tag job started");
             let mut operation = None;
+            let mut cover = None;
             let result = panic::catch_unwind(AssertUnwindSafe(|| {
-                self.run_tag_job(&mut library, &job, &cancel, &mut operation)
+                self.run_tag_job(&mut library, &job, &cancel, &mut operation, &mut cover)
             }));
             let (mut outcome, mut repair) = match result {
                 Ok(Ok(outcome)) => (outcome, false),
@@ -447,6 +453,13 @@ impl Server {
             if operation.is_some() {
                 self.release_queue_write(updated, false);
             }
+            // After the release, so a slow download blocks neither scans nor tag changes.
+            if let (Outcome::Done(TagJobStatus::Written | TagJobStatus::Unchanged, _), Some(ids)) =
+                (&outcome, cover)
+                && !cancelled(&cancel)
+            {
+                self.download_cover(&library, &job.album.directory, &ids, &cancel);
+            }
             {
                 let mut control = queue.control.lock().unwrap();
                 control.active = None;
@@ -473,6 +486,7 @@ impl Server {
         job: &TagJob,
         cancel: &Arc<AtomicBool>,
         operation: &mut Option<i64>,
+        cover: &mut Option<(String, String)>,
     ) -> mcat_core::Result<Outcome> {
         let tracks = library.tag_album_tracks(&job.album)?;
         if tracks.is_empty() {
@@ -577,7 +591,12 @@ impl Server {
             match admitted {
                 Some(result) => match result.unwrap_or_else(|error| panic::resume_unwind(error))? {
                     Ok(id) => break id,
-                    Err(outcome) => return Ok(outcome),
+                    Err(outcome) => {
+                        if matches!(outcome, Outcome::Done(TagJobStatus::Unchanged, _)) {
+                            *cover = Some((release.id.clone(), release.group_id.clone()));
+                        }
+                        return Ok(outcome);
+                    }
                 },
                 None => queue.wait(revision),
             }
@@ -605,7 +624,53 @@ impl Server {
         } else {
             TagJobStatus::Written
         };
+        if status == TagJobStatus::Written {
+            *cover = Some((release.id.clone(), release.group_id.clone()));
+        }
         Ok(Outcome::Done(status, reason))
+    }
+
+    /// A missing cover never changes the job's outcome, so failures are only logged.
+    fn download_cover(
+        &self,
+        library: &Library,
+        directory: &str,
+        (release, group): &(String, String),
+        cancel: &AtomicBool,
+    ) {
+        if let Err(error) = self.try_download_cover(library, directory, release, group, cancel) {
+            tracing::warn!(%error, directory, "Cannot download cover");
+        }
+    }
+
+    // The write may have rekeyed the job, so the album is found again by its folder.
+    fn try_download_cover(
+        &self,
+        library: &Library,
+        directory: &str,
+        release: &str,
+        group: &str,
+        cancel: &AtomicBool,
+    ) -> anyhow::Result<()> {
+        // ponytail: albums at the library root share their folder with everything else.
+        if directory.is_empty() {
+            return Ok(());
+        }
+        let Some(tracks) = library.single_album_tracks(directory)? else {
+            return Ok(());
+        };
+        let songs: Vec<_> = tracks
+            .iter()
+            .map(|track| self.music_dir.join(&track.path))
+            .collect();
+        let directory = self.music_dir.join(directory);
+        if art::has_cover(&directory, &songs)? {
+            return Ok(());
+        }
+        match self.metadata.front_cover(release, group, cancel)? {
+            Some(image) => Ok(art::save_cover(&directory, &image)?),
+            None => Ok(()),
+        }
     }
 
     fn search_tag_job(

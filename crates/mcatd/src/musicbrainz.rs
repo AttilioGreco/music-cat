@@ -21,12 +21,16 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 #[derive(Default, Deserialize)]
 pub struct Config {
     pub url: Option<String>,
+    pub cover_url: Option<String>,
     pub contact: Option<String>,
 }
 
 pub struct Client {
     url: String,
+    cover_url: String,
     agent: ureq::Agent,
+    // Cover Art Archive answers with a redirect to the file's storage.
+    cover_agent: ureq::Agent,
     last_end: Mutex<Option<Instant>>,
     cache: Mutex<HashMap<String, Release>>,
     spacing: Duration,
@@ -40,24 +44,8 @@ impl Client {
     }
 
     fn with_proxy(config: &Config, proxy: Option<ureq::Proxy>) -> anyhow::Result<Self> {
-        let url = config
-            .url
-            .as_deref()
-            .unwrap_or("https://musicbrainz.org")
-            .trim_end_matches('/');
-        let uri: Uri = url.parse().map_err(|_| anyhow::anyhow!("invalid URL"))?;
-        ensure!(
-            matches!(uri.scheme_str(), Some("http" | "https"))
-                && uri.authority().is_some_and(|authority| {
-                    let host = authority.host();
-                    !host.is_empty()
-                        && authority.as_str().strip_prefix(host).is_some_and(|port| {
-                            port.is_empty() || (port.starts_with(':') && uri.port_u16().is_some())
-                        })
-                })
-                && !url.contains(['?', '#']),
-            "expected an HTTP(S) base URL"
-        );
+        let url = base_url(config.url.as_deref(), "https://musicbrainz.org")?;
+        let cover_url = base_url(config.cover_url.as_deref(), "https://coverartarchive.org")?;
         let contact = config
             .contact
             .as_deref()
@@ -66,20 +54,22 @@ impl Client {
             !contact.chars().any(char::is_control),
             "contact contains a control character"
         );
-        let agent = ureq::Agent::config_builder()
-            .proxy(proxy)
-            .user_agent(format!(
-                "music-cat/{} ( {contact} )",
-                env!("CARGO_PKG_VERSION")
-            ))
-            .timeout_global(Some(Duration::from_secs(30)))
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .build()
-            .new_agent();
+        let user_agent = format!("music-cat/{} ( {contact} )", env!("CARGO_PKG_VERSION"));
+        let agent = |redirects| {
+            ureq::Agent::config_builder()
+                .proxy(proxy.clone())
+                .user_agent(&user_agent)
+                .timeout_global(Some(Duration::from_secs(30)))
+                .max_redirects(redirects)
+                .http_status_as_error(false)
+                .build()
+                .new_agent()
+        };
         Ok(Self {
-            url: url.to_owned(),
-            agent,
+            url,
+            cover_url,
+            agent: agent(0),
+            cover_agent: agent(5),
             last_end: Mutex::new(None),
             cache: Mutex::new(HashMap::new()),
             spacing: Duration::from_secs(1),
@@ -87,6 +77,24 @@ impl Client {
             max_backoff: MAX_BACKOFF,
         })
     }
+}
+
+fn base_url(url: Option<&str>, default: &str) -> anyhow::Result<String> {
+    let url = url.unwrap_or(default).trim_end_matches('/');
+    let uri: Uri = url.parse().map_err(|_| anyhow::anyhow!("invalid URL"))?;
+    ensure!(
+        matches!(uri.scheme_str(), Some("http" | "https"))
+            && uri.authority().is_some_and(|authority| {
+                let host = authority.host();
+                !host.is_empty()
+                    && authority.as_str().strip_prefix(host).is_some_and(|port| {
+                        port.is_empty() || (port.starts_with(':') && uri.port_u16().is_some())
+                    })
+            })
+            && !url.contains(['?', '#']),
+        "expected an HTTP(S) base URL"
+    );
+    Ok(url.to_owned())
 }
 
 impl Backend for Client {
@@ -150,6 +158,26 @@ impl Backend for Client {
             .map(|hit| hit.into_hit(&group_id))
             .collect()
     }
+
+    fn front_cover(
+        &self,
+        release_id: &str,
+        group_id: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let ids = [
+            ("release", uuid(release_id)?),
+            ("release-group", uuid(group_id)?),
+        ];
+        for (kind, id) in ids {
+            let url = format!("{}/{kind}/{id}/front-1200", self.cover_url);
+            match self.get_bytes(&self.cover_agent, &url, &[], cancel) {
+                Err(Error::NotFound) => {}
+                result => return result.map(Some),
+            }
+        }
+        Ok(None)
+    }
 }
 
 impl Client {
@@ -159,7 +187,17 @@ impl Client {
         query: &[(&str, &str)],
         cancel: &AtomicBool,
     ) -> Result<T, Error> {
-        let url = format!("{}{path}", self.url);
+        let body = self.get_bytes(&self.agent, &format!("{}{path}", self.url), query, cancel)?;
+        serde_json::from_slice(&body).map_err(|_| Error::BadResponse("invalid JSON response"))
+    }
+
+    fn get_bytes(
+        &self,
+        agent: &ureq::Agent,
+        url: &str,
+        query: &[(&str, &str)],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<u8>, Error> {
         let mut backoff = backoff(self.initial_backoff, self.max_backoff);
         let mut attempt = 0;
         loop {
@@ -178,16 +216,13 @@ impl Client {
                     wait(self.spacing.saturating_sub(end.elapsed()), cancel)?;
                 }
                 check_cancel(cancel)?;
-                let response = self.request(&url, query);
+                let response = request(agent, url, query);
                 *last_end = Some(Instant::now());
                 response
             };
             check_cancel(cancel)?;
             let (error, status, retry_after) = match response {
-                Ok(Response::Body(body)) => match serde_json::from_slice(&body) {
-                    Ok(value) => return Ok(value),
-                    Err(_) => (Error::BadResponse("invalid JSON response"), None, None),
-                },
+                Ok(Response::Body(body)) => return Ok(body),
                 Ok(Response::Retry { status, after }) => (Error::Busy, Some(status), after),
                 Err(error) => (error, None, None),
             };
@@ -203,33 +238,32 @@ impl Client {
             }
         }
     }
+}
 
-    fn request(&self, url: &str, query: &[(&str, &str)]) -> Result<Response, Error> {
-        let mut response = self
-            .agent
-            .get(url)
-            .query_pairs(query.iter().copied())
-            .call()
-            .map_err(request_error)?;
-        match response.status() {
-            status if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() => {
-                let after = response
-                    .headers()
-                    .get(RETRY_AFTER)
-                    .and_then(|value| retry_after(value.to_str().ok()?));
-                Ok(Response::Retry { status, after })
-            }
-            StatusCode::NOT_FOUND => Err(Error::NotFound),
-            status if status.is_success() => response
-                .body_mut()
-                .with_config()
-                .limit(BODY_LIMIT)
-                .read_to_vec()
-                .map(Response::Body)
-                .map_err(request_error),
-            status if status.is_redirection() => Err(Error::BadResponse("unexpected redirect")),
-            _ => Err(Error::BadResponse("unexpected HTTP status")),
+fn request(agent: &ureq::Agent, url: &str, query: &[(&str, &str)]) -> Result<Response, Error> {
+    let mut response = agent
+        .get(url)
+        .query_pairs(query.iter().copied())
+        .call()
+        .map_err(request_error)?;
+    match response.status() {
+        status if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() => {
+            let after = response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|value| retry_after(value.to_str().ok()?));
+            Ok(Response::Retry { status, after })
         }
+        StatusCode::NOT_FOUND => Err(Error::NotFound),
+        status if status.is_success() => response
+            .body_mut()
+            .with_config()
+            .limit(BODY_LIMIT)
+            .read_to_vec()
+            .map(Response::Body)
+            .map_err(request_error),
+        status if status.is_redirection() => Err(Error::BadResponse("unexpected redirect")),
+        _ => Err(Error::BadResponse("unexpected HTTP status")),
     }
 }
 
@@ -645,6 +679,7 @@ pub(crate) mod tests {
             let mut client = Client::with_proxy(
                 &Config {
                     url: Some(self.url.clone()),
+                    cover_url: Some(self.url.clone()),
                     contact: None,
                 },
                 None,
@@ -988,12 +1023,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn front_cover_falls_back_to_the_release_group() {
+        let stub = Stub::start(vec![
+            ("404 Not Found", "", ""),
+            ("200 OK", "", "group-bytes"),
+        ]);
+        let cover = stub
+            .client()
+            .front_cover(RELEASE_ID, GROUP_ID, &AtomicBool::new(false));
+        assert_eq!(cover, Ok(Some(b"group-bytes".to_vec())));
+        assert!(
+            stub.request()
+                .0
+                .starts_with(&format!("GET /release/{RELEASE_ID}/front-1200 "))
+        );
+        assert!(
+            stub.request()
+                .0
+                .starts_with(&format!("GET /release-group/{GROUP_ID}/front-1200 "))
+        );
+    }
+
+    #[test]
+    fn front_cover_is_none_when_nothing_has_one() {
+        let stub = Stub::start(vec![("404 Not Found", "", ""); 2]);
+        let cover = stub
+            .client()
+            .front_cover(RELEASE_ID, GROUP_ID, &AtomicBool::new(false));
+        assert_eq!(cover, Ok(None));
+    }
+
+    #[test]
+    fn front_cover_follows_redirects() {
+        let stub = Stub::start(vec![
+            ("307 Temporary Redirect", "Location: /stored/cover\r\n", ""),
+            ("200 OK", "", "release-bytes"),
+        ]);
+        let cover = stub
+            .client()
+            .front_cover(RELEASE_ID, GROUP_ID, &AtomicBool::new(false));
+        assert_eq!(cover, Ok(Some(b"release-bytes".to_vec())));
+        stub.request();
+        assert!(stub.request().0.starts_with("GET /stored/cover "));
+    }
+
+    #[test]
     fn validates_config_without_requests() {
         assert!(Client::new(&Config::default()).is_ok());
         assert!(
             Client::new(&Config {
                 url: Some("http://[::1]:8080/mirror///".into()),
-                contact: None
+                contact: None,
+                ..Config::default()
             })
             .is_ok()
         );
@@ -1007,7 +1088,8 @@ pub(crate) mod tests {
             assert!(
                 Client::new(&Config {
                     url: Some(url.into()),
-                    contact: None
+                    contact: None,
+                    ..Config::default()
                 })
                 .is_err(),
                 "{url}"
@@ -1016,7 +1098,8 @@ pub(crate) mod tests {
         assert!(
             Client::new(&Config {
                 url: None,
-                contact: Some("contact\r\nInjected: yes".into())
+                contact: Some("contact\r\nInjected: yes".into()),
+                ..Config::default()
             })
             .is_err()
         );

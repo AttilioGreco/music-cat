@@ -15,6 +15,14 @@ pub trait Backend: Send + Sync {
     fn release(&self, id: &str, cancel: &AtomicBool) -> Result<Release, Error>;
 
     fn editions(&self, group_id: &str, cancel: &AtomicBool) -> Result<Vec<ReleaseHit>, Error>;
+
+    /// The release's front cover, else its release group's; `None` when neither has one.
+    fn front_cover(
+        &self,
+        release_id: &str,
+        group_id: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Vec<u8>>, Error>;
 }
 
 #[derive(Default, Deserialize)]

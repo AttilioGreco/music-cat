@@ -308,6 +308,23 @@ impl Library {
         Ok(tracks)
     }
 
+    /// The tracks under `directory`, if they all belong to one album key.
+    pub fn single_album_tracks(&self, directory: &str) -> Result<Option<Vec<Track>>> {
+        let tracks = self.tracks_under(directory)?;
+        let mut keys = BTreeSet::new();
+        for track in &tracks {
+            keys.insert(track.album.as_deref().and_then(|title| {
+                album_key(
+                    &track.path,
+                    track.album_artist.as_deref(),
+                    track.artist.as_deref(),
+                    title,
+                )
+            }));
+        }
+        Ok((keys.len() == 1 && !keys.contains(&None)).then_some(tracks))
+    }
+
     pub fn tag_album_has_unindexed_audio(&self, album: &TagAlbum) -> Result<bool> {
         let mut indexed = self
             .conn

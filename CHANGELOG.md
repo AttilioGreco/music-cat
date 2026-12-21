@@ -8,6 +8,7 @@ First release, with packages for Linux, Windows and Macs with Apple Silicon.
 - Plays FLAC, MP3 and other common formats on the computer or on Sonos speakers.
 - Works with MPD clients, and the window works with a real MPD server.
 - Finds more local album covers by checking descriptive filenames, lone images, and scan folders, while preferring embedded art over these fallback matches.
+- Downloads the front cover from Cover Art Archive into an album that the tag queue matched and that has no cover yet.
 - Finds identical copies and extra editions of an album, with confirmation when trashing one group.
 - One button in the window, or `mcat dupes --trash-all`, moves the extra copies of all duplicate groups to the desktop trash without prompting.
 - "Fix tags" compares an album with MusicBrainz. It only shows the differences: it does not change files yet.

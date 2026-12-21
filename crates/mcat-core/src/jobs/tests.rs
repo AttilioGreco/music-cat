@@ -409,6 +409,9 @@ fn tag_queue_uses_fix_tags_album_keys() {
             },
         ]
     );
+    assert_eq!(db.single_album_tracks("copy").unwrap().unwrap().len(), 1);
+    assert!(db.single_album_tracks("records/Record").unwrap().is_none());
+    assert!(db.single_album_tracks("missing").unwrap().is_none());
 }
 
 fn album_with_songs(music: &Path, names: &[&str]) -> (TagAlbum, Vec<(String, Values)>) {
