@@ -1,0 +1,397 @@
+use std::{fs, path::Path, sync::Barrier, thread};
+
+use super::{TagAlbum, TagBatchStatus::*, TagJobStatus::*};
+use crate::{
+    Library,
+    retag::{Field, Values, read_values},
+};
+use rusqlite::{Connection, params};
+
+fn open(path: &Path) -> Library {
+    Library::open(&path.join("library.db"), path).unwrap()
+}
+
+fn album(name: &str) -> TagAlbum {
+    TagAlbum {
+        directory: format!("records/{name}"),
+        artist: "Artist".into(),
+        album: name.into(),
+    }
+}
+
+#[test]
+fn tag_queue_migrates_existing_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    {
+        let conn = Connection::open(path.join("library.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tracks (
+                id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, mtime INTEGER NOT NULL,
+                title TEXT, artist TEXT, album TEXT, album_artist TEXT, genre TEXT, date TEXT,
+                track_no INTEGER, disc_no INTEGER, duration_ms INTEGER NOT NULL
+            );
+            CREATE TABLE retag_operations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('running', 'done')),
+                release_mbid TEXT NOT NULL, label TEXT NOT NULL,
+                undo_of INTEGER REFERENCES retag_operations(id)
+            );
+            CREATE TABLE retag_files (
+                operation_id INTEGER NOT NULL REFERENCES retag_operations(id),
+                path TEXT NOT NULL, original_tags TEXT, new_tags TEXT NOT NULL, hash_before BLOB,
+                hash_after BLOB,
+                status TEXT NOT NULL CHECK(status IN ('pending', 'written', 'skipped', 'conflict')),
+                reason TEXT, PRIMARY KEY(operation_id, path)
+            );
+            INSERT INTO retag_operations VALUES (7, 42, 'done', 'release-id', 'Existing', NULL);
+            INSERT INTO retag_files VALUES
+                (7, 'song.flac', '{}', '{}', zeroblob(32), zeroblob(32), 'written', NULL);",
+        )
+        .unwrap();
+    }
+    for _ in 0..2 {
+        let db = open(path);
+        let change = db.retag_change(7).unwrap().unwrap();
+        assert_eq!(change.label, "Existing");
+        assert_eq!(change.created_at, 42);
+        assert!(change.can_undo);
+        let file = db.retag_files(7).unwrap().pop().unwrap();
+        assert_eq!(file.path, "song.flac");
+        assert_eq!(file.hash_after, Some([0; 32]));
+        let batch: Option<i64> = db
+            .conn
+            .query_row(
+                "SELECT batch_id FROM retag_operations WHERE id = 7",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(batch, None);
+    }
+    let mut db = open(path);
+    let batch = db
+        .create_tag_batch("New", &[album("First")])
+        .unwrap()
+        .unwrap();
+    assert!(db.tag_batch_operations(batch).unwrap().is_empty());
+    assert_eq!(db.undo_retag(7).unwrap(), 8);
+}
+
+#[test]
+fn tag_queue_claims_in_order_across_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = open(dir.path());
+    let mut second = open(dir.path());
+    let early = first
+        .create_tag_batch("Early", &[album("B"), album("A")])
+        .unwrap()
+        .unwrap();
+    let late = second
+        .create_tag_batch("Late", &[album("C")])
+        .unwrap()
+        .unwrap();
+
+    let barrier = Barrier::new(2);
+    let [one, two] = thread::scope(|scope| {
+        let one = scope.spawn(|| {
+            barrier.wait();
+            first.claim_tag_job().unwrap()
+        });
+        let two = scope.spawn(|| {
+            barrier.wait();
+            second.claim_tag_job().unwrap()
+        });
+        [one.join().unwrap(), two.join().unwrap()]
+    });
+    let job = match (one, two) {
+        (Some(job), None) | (None, Some(job)) => job,
+        claims => panic!("expected exactly one claim, got {claims:?}"),
+    };
+    assert_eq!(
+        (job.batch_id, job.position, job.album),
+        (early, 0, album("B"))
+    );
+    second.requeue_tag_job(job.id).unwrap();
+    let claimed = first.claim_tag_job().unwrap().unwrap();
+    assert_eq!(claimed.id, job.id);
+    assert_eq!(claimed.position, 0);
+
+    first.stop_tag_batch(early).unwrap();
+    assert!(first.stop_tag_batch(early).is_err());
+    assert!(second.claim_tag_job().unwrap().is_none());
+    second
+        .finish_tag_job(job.id, Unchanged, None, None)
+        .unwrap();
+
+    let job = second.claim_tag_job().unwrap().unwrap();
+    assert_eq!(job.batch_id, late);
+    first
+        .finish_tag_job(job.id, Skipped, Some("playing"), None)
+        .unwrap();
+    assert!(second.claim_tag_job().unwrap().is_none());
+    drop(first);
+    let mut first = open(dir.path());
+    assert_eq!(
+        first.tag_batch_summary(early).unwrap().unwrap().status,
+        Stopped
+    );
+    first.resume_tag_batch(early).unwrap();
+    assert!(first.resume_tag_batch(early).is_err());
+
+    let job = second.claim_tag_job().unwrap().unwrap();
+    assert_eq!(
+        (job.batch_id, job.position, job.album),
+        (early, 1, album("A"))
+    );
+    let summary = first.tag_batch_summary(early).unwrap().unwrap();
+    assert_eq!(
+        (summary.queued, summary.running, summary.unchanged),
+        (0, 1, 1)
+    );
+    assert_eq!(summary.current_album, Some(album("A")));
+    first.finish_tag_job(job.id, Unchanged, None, None).unwrap();
+    assert_eq!(
+        second.tag_batch_summary(early).unwrap().unwrap().status,
+        Done
+    );
+    assert!(second.claim_tag_job().unwrap().is_none());
+}
+
+#[test]
+fn tag_queue_filters_duplicates_and_retries_with_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(dir.path());
+    assert!(db.create_tag_batch("Empty", &[]).is_err());
+    let a = album("A");
+    let b = album("B");
+    let batch = db
+        .create_tag_batch("Selection", &[a.clone(), a.clone(), b.clone()])
+        .unwrap()
+        .unwrap();
+    let selected = db.tag_jobs(batch, Queued, 1, 1).unwrap().pop().unwrap();
+    assert_eq!(selected.album, b);
+    assert_eq!(selected.position, 1);
+    assert!(db.tag_jobs(batch, Queued, 2, 2).unwrap().is_empty());
+
+    assert!(db.finish_tag_job(selected.id, Skipped, None, None).is_err());
+    assert!(db.requeue_tag_job(selected.id).is_err());
+    assert!(db.retry_tag_job(selected.id).is_err());
+    let job = db.claim_tag_job().unwrap().unwrap();
+    db.stop_tag_batch(batch).unwrap();
+    let mut db = open(dir.path());
+    assert_eq!(
+        db.create_tag_batch("Duplicates", &[a.clone(), b.clone()])
+            .unwrap(),
+        None
+    );
+    assert!(db.tag_batch_summary(batch + 1).unwrap().is_none());
+
+    assert!(db.finish_tag_job(job.id, Running, None, None).is_err());
+    assert!(db.finish_tag_job(job.id, Written, None, None).is_err());
+    assert!(db.finish_tag_job(job.id, Review, None, Some(99)).is_err());
+    db.finish_tag_job(job.id, Review, Some("two releases are close"), None)
+        .unwrap();
+    assert!(db.finish_tag_job(job.id, Failed, None, None).is_err());
+    db.resume_tag_batch(batch).unwrap();
+    let next = db.claim_tag_job().unwrap().unwrap();
+    assert_eq!(next.id, selected.id);
+    db.finish_tag_job(next.id, Failed, Some("file error"), None)
+        .unwrap();
+    let summary = db.tag_batch_summary(batch).unwrap().unwrap();
+    assert_eq!(summary.label, "Selection");
+    assert_eq!(summary.status, Done);
+    assert_eq!(
+        (
+            summary.queued,
+            summary.running,
+            summary.written,
+            summary.unchanged
+        ),
+        (0, 0, 0, 0)
+    );
+    assert_eq!((summary.review, summary.failed, summary.skipped), (1, 1, 0));
+    assert_eq!(summary.current_album, None);
+    assert_eq!(
+        db.tag_jobs(batch, Review, 1, 0).unwrap()[0]
+            .reason
+            .as_deref(),
+        Some("two releases are close")
+    );
+    assert_eq!(
+        db.tag_jobs(batch, Failed, 1, 0).unwrap()[0]
+            .reason
+            .as_deref(),
+        Some("file error")
+    );
+    assert!(db.stop_tag_batch(batch).is_err());
+    assert!(db.resume_tag_batch(batch).is_err());
+
+    let later = db
+        .create_tag_batch("Later", &[a, album("C")])
+        .unwrap()
+        .unwrap();
+    assert!(db.retry_tag_job(job.id).is_err());
+    assert_eq!(db.tag_batch_summary(batch).unwrap().unwrap().status, Done);
+    db.retry_tag_job(next.id).unwrap();
+    assert_eq!(db.tag_batch_summary(batch).unwrap().unwrap().status, Active);
+    let retried = db.claim_tag_job().unwrap().unwrap();
+    assert_eq!(
+        (retried.id, retried.position, retried.reason),
+        (next.id, 1, None)
+    );
+    db.finish_tag_job(retried.id, Skipped, None, None).unwrap();
+    assert!(db.retry_tag_job(retried.id).is_err());
+
+    let newer = db.claim_tag_job().unwrap().unwrap();
+    assert_eq!(newer.batch_id, later);
+    db.finish_tag_job(newer.id, Unchanged, None, None).unwrap();
+    db.retry_tag_job(job.id).unwrap();
+    assert_eq!(db.claim_tag_job().unwrap().unwrap().id, job.id);
+}
+
+#[test]
+fn tag_queue_recovers_at_journal_boundaries() {
+    for boundary in ["claim", "create", "partial", "write", "complete"] {
+        let dir = tempfile::tempdir().unwrap();
+        let music = dir.path();
+        let key = album("Record");
+        fs::create_dir_all(music.join(&key.directory)).unwrap();
+        let path = format!("{}/song.flac", key.directory);
+        fs::write(
+            music.join(&path),
+            include_bytes!("../../tests/data/fixture.flac"),
+        )
+        .unwrap();
+        let mut db = open(music);
+        let batch = db.create_tag_batch(boundary, &[key]).unwrap().unwrap();
+        let job = db.claim_tag_job().unwrap().unwrap();
+        let updates: Values = [(Field::Title, vec!["New title".to_owned()])].into();
+        let mut edits = vec![(path.clone(), updates.clone())];
+        if boundary == "partial" {
+            let second = format!("{}/second.flac", job.album.directory);
+            fs::copy(music.join(&path), music.join(&second)).unwrap();
+            edits.push((second, updates.clone()));
+        }
+        let op = if boundary == "claim" {
+            None
+        } else {
+            let op = db
+                .create_tag_job_retag(job.id, "release", "Record", &edits)
+                .unwrap();
+            assert!(
+                db.create_tag_job_retag(job.id, "release", "Record", &edits)
+                    .is_err()
+            );
+            assert!(db.requeue_tag_job(job.id).is_err());
+            assert!(db.finish_tag_job(job.id, Failed, None, Some(op)).is_err());
+            if matches!(boundary, "partial" | "write" | "complete") {
+                let staged = db.stage_retag(op, &path, None).unwrap().unwrap();
+                db.commit_retag(staged).unwrap();
+            }
+            if boundary == "complete" {
+                db.finish_retag(op).unwrap();
+            }
+            Some(op)
+        };
+        drop(db);
+
+        let mut db = open(music);
+        assert!(db.claim_tag_job().unwrap().is_none());
+        db.recover_tag_jobs().unwrap();
+        db.recover_tag_jobs().unwrap();
+        let summary = db.tag_batch_summary(batch).unwrap().unwrap();
+        assert_eq!(summary.running, 0);
+        if matches!(boundary, "partial" | "write" | "complete") {
+            assert_eq!(summary.status, Done);
+            assert_eq!(summary.written, 1);
+            let written = db.tag_jobs(batch, Written, 1, 0).unwrap().pop().unwrap();
+            assert_eq!(written.operation_id, op);
+            assert_eq!(written.reason.is_some(), boundary == "partial");
+            assert_eq!(
+                read_values(&music.join(&path)).unwrap()[&Field::Title],
+                updates[&Field::Title]
+            );
+            assert!(db.claim_tag_job().unwrap().is_none());
+            assert!(db.retag_change(op.unwrap()).unwrap().unwrap().can_undo);
+            assert_eq!(db.tag_batch_operations(batch).unwrap(), vec![op.unwrap()]);
+        } else {
+            assert_eq!(summary.status, Active);
+            let recovered = db.claim_tag_job().unwrap().unwrap();
+            assert_eq!(
+                (recovered.id, recovered.position, recovered.operation_id),
+                (job.id, 0, None)
+            );
+            let next = db
+                .create_tag_job_retag(job.id, "release", "Record", &edits)
+                .unwrap();
+            let staged = db.stage_retag(next, &path, None).unwrap().unwrap();
+            db.commit_retag(staged).unwrap();
+            db.finish_retag(next).unwrap();
+            assert!(db.finish_tag_job(job.id, Unchanged, None, None).is_err());
+            db.finish_tag_job(job.id, Written, None, Some(next))
+                .unwrap();
+            assert_eq!(
+                db.tag_batch_operations(batch).unwrap(),
+                [Some(next), op].into_iter().flatten().collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+#[test]
+fn tag_queue_uses_fix_tags_album_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    for (path, artist, album_artist, title) in [
+        (
+            "records/Record/CD 1/one.flac",
+            "Singer 1",
+            Some(" Artist "),
+            "Record",
+        ),
+        (
+            "records/Record/DiSc2/two.flac",
+            "Singer 2",
+            Some("Artist"),
+            "Record",
+        ),
+        (
+            "records/Record/three.flac",
+            " Artist ",
+            Some(" "),
+            " Record ",
+        ),
+        ("records/Record/four.flac", "Other Artist", None, "Record"),
+        ("records/Record/five.flac", "Artist", None, "Other Record"),
+        ("copy/one.flac", "Artist", None, "Record"),
+        ("records/Record/untitled.flac", "Artist", None, " "),
+        ("root.flac", "Artist", None, "Record"),
+    ] {
+        db.conn
+            .execute(
+                "INSERT INTO tracks (path, mtime, artist, album_artist, album, duration_ms)
+             VALUES (?1, 0, ?2, ?3, ?4, 0)",
+                params![path, artist, album_artist, title],
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        db.tag_albums().unwrap(),
+        vec![
+            TagAlbum {
+                directory: "copy".into(),
+                ..album("Record")
+            },
+            TagAlbum {
+                album: "Other Record".into(),
+                ..album("Record")
+            },
+            album("Record"),
+            TagAlbum {
+                artist: "Other Artist".into(),
+                ..album("Record")
+            },
+        ]
+    );
+}

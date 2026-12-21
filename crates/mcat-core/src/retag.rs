@@ -429,16 +429,56 @@ impl Library {
         label: &str,
         files: &[(String, Values)],
     ) -> LibraryResult<i64> {
+        self.create_retag_operation(release_mbid, label, files, None)
+    }
+
+    /// Links the operation before any files can be changed so startup can recover the job.
+    pub fn create_tag_job_retag(
+        &mut self,
+        job: i64,
+        release_mbid: &str,
+        label: &str,
+        files: &[(String, Values)],
+    ) -> LibraryResult<i64> {
+        self.create_retag_operation(release_mbid, label, files, Some(job))
+    }
+
+    fn create_retag_operation(
+        &mut self,
+        release_mbid: &str,
+        label: &str,
+        files: &[(String, Values)],
+        job: Option<i64>,
+    ) -> LibraryResult<i64> {
         if files.is_empty() {
             return Err(Error::Retag("no files to retag".into()));
         }
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let batch = if let Some(job) = job {
+            let (batch, operation) = crate::jobs::running_job(&tx, job)?;
+            if operation.is_some() {
+                return Err(Error::TagQueue(format!(
+                    "tag job {job} already has an operation"
+                )));
+            }
+            Some(batch)
+        } else {
+            None
+        };
         tx.execute(
-            "INSERT INTO retag_operations (created_at, status, release_mbid, label)
-             VALUES (unixepoch(), 'running', ?1, ?2)",
-            params![release_mbid, label],
+            "INSERT INTO retag_operations (created_at, status, release_mbid, label, batch_id)
+             VALUES (unixepoch(), 'running', ?1, ?2, ?3)",
+            params![release_mbid, label, batch],
         )?;
         let operation = tx.last_insert_rowid();
+        if let Some(job) = job {
+            tx.execute(
+                "UPDATE tag_jobs SET operation_id = ?2 WHERE id = ?1",
+                params![job, operation],
+            )?;
+        }
         for (path, values) in files {
             validate_retag_path(path)?;
             tx.execute(

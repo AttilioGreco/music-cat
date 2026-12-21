@@ -35,6 +35,8 @@ pub enum Error {
     UnknownTag(String),
     #[error("{0}")]
     Retag(String),
+    #[error("{0}")]
+    TagQueue(String),
     #[error(transparent)]
     RetagJson(#[from] serde_json::Error),
 }
@@ -149,7 +151,7 @@ impl Library {
         if let Some(parent) = db_path.parent().filter(|path| !path.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(db_path)?;
+        let mut conn = Connection::open(db_path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         // The journal must survive a power loss once replacement is allowed.
         conn.pragma_update(None, "synchronous", "FULL")?;
@@ -188,6 +190,7 @@ impl Library {
                 PRIMARY KEY(operation_id, path)
             )",
         )?;
+        crate::jobs::migrate(&mut conn)?;
         // SQLite's built-in lower() only handles ASCII.
         conn.create_scalar_function(
             "unicode_lower",
