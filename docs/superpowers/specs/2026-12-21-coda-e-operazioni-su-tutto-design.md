@@ -156,6 +156,14 @@ Il server FigCraft va prima collegato a questo progetto.
 4. Coda dei tag: tabelle, lavoratore, comandi, CLI, download delle copertine.
 5. GUI di selezione e Jobs, dopo i disegni in FigCraft.
 
+## Da sistemare
+Emersi dalla revisione di "cestina tutto", esistevano già per il gruppo singolo:
+- Windows: gli hardlink non si riconoscono e possono sembrare doppioni. Prima della release Windows.
+- Se il comando del cestino si blocca, restano bloccati anche riproduzione e playlist.
+- Il daemon legge righe di lunghezza illimitata: serve un tetto, soprattutto se ascolta sulla rete.
+- Se un altro programma toglie la copia tenuta proprio durante lo spostamento, resta solo quella
+  nel cestino.
+
 ## Lasciato a chi costruisce
 - Come stimare il tempo rimanente.
 - L'aspetto delle caselle e dei contatori, entro i disegni approvati.
