@@ -41,6 +41,7 @@ impl Server {
         args: &[String],
         out: &mut Vec<u8>,
     ) -> Result<()> {
+        let (force, args) = split_force(args);
         if !args.len().is_multiple_of(3) {
             return Err(Error::arg(
                 "expected directory, artist and album for each album",
@@ -57,19 +58,29 @@ impl Server {
                 album,
             })
             .collect();
-        self.queue_albums("Selected albums", albums, out).await
+        self.queue_albums("Selected albums", albums, force, out)
+            .await
     }
 
-    pub(super) async fn queue_all_tags(self: &Arc<Self>, out: &mut Vec<u8>) -> Result<()> {
+    pub(super) async fn queue_all_tags(
+        self: &Arc<Self>,
+        args: &[String],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let (force, rest) = split_force(args);
+        if !rest.is_empty() {
+            return Err(Error::arg("expected only --force"));
+        }
         let albums = self.state.lock().unwrap().library.tag_albums()?;
-        self.queue_albums("All albums", albums, out).await
+        self.queue_albums("All albums", albums, force, out).await
     }
 
     pub(super) async fn queue_folder_tags(
         self: &Arc<Self>,
-        folders: &[String],
+        args: &[String],
         out: &mut Vec<u8>,
     ) -> Result<()> {
+        let (force, folders) = split_force(args);
         let all = self.state.lock().unwrap().library.tag_albums()?;
         let mut albums = Vec::new();
         for folder in folders {
@@ -84,27 +95,33 @@ impl Server {
             }
             albums.extend(inside);
         }
-        self.queue_albums("Selected folders", albums, out).await
+        self.queue_albums("Selected folders", albums, force, out)
+            .await
     }
 
     async fn queue_albums(
         self: &Arc<Self>,
         label: &'static str,
         albums: Vec<TagAlbum>,
+        force: bool,
         out: &mut Vec<u8>,
     ) -> Result<()> {
         if albums.is_empty() {
             return Err(Error(50, "no albums to queue"));
         }
-        let batch = self
-            .write_tag_queue(move |library| library.create_tag_batch(label, &albums))
+        let (batch, done) = self
+            .write_tag_queue(move |library| library.create_tag_batch(label, &albums, force))
             .await??;
         let (batch, queued) = batch.ok_or(Error(
             50,
-            "all requested albums are already queued or running",
+            if done > 0 {
+                "all requested albums are already queued, running or fixed: use --force to queue the fixed ones"
+            } else {
+                "all requested albums are already queued or running"
+            },
         ))?;
         self.tag_jobs_changed();
-        let _ = write!(out, "batch: {batch}\nqueued: {queued}\n");
+        let _ = write!(out, "batch: {batch}\nqueued: {queued}\ndone: {done}\n");
         Ok(())
     }
 
@@ -297,6 +314,13 @@ impl Server {
     fn tag_jobs_changed(&self) {
         let _ = self.tag_events.send(());
         self.tag_queue.wake();
+    }
+}
+
+fn split_force(args: &[String]) -> (bool, &[String]) {
+    match args.split_first() {
+        Some((first, rest)) if first == "--force" => (true, rest),
+        _ => (false, args),
     }
 }
 

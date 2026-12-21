@@ -51,8 +51,9 @@ fn enqueue(server: &Server) -> i64 {
     assert_eq!(albums.len(), 1);
     let id = state
         .library
-        .create_tag_batch("Albums", &albums)
+        .create_tag_batch("Albums", &albums, true)
         .unwrap()
+        .0
         .unwrap()
         .0;
     drop(state);
@@ -910,8 +911,9 @@ fn written_batch(server: &Server) -> (i64, Vec<i64>) {
     let library = &mut state.library;
     let albums = library.tag_albums().unwrap();
     let (batch, _) = library
-        .create_tag_batch("Albums", &albums)
+        .create_tag_batch("Albums", &albums, true)
         .unwrap()
+        .0
         .unwrap();
     let mut operations = Vec::new();
     for _ in &albums {
@@ -1079,7 +1081,10 @@ async fn tag_queue_undo_batch_waits_for_admission() {
     {
         let mut state = server.state.lock().unwrap();
         let albums = state.library.tag_albums().unwrap();
-        state.library.create_tag_batch("Later", &albums).unwrap();
+        state
+            .library
+            .create_tag_batch("Later", &albums, true)
+            .unwrap();
     }
     server.tag_queue.wake();
     sleep(Duration::from_millis(100)).await;

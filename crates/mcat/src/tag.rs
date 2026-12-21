@@ -49,6 +49,9 @@ pub(super) struct Args {
     /// Queue the albums in these folders for unattended fixing
     #[arg(long, value_name = "DIR", num_args = 1.., conflicts_with_all = ["path", "only", "artist", "album", "release", "songs", "apply", "undo", "undo_batch", "changes", "all"])]
     queue: Vec<String>,
+    /// Queue albums that were already fixed too
+    #[arg(long, conflicts_with_all = ["path", "only", "artist", "album", "release", "songs", "apply", "undo", "undo_batch", "changes"])]
+    force: bool,
 }
 
 impl Args {
@@ -72,9 +75,10 @@ impl Args {
         (stdin_terminal, stdout_terminal): (bool, bool),
     ) -> Result<bool> {
         if self.all || !self.queue.is_empty() {
-            let mut command = "mcat_tag_queue_all".to_owned();
+            let force = if self.force { " --force" } else { "" };
+            let mut command = format!("mcat_tag_queue_all{force}");
             if !self.all {
-                command = "mcat_tag_queue_folders".to_owned();
+                command = format!("mcat_tag_queue_folders{force}");
                 for folder in &self.queue {
                     let uri = library_uri(connection, folder)?;
                     command.push_str(&format!(" {}", mpd_quote(&uri)?));
@@ -87,6 +91,13 @@ impl Args {
                 number::<u64>(&queued, "queued")?,
                 number::<u64>(&queued, "batch")?
             )?;
+            let done = number::<u64>(&queued, "done")?;
+            if done > 0 {
+                writeln!(
+                    out,
+                    "{done} albums were already fixed and were skipped (use --force to queue them again)."
+                )?;
+            }
             return Ok(true);
         }
         if let Some(batch) = self.undo_batch {
@@ -1344,7 +1355,7 @@ mod tests {
     fn tag_all_queues_the_whole_library() {
         let (result, out, seen) = run_tag(&["--all"], (false, false), |command| {
             assert_eq!(command, "mcat_tag_queue_all");
-            "batch: 3\nqueued: 600\n".into()
+            "batch: 3\nqueued: 600\ndone: 0\n".into()
         });
         assert!(result.unwrap());
         assert_eq!(seen, ["mcat_tag_queue_all"]);
@@ -1355,18 +1366,33 @@ mod tests {
     }
 
     #[test]
+    fn tag_force_goes_first_and_only_with_queueing() {
+        let (result, _, seen) = run_tag(&["--all", "--force"], (false, false), |_| {
+            "batch: 3\nqueued: 600\ndone: 0\n".into()
+        });
+        assert!(result.unwrap());
+        assert_eq!(seen, ["mcat_tag_queue_all --force"]);
+        for args in [&["--force"][..], &["song.flac", "--force"]] {
+            assert!(
+                Cli::try_parse_from(["mcat", "tag"].into_iter().chain(args.iter().copied()))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn tag_queue_sends_every_folder_quoted() {
         let expected = r#"mcat_tag_queue_folders "rock/The \"Best\"" "no such/AC\\DC""#;
         let (result, out, seen) = run_tag(
             &["--queue", r#"rock/The "Best""#, r"no such/AC\DC"],
             (false, false),
-            |_| "batch: 4\nqueued: 2\n".into(),
+            |_| "batch: 4\nqueued: 2\ndone: 5\n".into(),
         );
         assert!(result.unwrap());
         assert_eq!(seen, [expected]);
         assert_eq!(
             out,
-            "Queued 2 albums in batch 4. Follow it with mcat jobs.\n"
+            "Queued 2 albums in batch 4. Follow it with mcat jobs.\n5 albums were already fixed and were skipped (use --force to queue them again).\n"
         );
     }
 

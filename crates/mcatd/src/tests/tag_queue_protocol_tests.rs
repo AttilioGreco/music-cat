@@ -24,7 +24,7 @@ async fn tag_queue_protocol_batches_and_transitions() {
             &format!(r#"{queue} records "The Beatles" "Abbey Road""#)
         )
         .await,
-        "batch: 1\nqueued: 1\nOK\n"
+        "batch: 1\nqueued: 1\ndone: 0\nOK\n"
     );
     assert_eq!(
         command(&mut observer, "idle mcat_tag").await,
@@ -36,7 +36,7 @@ async fn tag_queue_protocol_batches_and_transitions() {
     );
     assert_eq!(
         command(&mut client, "mcat_tag_queue_all").await,
-        "batch: 2\nqueued: 1\nOK\n"
+        "batch: 2\nqueued: 1\ndone: 0\nOK\n"
     );
     assert_eq!(
         command(&mut observer, "idle mcat_tag").await,
@@ -176,7 +176,7 @@ async fn tag_queue_protocol_pages_jobs() {
         .join(" ");
     assert_eq!(
         command(&mut client, &format!("mcat_tag_queue {albums}")).await,
-        "batch: 1\nqueued: 101\nOK\n"
+        "batch: 1\nqueued: 101\ndone: 0\nOK\n"
     );
     let first = command(&mut client, "mcat_tag_jobs 1 queued").await;
     assert_eq!(
@@ -209,7 +209,10 @@ async fn tag_queue_protocol_escapes_job_and_current_album_text() {
             artist: "artist\t\x1b\0".into(),
             album: "album\nOK".into(),
         };
-        state.library.create_tag_batch("Albums", &[album]).unwrap();
+        state
+            .library
+            .create_tag_batch("Albums", &[album], false)
+            .unwrap();
         state.library.claim_tag_job().unwrap().unwrap().id
     };
     let mut client = connect(&server);
@@ -254,7 +257,7 @@ async fn tag_queue_protocol_reports_service_wait_through_idle() {
     greet(&mut observer).await;
     assert_eq!(
         command(&mut client, "mcat_tag_queue_all").await,
-        "batch: 1\nqueued: 1\nOK\n"
+        "batch: 1\nqueued: 1\ndone: 0\nOK\n"
     );
     assert_eq!(
         command(&mut observer, "idle mcat_tag").await,
@@ -334,7 +337,7 @@ async fn tag_queue_protocol_does_not_block_playback_while_the_database_is_busy()
     }
     assert!(!queued.is_finished());
     writer.execute_batch("COMMIT").unwrap();
-    assert_eq!(queued.await.unwrap(), "batch: 1\nqueued: 1\nOK\n");
+    assert_eq!(queued.await.unwrap(), "batch: 1\nqueued: 1\ndone: 0\nOK\n");
 }
 
 #[tokio::test]
@@ -348,7 +351,7 @@ async fn tag_queue_protocol_claims_without_blocking_playback() {
     greet(&mut client).await;
     assert_eq!(
         command(&mut client, "mcat_tag_queue_all").await,
-        "batch: 1\nqueued: 1\nOK\n"
+        "batch: 1\nqueued: 1\ndone: 0\nOK\n"
     );
     let writer = rusqlite::Connection::open(&server.db_path).unwrap();
     writer.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -443,7 +446,7 @@ async fn tag_queue_protocol_queues_whole_folders() {
             "mcat_tag_queue_folders records/rock/ records/rock/two"
         )
         .await,
-        "batch: 1\nqueued: 2\nOK\n"
+        "batch: 1\nqueued: 2\ndone: 0\nOK\n"
     );
     assert_eq!(
         command(&mut client, "mcat_tag_jobs 1 queued").await,
@@ -471,4 +474,42 @@ async fn tag_queue_protocol_refuses_to_undo_an_active_batch() {
     );
     assert_eq!(server.tag_queue.undo_progress(), None);
     assert_eq!(command(&mut client, "mcat_tag_jobs 1").await, "OK\n");
+}
+
+#[tokio::test]
+async fn tag_queue_protocol_skips_fixed_albums_unless_forced() {
+    let stub = Stub::with_bodies(vec![]);
+    let (_temp, server) = fixture(
+        &[("one.wav", "Come Together", "Abbey Road", 1)],
+        Some(stub.client()),
+    );
+    let mut client = connect(&server);
+    greet(&mut client).await;
+    assert_eq!(
+        command(&mut client, "mcat_tag_queue_all").await,
+        "batch: 1\nqueued: 1\ndone: 0\nOK\n"
+    );
+    let job = {
+        let mut state = server.state.lock().unwrap();
+        let job = state.library.claim_tag_job().unwrap().unwrap().id;
+        state
+            .library
+            .finish_tag_job(job, TagJobStatus::Unchanged, None, None)
+            .unwrap();
+        job
+    };
+    assert_eq!(job, 1);
+    assert_eq!(
+        command(&mut client, "mcat_tag_queue_all").await,
+        "ACK [50@0] {mcat_tag_queue_all} all requested albums are already queued, running or fixed: use --force to queue the fixed ones\n"
+    );
+    assert_eq!(
+        command(&mut client, "mcat_tag_queue_all --force").await,
+        "batch: 2\nqueued: 1\ndone: 0\nOK\n"
+    );
+    assert!(
+        command(&mut client, "mcat_tag_queue_all --nope")
+            .await
+            .starts_with("ACK")
+    );
 }

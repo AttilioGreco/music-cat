@@ -77,7 +77,7 @@ provare un servizio proprio (gRPC o altro), più veloce, e smettere di pesare su
   `directory`, `artist` e `album` identificano l'album come la pagina "Fix tags" di oggi.
   `status`: `queued`, `running`, `written`, `unchanged`, `review`, `failed`, `skipped`.
 - `retag_operations` riceve la colonna `batch_id`, che può essere nulla, per annullare il lotto.
-- `mb_cache(url PRIMARY KEY, body, fetched_at)`: risposte di MusicBrainz salvate su disco
+- Gli album già sistemati (`written` non annullato, o `unchanged`) non vengono rimessi in coda se non con `--force`; deciso il 2026-12-21 al posto di una cache su disco di MusicBrainz
   per 30 giorni, così una seconda passata non rifà le stesse richieste.
 
 ### Lavoratore

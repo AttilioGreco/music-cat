@@ -71,8 +71,9 @@ fn tag_queue_migrates_existing_journal() {
     }
     let mut db = open(path);
     let batch = db
-        .create_tag_batch("New", &[album("First")])
+        .create_tag_batch("New", &[album("First")], false)
         .unwrap()
+        .0
         .unwrap()
         .0;
     assert!(db.tag_batch_operations(batch).unwrap().is_empty());
@@ -85,13 +86,15 @@ fn tag_queue_claims_in_order_across_connections() {
     let mut first = open(dir.path());
     let mut second = open(dir.path());
     let early = first
-        .create_tag_batch("Early", &[album("B"), album("A")])
+        .create_tag_batch("Early", &[album("B"), album("A")], false)
         .unwrap()
+        .0
         .unwrap()
         .0;
     let late = second
-        .create_tag_batch("Late", &[album("C")])
+        .create_tag_batch("Late", &[album("C")], false)
         .unwrap()
+        .0
         .unwrap()
         .0;
 
@@ -165,12 +168,13 @@ fn tag_queue_claims_in_order_across_connections() {
 fn tag_queue_filters_duplicates_and_retries_with_counts() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = open(dir.path());
-    assert!(db.create_tag_batch("Empty", &[]).is_err());
+    assert!(db.create_tag_batch("Empty", &[], false).is_err());
     let a = album("A");
     let b = album("B");
     let batch = db
-        .create_tag_batch("Selection", &[a.clone(), a.clone(), b.clone()])
+        .create_tag_batch("Selection", &[a.clone(), a.clone(), b.clone()], false)
         .unwrap()
+        .0
         .unwrap()
         .0;
     let selected = db.tag_jobs(batch, Queued, 1, 1).unwrap().pop().unwrap();
@@ -185,9 +189,9 @@ fn tag_queue_filters_duplicates_and_retries_with_counts() {
     db.stop_tag_batch(batch).unwrap();
     let mut db = open(dir.path());
     assert_eq!(
-        db.create_tag_batch("Duplicates", &[a.clone(), b.clone()])
+        db.create_tag_batch("Duplicates", &[a.clone(), b.clone()], false)
             .unwrap(),
-        None
+        (None, 0)
     );
     assert!(db.tag_batch_summary(batch + 1).unwrap().is_none());
 
@@ -232,8 +236,9 @@ fn tag_queue_filters_duplicates_and_retries_with_counts() {
     assert!(db.resume_tag_batch(batch).is_err());
 
     let later = db
-        .create_tag_batch("Later", &[a, album("C")])
+        .create_tag_batch("Later", &[a, album("C")], false)
         .unwrap()
+        .0
         .unwrap()
         .0;
     assert!(db.retry_tag_job(job.id).is_err());
@@ -269,7 +274,12 @@ fn tag_queue_recovers_at_journal_boundaries() {
         )
         .unwrap();
         let mut db = open(music);
-        let batch = db.create_tag_batch(boundary, &[key]).unwrap().unwrap().0;
+        let batch = db
+            .create_tag_batch(boundary, &[key], false)
+            .unwrap()
+            .0
+            .unwrap()
+            .0;
         let job = db.claim_tag_job().unwrap().unwrap();
         let updates: Values = [(Field::Title, vec!["New title".to_owned()])].into();
         let mut edits = vec![(path.clone(), updates.clone())];
@@ -425,7 +435,11 @@ fn tag_queue_recovers_an_all_skipped_operation_as_failed() {
     let dir = tempfile::tempdir().unwrap();
     let (key, edits) = album_with_songs(dir.path(), &["song.flac"]);
     let mut db = open(dir.path());
-    let (batch, queued) = db.create_tag_batch("Skipped", &[key]).unwrap().unwrap();
+    let (batch, queued) = db
+        .create_tag_batch("Skipped", &[key], false)
+        .unwrap()
+        .0
+        .unwrap();
     assert_eq!(queued, 1);
     let job = db.claim_tag_job().unwrap().unwrap();
     let op = db
@@ -448,7 +462,10 @@ fn tag_queue_classifies_a_failed_write_from_its_journal() {
     let dir = tempfile::tempdir().unwrap();
     let (key, edits) = album_with_songs(dir.path(), &["one.flac", "two.flac"]);
     let mut db = open(dir.path());
-    db.create_tag_batch("Partial", &[key]).unwrap().unwrap();
+    db.create_tag_batch("Partial", &[key], false)
+        .unwrap()
+        .0
+        .unwrap();
     let job = db.claim_tag_job().unwrap().unwrap();
     let op = db
         .create_tag_job_retag(job.id, "release", "Record", &edits)
@@ -469,7 +486,10 @@ fn tag_queue_does_not_recover_past_an_unresolved_interactive_change() {
     let (key, edits) = album_with_songs(&music, &["song.flac"]);
     let database = dir.path().join("library.db");
     let mut db = Library::open(&database, &music).unwrap();
-    db.create_tag_batch("Queued", &[key]).unwrap().unwrap();
+    db.create_tag_batch("Queued", &[key], false)
+        .unwrap()
+        .0
+        .unwrap();
     db.create_retag("release", "Interactive", &edits).unwrap();
 
     let away = dir.path().join("away");
@@ -481,7 +501,11 @@ fn tag_queue_does_not_recover_past_an_unresolved_interactive_change() {
 }
 
 fn write_job(db: &mut Library, key: TagAlbum, edits: &[(String, Values)]) -> (i64, i64) {
-    let (batch, _) = db.create_tag_batch("Fix", &[key]).unwrap().unwrap();
+    let (batch, _) = db
+        .create_tag_batch("Fix", &[key], false)
+        .unwrap()
+        .0
+        .unwrap();
     let job = db.claim_tag_job().unwrap().unwrap();
     let op = db
         .create_tag_job_retag(job.id, "release", "Record", edits)
@@ -504,8 +528,9 @@ fn tag_queue_undoes_a_batch_in_a_new_batch_and_skips_what_is_done() {
     let mut db = open(dir.path());
     let (batch, op) = write_job(&mut db, key, &edits);
     let (active, _) = db
-        .create_tag_batch("Waiting", &[album("Other")])
+        .create_tag_batch("Waiting", &[album("Other")], false)
         .unwrap()
+        .0
         .unwrap();
     for refused in [active, batch + 100] {
         assert!(matches!(
@@ -537,4 +562,78 @@ fn tag_queue_undoes_a_batch_in_a_new_batch_and_skips_what_is_done() {
     ));
     assert_eq!(db.undo_batch_operation(op, undo).unwrap(), None);
     assert_eq!(db.create_undo_batch(undo).unwrap().1, [undone]);
+}
+
+#[test]
+fn tag_queue_skips_albums_already_fixed_unless_forced() {
+    let dir = tempfile::tempdir().unwrap();
+    let (key, edits) = album_with_songs(dir.path(), &["song.flac"]);
+    let mut db = open(dir.path());
+    let (_, op) = write_job(&mut db, key.clone(), &edits);
+
+    let unchanged = album("Unchanged");
+    let review = album("Review");
+    let failed = album("Failed");
+    db.create_tag_batch(
+        "Outcomes",
+        &[unchanged.clone(), review.clone(), failed.clone()],
+        false,
+    )
+    .unwrap();
+    for status in [Unchanged, Review, Failed] {
+        let job = db.claim_tag_job().unwrap().unwrap();
+        db.finish_tag_job(job.id, status, Some("reason"), None)
+            .unwrap();
+    }
+
+    let all = [
+        key.clone(),
+        unchanged.clone(),
+        review.clone(),
+        failed.clone(),
+    ];
+    let (queued, done) = db.create_tag_batch("Again", &all, false).unwrap();
+    assert_eq!((queued.unwrap().1, done), (2, 2));
+    assert_eq!(
+        db.create_tag_batch("Same", &[key.clone(), unchanged.clone()], false)
+            .unwrap(),
+        (None, 2)
+    );
+
+    db.undo_retag(op).unwrap();
+    let (queued, done) = db
+        .create_tag_batch("Undone", &[key, unchanged], false)
+        .unwrap();
+    assert_eq!((queued.unwrap().1, done), (1, 1));
+
+    // Only the unchanged album is neither pending nor forced yet.
+    let (queued, done) = db.create_tag_batch("Forced", &all, true).unwrap();
+    assert_eq!((queued.unwrap().1, done), (1, 0));
+}
+
+#[test]
+fn tag_queue_follows_a_renamed_album_when_skipping_fixed_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let (key, mut edits) = album_with_songs(dir.path(), &["song.flac"]);
+    edits[0].1.insert(Field::Album, vec!["Renamed".to_owned()]);
+    let mut db = open(dir.path());
+    db.create_tag_batch("Fix", std::slice::from_ref(&key), false)
+        .unwrap();
+    let job = db.claim_tag_job().unwrap().unwrap();
+    let op = db
+        .create_tag_job_retag(job.id, "release", "Record", &edits)
+        .unwrap();
+    let staged = db.stage_retag(op, &edits[0].0, None).unwrap().unwrap();
+    db.commit_retag(staged).unwrap();
+    db.finish_retag(op).unwrap();
+    db.refresh_retagged_tracks(Some(op)).unwrap();
+    db.finish_tag_job(job.id, Written, None, Some(op)).unwrap();
+
+    let renamed = db.tag_albums().unwrap();
+    assert_eq!(renamed.len(), 1);
+    assert_eq!(renamed[0].album, "Renamed");
+    assert_eq!(
+        db.create_tag_batch("Again", &renamed, false).unwrap(),
+        (None, 1)
+    );
 }

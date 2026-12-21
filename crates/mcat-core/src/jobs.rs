@@ -142,24 +142,32 @@ pub struct TagBatchSummary {
     pub current_album: Option<TagAlbum>,
 }
 
-pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
-    fn migrated(conn: &Connection) -> rusqlite::Result<bool> {
-        conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('retag_operations')
-                            WHERE name = 'batch_id')",
-            [],
-            |row| row.get(0),
-        )
-    }
+fn migrated(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('retag_operations')
+                        WHERE name = 'batch_id')",
+        [],
+        |row| row.get(0),
+    )
+}
 
+pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
     // Without it every undoability check scans the whole journal.
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS retag_operations_undo ON retag_operations(undo_of)
             WHERE undo_of IS NOT NULL",
     )?;
-    if migrated(conn)? {
-        return Ok(());
+    if !migrated(conn)? {
+        create_tag_queue(conn)?;
     }
+    // Queueing checks each album's latest job; without it every check scans all jobs.
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS tag_jobs_album ON tag_jobs(directory, artist, album, id)",
+    )?;
+    Ok(())
+}
+
+fn create_tag_queue(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if !migrated(&tx)? {
         tx.execute_batch(
@@ -197,12 +205,14 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
 }
 
 impl Library {
-    /// Returns the batch ID and the number of jobs inserted, or None if all were duplicates.
+    /// Returns the batch ID with the number of jobs inserted, or None if all were duplicates,
+    /// plus the number of albums skipped because they were already fixed (unless `force`).
     pub fn create_tag_batch(
         &mut self,
         label: &str,
         albums: &[TagAlbum],
-    ) -> Result<Option<(i64, usize)>> {
+        force: bool,
+    ) -> Result<(Option<(i64, usize)>, usize)> {
         if albums.is_empty() {
             return Err(Error::TagQueue("no albums to queue".into()));
         }
@@ -215,6 +225,7 @@ impl Library {
         )?;
         let batch = tx.last_insert_rowid();
         let mut position = 0i64;
+        let mut done = 0;
         {
             let mut insert = tx.prepare(
                 "INSERT INTO tag_jobs (batch_id, position, directory, artist, album, status)
@@ -222,7 +233,26 @@ impl Library {
                  ON CONFLICT(directory, artist, album) WHERE status IN ('queued', 'running')
                  DO NOTHING",
             )?;
+            // ponytail: an album edited by hand after it was fixed stays fixed until --force.
+            let mut fixed = tx.prepare(
+                "SELECT EXISTS (
+                    SELECT 1 FROM (
+                        SELECT status, operation_id FROM tag_jobs
+                        WHERE directory = ?1 AND artist = ?2 AND album = ?3
+                            AND status IN ('written', 'unchanged', 'review', 'failed', 'skipped')
+                        ORDER BY id DESC LIMIT 1
+                    ) last
+                    WHERE last.status = 'unchanged'
+                        OR (last.status = 'written' AND NOT EXISTS (
+                            SELECT 1 FROM retag_operations WHERE undo_of = last.operation_id))
+                )",
+            )?;
             for album in albums {
+                let key = params![album.directory, album.artist, album.album];
+                if !force && fixed.query_row(key, |row| row.get(0))? {
+                    done += 1;
+                    continue;
+                }
                 position += insert.execute(params![
                     batch,
                     position,
@@ -234,10 +264,10 @@ impl Library {
         }
         if position == 0 {
             tx.rollback()?;
-            return Ok(None);
+            return Ok((None, done));
         }
         tx.commit()?;
-        Ok(Some((batch, position as usize)))
+        Ok((Some((batch, position as usize)), done))
     }
 
     /// Lists the distinct album keys for which the Albums page offers Fix tags.
@@ -376,9 +406,17 @@ impl Library {
             "UPDATE tag_jobs SET status = ?2, reason = ?3 WHERE id = ?1",
             params![job, status.as_str(), reason],
         )?;
+        if status == TagJobStatus::Written {
+            rekey_written_job(&tx, job)?;
+        }
         complete_batch(&tx, batch)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Re-keys a job recovered as written; the caller refreshes the tracks first.
+    pub fn rekey_tag_job(&self, job: i64) -> Result<()> {
+        rekey_written_job(&self.conn, job)
     }
 
     pub fn requeue_tag_job(&mut self, job: i64) -> Result<()> {
@@ -463,14 +501,14 @@ impl Library {
     }
 
     /// Recover before allowing the queue worker to claim another job.
-    pub fn recover_tag_jobs(&mut self) -> Result<()> {
+    pub fn recover_tag_jobs(&mut self) -> Result<Option<i64>> {
         self.recover_queue_journals()?;
         if !self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM tag_jobs WHERE status = 'running')",
             [],
             |row| row.get(0),
         )? {
-            return Ok(());
+            return Ok(None);
         }
         let tx = self
             .conn
@@ -482,6 +520,7 @@ impl Library {
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get(2)?)),
             )
             .optional()?;
+        let mut written = None;
         if let Some((job, batch, operation)) = running {
             let (status, reason, operation) = job_journal(&tx, operation)?
                 .recovered_outcome()
@@ -493,9 +532,10 @@ impl Library {
                 params![job, status.as_str(), reason, operation],
             )?;
             complete_batch(&tx, batch)?;
+            written = (status == TagJobStatus::Written).then_some(job);
         }
         tx.commit()?;
-        Ok(())
+        Ok(written)
     }
 
     fn tag_batch_query(&self, condition: &str) -> Result<rusqlite::Statement<'_>> {
@@ -735,6 +775,41 @@ fn job_journal(conn: &Connection, operation: Option<i64>) -> Result<JobJournal> 
     )
     .optional()?
     .ok_or_else(|| Error::TagQueue(format!("tag operation {operation} is still unresolved")))
+}
+
+/// The worker often corrects the album title or artist, and `tag_albums` keys
+/// albums by their current tags, so the job must follow the rename to be found again.
+fn rekey_written_job(conn: &Connection, job: i64) -> Result<()> {
+    let mut query = conn.prepare(
+        "SELECT t.path, t.album_artist, t.artist, t.album
+         FROM tag_jobs j
+         JOIN retag_files f ON f.operation_id = j.operation_id AND f.status = 'written'
+         JOIN tracks t ON t.path = f.path
+         WHERE j.id = ?1 AND t.album IS NOT NULL",
+    )?;
+    let mut rows = query.query([job])?;
+    let mut keys = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(0)?;
+        let album_artist: Option<String> = row.get(1)?;
+        let artist: Option<String> = row.get(2)?;
+        let title: String = row.get(3)?;
+        keys.insert(
+            album_key(&path, album_artist.as_deref(), artist.as_deref(), &title).map(
+                |(directory, artist, album)| {
+                    (directory.to_owned(), artist.to_owned(), album.to_owned())
+                },
+            ),
+        );
+    }
+    // ponytail: files that disagree keep the queued key instead of guessing one.
+    if let (1, Some(Some((directory, artist, album)))) = (keys.len(), keys.pop_first()) {
+        conn.execute(
+            "UPDATE tag_jobs SET directory = ?2, artist = ?3, album = ?4 WHERE id = ?1",
+            params![job, directory, artist, album],
+        )?;
+    }
+    Ok(())
 }
 
 fn album_key<'a>(
