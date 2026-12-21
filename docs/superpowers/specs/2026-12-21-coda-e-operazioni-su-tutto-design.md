@@ -62,6 +62,8 @@ provare un servizio proprio (gRPC o altro), più veloce, e smettere di pesare su
   risposte non valide o annullamento.
 - Attese: 1,2 s, poi ogni volta × 1,4, fino a un massimo di 30 s. Se fallisce anche il
   tentativo dopo l'attesa di 30 s, la richiesta è fallita. Sono 11 attese, circa 2 minuti.
+- A ogni attesa si aggiunge una parte casuale tra 0 e 20%, così più installazioni non
+  riprovano tutte nello stesso istante.
 - `Retry-After`, se più lungo dell'attesa, ha la precedenza (al massimo 60 s).
 - Ogni tentativo fallito finisce nel log del daemon a livello `warn`: motivo, numero del
   tentativo e attesa. Anche la rinuncia finale.
