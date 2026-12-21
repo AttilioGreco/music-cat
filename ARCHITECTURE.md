@@ -30,8 +30,11 @@ justfile      # dev, gui, test, lint, fmt, install
   `<data_dir>/playlists`). Si può riusare la directory di MPD. I comandi per
   consultarle, modificarle e caricarle usano la sintassi MPD, con notifiche
   `idle stored_playlist` per le modifiche e `idle playlist` per il caricamento.
-  `albumart` cerca la copertina nella directory del brano e `readpicture` legge
-  quella incorporata nei tag. Entrambi trasferiscono i dati a blocchi binari
+  `albumart` cerca prima i nomi convenzionali nella directory del brano. Per le
+  directory di un solo album prova anche le immagini con «front» o «cover» nel nome,
+  l'unica immagine idonea e le sottocartelle immediate di scansioni, dando precedenza
+  alla copertina incorporata che si legge con `readpicture`. La ricerca estesa
+  esclude la radice della libreria. Entrambi trasferiscono i dati a blocchi binari
   con offset e limite per connessione (`binarylimit`, predefinito 8192 byte).
 - **HTTP** (`6680`, `http_bind`, tutte le interfacce): serve i file della libreria
   agli output che "tirano" l'audio, cioè Sonos. Vedi sotto.
