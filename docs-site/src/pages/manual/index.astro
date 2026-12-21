@@ -1,0 +1,65 @@
+---
+import Base from '../../layouts/Base.astro';
+
+const pages = [
+	['/manual/playing/', 'Playing music', 'The window, the queue, playlists, search, Sonos and MPD apps.'],
+	['/manual/cleaning/', 'Cleaning your collection', 'Duplicates, editions, fixing tags, covers, the queue and undo.'],
+	['/manual/reference/', 'Command line and settings', 'Every mcat command and every setting in the configuration file.'],
+];
+---
+<Base title="music-cat manual" description="How music-cat works, how it is meant to be used, and what it can do: playing music, cleaning a collection, the command line and the settings.">
+	<div class="guide max-w-2xl py-10">
+		<h1 class="text-4xl font-bold tracking-tight">Manual</h1>
+		<p>
+			music-cat plays the music files you own and helps you tidy them. This manual explains how it works, how we
+			suggest you use it, and what it can do. To install it first, see the <a href="/install/">installation guide</a>.
+		</p>
+		<ul class="list">
+			{pages.map(([href, name, text]) => <li><a href={href}>{name}</a>: {text}</li>)}
+		</ul>
+
+		<h2 id="parts">The three parts</h2>
+		<p>music-cat is made of three programs that work together.</p>
+		<ul class="list">
+			<li><b>mcatd</b> is the background service. It owns your library, the play queue and the sound, and it starts when you log in. It keeps playing whatever happens to the other two.</li>
+			<li><b>mcat-gui</b> is the window. It is only a view on top of the service: close it and the music keeps playing, open it again and everything is where you left it.</li>
+			<li><b>mcat</b> is the command line, for the jobs that are easier to type or to leave running: duplicates, fixing tags, checking progress.</li>
+		</ul>
+		<p>
+			The service speaks the MPD protocol, so any MPD app (ncmpcpp, mpc, phone apps) can control it too.
+			By default it only accepts connections from your own computer.
+		</p>
+
+		<h2 id="library">Your files stay yours</h2>
+		<p>
+			music-cat reads the folder you point it at (your Music folder by default). It notices new albums a few seconds
+			after you copy them in. It never changes a file without showing you first what it would do, and the few things
+			that write to your files can all be undone.
+		</p>
+
+		<h2 id="philosophy">How to clean a collection calmly</h2>
+		<p>Years of music collect duplicates, wrong tags and missing covers. Do not try to fix everything in one go. We suggest this way of working.</p>
+		<ol>
+			<li><b>Start small.</b> Pick a few albums you know well and fix them by hand. Look at the preview and check that you agree with it.</li>
+			<li><b>Then queue more.</b> When you trust the result, queue a folder, or the whole library, and let it run in the background. It works one album at a time and takes its time.</li>
+			<li><b>Review what is uncertain.</b> Albums that music-cat is not sure about are not touched. They wait in a “review” list for you.</li>
+			<li><b>Undo what you do not like.</b> Every change can be undone, one album or a whole batch, and the undo can be undone too.</li>
+		</ol>
+		<p>
+			Duplicates you remove go to the desktop trash, never straight to deletion. The details are in
+			<a href="/manual/cleaning/">Cleaning your collection</a>.
+		</p>
+
+		<h2 id="polite">Gentle with the internet</h2>
+		<p>
+			Tags come from <a href="https://musicbrainz.org">MusicBrainz</a> and missing covers from the
+			<a href="https://coverartarchive.org">Cover Art Archive</a>. Both are free services run by volunteers, so music-cat
+			asks each of them for at most one thing per second. A big library therefore takes a while, and that is on purpose.
+			When you look something up yourself, your request goes ahead of the queued work.
+		</p>
+		<p>
+			An album that is fixed once is done for good: queueing the library again skips it and repeats no request.
+			You can force an album to be processed again when better data or a better cover exists.
+		</p>
+	</div>
+</Base>
