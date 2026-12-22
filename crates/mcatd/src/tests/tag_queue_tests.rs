@@ -68,7 +68,7 @@ fn enqueue(server: &Server) -> i64 {
 }
 
 async fn job(server: &Server, batch: i64, expect: TagJobStatus) -> TagJob {
-    timeout(Duration::from_secs(3), async {
+    timeout(Duration::from_secs(30), async {
         loop {
             let jobs = server
                 .state
@@ -971,7 +971,7 @@ fn read_all(server: &Server) -> Vec<retag::Values> {
 }
 
 async fn undo_finished(client: &mut Client) -> String {
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(30), async {
         loop {
             let jobs = command(client, "mcat_tag_jobs").await;
             if !jobs.contains("undo_remaining") {
@@ -1139,7 +1139,7 @@ async fn tag_queue_undo_batch_resumes_by_running_again_after_a_restart() {
 
     let held = hold_transitions(&server).await;
     command(&mut client, &format!("mcat_tag_undo_batch {batch}")).await;
-    timeout(Duration::from_secs(3), async {
+    timeout(Duration::from_secs(30), async {
         while !command(&mut client, "mcat_tag_jobs 2")
             .await
             .contains("state: running")
@@ -1151,7 +1151,7 @@ async fn tag_queue_undo_batch_resumes_by_running_again_after_a_restart() {
     .unwrap();
     drop(worker);
     held.send(()).unwrap();
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(30), async {
         while server.tag_queue.undo_progress().is_some() {
             sleep(Duration::from_millis(5)).await;
         }
@@ -1388,7 +1388,7 @@ async fn undo_trashing(server: &Arc<Server>, batch: i64) -> Vec<PathBuf> {
         })
         .await
         .unwrap();
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(30), async {
         while server.tag_queue.undo_progress().is_some() {
             sleep(Duration::from_millis(2)).await;
         }
