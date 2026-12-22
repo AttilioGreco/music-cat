@@ -26,8 +26,8 @@ use protocol::{
 };
 pub use protocol::{
     DupeGroup, DupeSong, DupeState, Edition, EditionGroup, EditionSong, Editions, JobStatus,
-    Output, Playback, Song, Status, TagAlbum, TagChange, TagChangeFile, TagProposal, TagSearch,
-    TagSong, TagState, TagTracks, TagValues,
+    Output, Playback, Song, Status, TagAlbum, TagChange, TagChangeFile, TagProposal, TagQueue,
+    TagSearch, TagSong, TagState, TagTracks, TagValues,
 };
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +49,7 @@ const TAG_COMMAND: &str = "mcat_tag";
 const TAG_SEARCH_COMMAND: &str = "mcat_tag_search";
 const TAG_APPLY_COMMAND: &str = "mcat_tag_apply";
 const TAG_CHANGES_COMMAND: &str = "mcat_tag_changes";
+const TAG_JOBS_COMMAND: &str = "mcat_tag_jobs";
 // The daemon abandons a stuck cover read after 10 s; waiting less would drop the connection.
 const COVER_TIMEOUT: Duration = Duration::from_secs(12);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -162,6 +163,7 @@ pub enum Action {
     Discover,
     UpdateLibrary,
     LoadDuplicates,
+    LoadTagQueue,
     ScanDuplicates,
     CancelDuplicates,
     ScanEditions,
@@ -343,6 +345,7 @@ pub enum Event {
         can_list_editions: bool,
         can_trash_editions: bool,
         can_fix_tags: bool,
+        can_list_tag_queue: bool,
         can_write_tags: bool,
         daemon: Option<DaemonInfo>,
         music_directory: Option<String>,
@@ -370,6 +373,7 @@ pub enum Event {
     DuplicateJobs(Option<Duplicates>, Option<Editions>),
     EditionSongs(usize, usize, u64, Option<Vec<EditionSong>>),
     DuplicateSongs(u64, usize, Option<Vec<DupeSong>>),
+    TagQueue(TagQueue),
     TagSearch(Option<TagSearch>),
     TagSearchStarted(std::result::Result<u64, String>),
     TagTracks(u64, usize, std::result::Result<TagTracks, String>),
@@ -392,6 +396,7 @@ struct Library {
     supports_trash_all_duplicates: bool,
     can_list_editions: bool,
     can_fix_tags: bool,
+    can_list_tag_queue: bool,
     can_write_tags: bool,
     tag_change: Option<u64>,
 }
@@ -406,6 +411,7 @@ struct Refresh {
     database: bool,
     duplicates: bool,
     tags: bool,
+    tag_queue: bool,
 }
 
 impl Refresh {
@@ -418,11 +424,13 @@ impl Refresh {
         database: false,
         duplicates: false,
         tags: false,
+        tag_queue: false,
     };
     const ALL: Self = Self {
         database: true,
         duplicates: true,
         tags: true,
+        tag_queue: true,
         ..Self::STATUS
     };
     const PLAYLISTS: Self = Self {
@@ -434,6 +442,7 @@ impl Refresh {
         database: false,
         duplicates: false,
         tags: false,
+        tag_queue: false,
     };
     const QUEUE: Self = Self {
         playback: true,
@@ -444,6 +453,7 @@ impl Refresh {
         database: false,
         duplicates: false,
         tags: false,
+        tag_queue: false,
     };
 
     fn changes(fields: &Fields) -> Self {
@@ -465,7 +475,10 @@ impl Refresh {
                     refresh.playback = true;
                 }
                 DUPES_COMMAND => refresh.duplicates = true,
-                TAG_COMMAND => refresh.tags = true,
+                TAG_COMMAND => {
+                    refresh.tags = true;
+                    refresh.tag_queue = true;
+                }
                 _ => {}
             }
         }
@@ -493,6 +506,11 @@ impl Refresh {
                 .then(|| Editions::from_fields(conn.command(EDITIONS_COMMAND)?))
                 .transpose()?;
             publish(Event::DuplicateJobs(duplicates, editions));
+        }
+        if self.tag_queue && library.can_list_tag_queue {
+            publish(Event::TagQueue(TagQueue::from_fields(
+                conn.command(TAG_JOBS_COMMAND)?,
+            )?));
         }
         if self.tags && library.can_fix_tags {
             let search = match conn.command(TAG_COMMAND) {
@@ -596,6 +614,7 @@ fn command_loop(
             library.supports_trash_all_duplicates = announced(DUPES_TRASH_ALL_COMMAND);
             library.can_list_editions = announced(EDITIONS_COMMAND);
             library.can_fix_tags = announced(TAG_SEARCH_COMMAND);
+            library.can_list_tag_queue = library.can_fix_tags && announced(TAG_JOBS_COMMAND);
             library.can_write_tags = announced(TAG_APPLY_COMMAND);
             let mut read_details = |command| {
                 if !announced(command) {
@@ -625,6 +644,7 @@ fn command_loop(
                 can_list_editions: library.can_list_editions,
                 can_trash_editions: announced(EDITIONS_TRASH_COMMAND),
                 can_fix_tags: library.can_fix_tags,
+                can_list_tag_queue: library.can_list_tag_queue,
                 can_write_tags: library.can_write_tags,
                 daemon,
                 music_directory,
@@ -813,6 +833,10 @@ impl Action {
                 duplicates: true,
                 ..Refresh::default()
             },
+            Self::LoadTagQueue => Refresh {
+                tag_queue: true,
+                ..Refresh::default()
+            },
             Self::SearchTags { .. } | Self::CancelTags(_) | Self::ChangeTags { .. } => Refresh {
                 tags: true,
                 ..Refresh::default()
@@ -855,7 +879,7 @@ impl Action {
     ) -> Result<()> {
         let albums = &library.albums;
         let command = match self {
-            Self::LoadDuplicates => return Ok(()),
+            Self::LoadDuplicates | Self::LoadTagQueue => return Ok(()),
             Self::ScanDuplicates => "mcat_dupes_scan".into(),
             Self::CancelDuplicates => "mcat_dupes_cancel".into(),
             Self::ScanEditions => "mcat_editions_scan".into(),
@@ -1389,8 +1413,10 @@ mod tests {
         let changes = Fields(vec![("changed".into(), "mcat_dupes".into())]);
         assert!(Refresh::changes(&changes).duplicates);
         assert!(!Refresh::changes(&changes).tags);
+        assert!(!Refresh::changes(&changes).tag_queue);
         let changes = Fields(vec![("changed".into(), "mcat_tag".into())]);
         assert!(Refresh::changes(&changes).tags);
+        assert!(Refresh::changes(&changes).tag_queue);
         assert!(!Refresh::changes(&changes).duplicates);
     }
 

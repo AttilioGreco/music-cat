@@ -24,6 +24,7 @@ mod artists;
 mod covers;
 mod duplicates;
 mod editions;
+mod jobs;
 mod playlists;
 mod queue;
 mod search;
@@ -42,6 +43,7 @@ enum View {
     Artist(String),
     Search,
     Duplicates,
+    TagQueue,
     Playlist(String),
 }
 
@@ -54,6 +56,7 @@ impl View {
             Self::Artists => "Artists",
             Self::Search => "Search",
             Self::Duplicates => "Duplicates",
+            Self::TagQueue => "Tag queue",
             Self::Artist(name) | Self::Playlist(name) => name,
         }
     }
@@ -77,7 +80,9 @@ struct Model {
     can_trash_editions: bool,
     editions: Option<crate::mpd::Editions>,
     can_fix_tags: bool,
+    can_list_tag_queue: bool,
     can_write_tags: bool,
+    tag_queue: Option<crate::mpd::TagQueue>,
     tag_search: Option<crate::mpd::TagSearch>,
     tag_changes: Option<Vec<crate::mpd::TagChange>>,
     tag_change: Option<crate::mpd::TagChange>,
@@ -158,6 +163,8 @@ impl App {
             View::Artists
         } else if matches!(startup.as_str(), "duplicates" | "editions") {
             View::Duplicates
+        } else if startup == "tag-queue" {
+            View::TagQueue
         } else {
             View::Home
         };
@@ -288,6 +295,18 @@ impl App {
             && nav_item(ui, icon::COPY, "Duplicates", self.view == View::Duplicates)
         {
             self.navigate(View::Duplicates);
+        }
+        if self.model.can_list_tag_queue
+            && nav_item(
+                ui,
+                icon::QUEUE,
+                View::TagQueue.title(),
+                self.view == View::TagQueue,
+            )
+            && self.view != View::TagQueue
+        {
+            self.dispatch(Action::LoadTagQueue);
+            self.navigate(View::TagQueue);
         }
 
         ui.add_space(theme::SECTION_GAP);
@@ -816,6 +835,7 @@ impl App {
                     View::Playlist(name) => self.playlist_page(ui, &name),
                     View::Search => self.search_page(ui),
                     View::Duplicates => self.duplicates_page(ui),
+                    View::TagQueue => self.tag_queue_page(ui),
                 }
             });
         self.dialog(ui.ctx());
@@ -849,6 +869,7 @@ impl eframe::App for App {
                     can_list_editions,
                     can_trash_editions,
                     can_fix_tags,
+                    can_list_tag_queue,
                     can_write_tags,
                     daemon,
                     music_directory,
@@ -859,6 +880,7 @@ impl eframe::App for App {
                     self.model.can_list_editions = can_list_editions;
                     self.model.can_trash_editions = can_trash_editions;
                     self.model.can_fix_tags = can_fix_tags;
+                    self.model.can_list_tag_queue = can_list_tag_queue;
                     self.model.can_write_tags = can_write_tags;
                     self.model.tag_changes = None;
                     self.model.connected = true;
@@ -890,6 +912,8 @@ impl eframe::App for App {
                     self.model.can_trash_editions = false;
                     self.model.editions = None;
                     self.model.can_fix_tags = false;
+                    self.model.can_list_tag_queue = false;
+                    self.model.tag_queue = None;
                     if !self.model.can_write_tags {
                         self.model.tag_search = None;
                     }
@@ -975,6 +999,7 @@ impl eframe::App for App {
                 Event::EditionSongs(group, keep, revision, songs) => {
                     self.editions.receive_songs(group, keep, revision, songs);
                 }
+                Event::TagQueue(queue) => self.model.tag_queue = Some(queue),
                 Event::TagSearch(search) => {
                     self.tags.receive_status(search.as_ref());
                     self.model.tag_search = search;

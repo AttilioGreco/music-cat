@@ -394,6 +394,63 @@ pub struct TagSearch {
     pub albums: Vec<TagAlbum>,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TagQueue {
+    pub waiting: bool,
+    pub wait_seconds: Option<u64>,
+    pub batches: Vec<TagBatch>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TagBatch {
+    pub id: u64,
+    pub status: String,
+    pub label: String,
+    pub queued: u64,
+    pub running: u64,
+    pub written: u64,
+    pub unchanged: u64,
+    pub review: u64,
+    pub failed: u64,
+    pub skipped: u64,
+    pub current: Option<(String, String)>,
+}
+
+impl TagQueue {
+    pub(super) fn from_fields(fields: Fields) -> Result<Self> {
+        let mut queue = Self::default();
+        for (key, value) in fields.0 {
+            match key.as_str() {
+                "waiting" => queue.waiting = value == "1",
+                "wait_seconds" => queue.wait_seconds = Some(tag_number(&value)?),
+                "batch" => queue.batches.push(TagBatch {
+                    id: tag_number(&value)?,
+                    ..TagBatch::default()
+                }),
+                key => {
+                    if let Some(batch) = queue.batches.last_mut() {
+                        match key {
+                            "status" => batch.status = value,
+                            "label" => batch.label = value,
+                            "queued" => batch.queued = tag_number(&value)?,
+                            "running" => batch.running = tag_number(&value)?,
+                            "written" => batch.written = tag_number(&value)?,
+                            "unchanged" => batch.unchanged = tag_number(&value)?,
+                            "review" => batch.review = tag_number(&value)?,
+                            "failed" => batch.failed = tag_number(&value)?,
+                            "skipped" => batch.skipped = tag_number(&value)?,
+                            "current_artist" => batch.current.get_or_insert_default().0 = value,
+                            "current_album" => batch.current.get_or_insert_default().1 = value,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        Ok(queue)
+    }
+}
+
 #[derive(Default)]
 pub struct TagAlbum {
     pub title: String,
@@ -914,6 +971,46 @@ fn read_line(reader: &mut impl BufRead, running: Option<&AtomicBool>) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tag_queue_parses_batch_summaries() {
+        let reply = b"waiting: 1\nwait_seconds: 30\n\
+            batch: 2\nstatus: active\nqueued: 8\nrunning: 1\nwritten: 2\nunchanged: 3\n\
+            review: 4\nfailed: 5\nskipped: 6\nlabel: All albums\nundo_remaining: 2\n\
+            current_directory: records\ncurrent_artist: The Beatles\ncurrent_album: Abbey Road\n\
+            batch: 1\nstatus: stopped\nqueued: 1\nrunning: 0\nwritten: 0\nunchanged: 0\n\
+            review: 0\nfailed: 0\nskipped: 0\nlabel: Selected albums\nOK\n";
+        let fields = read_response(&mut reply.as_slice(), None).unwrap();
+        assert_eq!(
+            TagQueue::from_fields(fields).unwrap(),
+            TagQueue {
+                waiting: true,
+                wait_seconds: Some(30),
+                batches: vec![
+                    TagBatch {
+                        id: 2,
+                        status: "active".into(),
+                        label: "All albums".into(),
+                        queued: 8,
+                        running: 1,
+                        written: 2,
+                        unchanged: 3,
+                        review: 4,
+                        failed: 5,
+                        skipped: 6,
+                        current: Some(("The Beatles".into(), "Abbey Road".into())),
+                    },
+                    TagBatch {
+                        id: 1,
+                        status: "stopped".into(),
+                        label: "Selected albums".into(),
+                        queued: 1,
+                        ..TagBatch::default()
+                    },
+                ],
+            }
+        );
+    }
 
     #[test]
     fn tag_search_parses_album_groups_and_proposals() {
