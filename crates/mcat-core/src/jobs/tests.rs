@@ -655,12 +655,12 @@ fn job_cover_columns(db: &Library) -> i64 {
 fn tag_queue_adds_cover_columns_to_an_existing_queue() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    assert_eq!(job_cover_columns(&db), 2);
+    assert_eq!(job_cover_columns(&db), 3);
     db.conn
-        .execute_batch("ALTER TABLE tag_jobs DROP COLUMN cover_path; ALTER TABLE tag_jobs DROP COLUMN cover_hash;")
+        .execute_batch("ALTER TABLE tag_jobs DROP COLUMN cover_path; ALTER TABLE tag_jobs DROP COLUMN cover_hash; ALTER TABLE tag_jobs DROP COLUMN cover_published;")
         .unwrap();
     drop(db);
-    assert_eq!(job_cover_columns(&open(dir.path())), 2);
+    assert_eq!(job_cover_columns(&open(dir.path())), 3);
 }
 
 #[test]
@@ -680,6 +680,7 @@ fn tag_queue_undo_trashes_unchanged_covers_of_a_batch_without_operations() {
         let path = format!("records/{name}/cover.jpg");
         fs::write(dir.path().join(&path), b"image").unwrap();
         db.record_tag_cover(job.id, &path, b"image").unwrap();
+        db.publish_tag_cover(job.id).unwrap();
         db.finish_tag_job(job.id, Unchanged, None, None).unwrap();
     }
     fs::write(dir.path().join("records/B/cover.jpg"), b"edited").unwrap();
@@ -751,4 +752,59 @@ fn tag_queue_retries_a_partial_write_but_not_a_complete_one() {
     let (batch, _) = write_job(&mut db, key, &edits);
     let job = db.tag_jobs(batch, Written, 1, 0).unwrap().pop().unwrap();
     assert!(db.retry_tag_job(job.id).is_err());
+}
+
+#[test]
+fn tag_queue_undo_never_trashes_a_pending_cover() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(dir.path());
+    fs::create_dir_all(dir.path().join("records/A")).unwrap();
+    let (batch, _) = db
+        .create_tag_batch("Fix", &[album("A")], false)
+        .unwrap()
+        .0
+        .unwrap();
+    let job = db.claim_tag_job().unwrap().unwrap();
+    fs::write(dir.path().join("records/A/cover.jpg"), b"image").unwrap();
+    db.record_tag_cover(job.id, "records/A/cover.jpg", b"image")
+        .unwrap();
+    db.finish_tag_job(job.id, Unchanged, None, None).unwrap();
+    assert!(db.tag_batch_covers(batch, false).unwrap().is_empty());
+    assert!(matches!(
+        db.create_undo_batch(batch),
+        Err(crate::Error::Retag(reason)) if reason == "nothing to undo"
+    ));
+    let trash = |_: &Path| -> std::io::Result<()> { panic!("pending cover trashed") };
+    db.trash_tag_covers(batch, &trash).unwrap();
+    assert!(dir.path().join("records/A/cover.jpg").exists());
+    assert!(db.tag_batch_covers(batch, true).unwrap().is_empty());
+}
+
+#[test]
+fn tag_queue_keeps_a_job_running_while_its_files_cannot_be_refreshed() {
+    let dir = tempfile::tempdir().unwrap();
+    let music = dir.path().join("music");
+    let (key, edits) = album_with_songs(&music, &["song.flac"]);
+    let mut db = Library::open(&dir.path().join("library.db"), &music).unwrap();
+    db.update().unwrap();
+    let (batch, _) = db
+        .create_tag_batch("Fix", &[key], false)
+        .unwrap()
+        .0
+        .unwrap();
+    let job = db.claim_tag_job().unwrap().unwrap();
+    let op = db
+        .create_tag_job_retag(job.id, "release", "Record", &edits)
+        .unwrap();
+    let staged = db.stage_retag(op, &edits[0].0, None).unwrap().unwrap();
+    db.commit_retag(staged).unwrap();
+    db.finish_retag(op).unwrap();
+
+    let away = dir.path().join("away");
+    fs::rename(&music, &away).unwrap();
+    db.recover_tag_jobs().unwrap();
+    assert_eq!(db.tag_jobs(batch, Running, 1, 0).unwrap().len(), 1);
+    fs::rename(&away, &music).unwrap();
+    db.recover_tag_jobs().unwrap();
+    assert_eq!(db.tag_jobs(batch, Written, 1, 0).unwrap().len(), 1);
 }

@@ -167,6 +167,7 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         create_tag_queue(conn)?;
     }
     add_cover_columns(conn)?;
+    add_cover_published(conn)?;
     // Queueing checks each album's latest job; without it every check scans all jobs.
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS tag_jobs_album ON tag_jobs(directory, artist, album, id)",
@@ -191,6 +192,29 @@ fn add_cover_columns(conn: &mut Connection) -> Result<()> {
         tx.execute_batch(
             "ALTER TABLE tag_jobs ADD COLUMN cover_path TEXT;
              ALTER TABLE tag_jobs ADD COLUMN cover_hash BLOB;",
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn add_cover_published(conn: &mut Connection) -> Result<()> {
+    let present = |conn: &Connection| {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('tag_jobs') WHERE name = 'cover_published')",
+            [],
+            |row| row.get(0),
+        )
+    };
+    if present(conn)? {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !present(&tx)? {
+        // Records made before this column existed were written after publishing.
+        tx.execute_batch(
+            "ALTER TABLE tag_jobs ADD COLUMN cover_published INTEGER NOT NULL DEFAULT 0;
+             UPDATE tag_jobs SET cover_published = 1 WHERE cover_hash IS NOT NULL;",
         )?;
     }
     tx.commit()?;
@@ -566,6 +590,16 @@ impl Library {
             )
             .optional()?;
         if let Some((job, batch, operation)) = running {
+            // Settling now would key the job by tags that still await a refresh,
+            // as when the music drive is offline. Stay running and retry next start.
+            if tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM retag_files f JOIN tracks t ON t.path = f.path
+                 WHERE f.operation_id = ?1 AND f.status = 'written' AND t.mtime = ?2)",
+                params![operation, i64::MIN],
+                |row| row.get(0),
+            )? {
+                return Ok(updated);
+            }
             let (status, reason, operation) = job_journal(&tx, operation)?
                 .recovered_outcome()
                 .map_or((TagJobStatus::Queued, None, None), |(status, reason)| {
@@ -670,7 +704,8 @@ impl Library {
             )));
         }
         let covers: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM tag_jobs WHERE batch_id = ?1 AND cover_hash IS NOT NULL)",
+            "SELECT EXISTS (SELECT 1 FROM tag_jobs WHERE batch_id = ?1 AND cover_published = 1
+             AND cover_hash IS NOT NULL)",
             [batch],
             |row| row.get(0),
         )?;
@@ -698,10 +733,11 @@ impl Library {
         Ok((undo, operations))
     }
 
-    /// Commits the cover record before publication, so batch undo can find it after a crash.
+    /// Commits a pending cover record before publication. Undo never trashes a pending
+    /// cover, because after a crash the file at that path may belong to another tagger.
     pub fn record_tag_cover(&self, job: i64, path: &str, image: &[u8]) -> Result<()> {
         let updated = self.conn.execute(
-            "UPDATE tag_jobs SET cover_path = ?2, cover_hash = ?3 WHERE id = ?1",
+            "UPDATE tag_jobs SET cover_path = ?2, cover_hash = ?3, cover_published = 0 WHERE id = ?1",
             params![job, path, Sha256::digest(image).as_slice()],
         )?;
         if updated == 0 {
@@ -710,9 +746,18 @@ impl Library {
         Ok(())
     }
 
+    /// Marks the cover as ours once the worker has published it.
+    pub fn publish_tag_cover(&self, job: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tag_jobs SET cover_published = 1 WHERE id = ?1 AND cover_hash IS NOT NULL",
+            [job],
+        )?;
+        Ok(())
+    }
+
     pub fn clear_tag_cover(&self, job: i64) -> Result<()> {
         self.conn.execute(
-            "UPDATE tag_jobs SET cover_path = NULL, cover_hash = NULL WHERE id = ?1",
+            "UPDATE tag_jobs SET cover_path = NULL, cover_hash = NULL, cover_published = 0 WHERE id = ?1",
             [job],
         )?;
         Ok(())
@@ -722,7 +767,7 @@ impl Library {
     pub fn tag_batch_covers(&self, batch: i64, kept: bool) -> Result<Vec<String>> {
         let mut query = self.conn.prepare(
             "SELECT cover_path FROM tag_jobs WHERE batch_id = ?1 AND cover_path IS NOT NULL
-             AND (cover_hash IS NULL) = ?2 ORDER BY position",
+             AND (cover_hash IS NULL) = ?2 AND (?2 OR cover_published = 1) ORDER BY position",
         )?;
         let rows = query.query_map(params![batch, kept], |row| row.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -737,19 +782,27 @@ impl Library {
         trash: &dyn Fn(&Path) -> io::Result<()>,
     ) -> Result<()> {
         let mut query = self.conn.prepare(
-            "SELECT id, cover_path, cover_hash FROM tag_jobs
+            "SELECT id, cover_path, cover_hash, cover_published FROM tag_jobs
              WHERE batch_id = ?1 AND cover_hash IS NOT NULL",
         )?;
         let covers = query
-            .query_map([batch], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-            .collect::<rusqlite::Result<Vec<(i64, String, Vec<u8>)>>>()?;
-        for (job, path, hash) in covers {
+            .query_map([batch], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<rusqlite::Result<Vec<(i64, String, Vec<u8>, bool)>>>()?;
+        for (job, path, hash, published) in covers {
+            if !published {
+                self.clear_tag_cover(job)?;
+                continue;
+            }
             let relative = Path::new(&path);
             let file = self.root.join(relative);
             let clear = match cover_metadata(&self.root, relative) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => true,
                 Ok(Some(before)) => {
                     cover_unchanged(&self.root, relative, &file, &before, &hash)
+                        // ponytail: the path is resolved again between the check and `gio trash`;
+                        // trashing through an open handle would close that race.
                         && trash(&file).is_ok()
                 }
                 _ => false,

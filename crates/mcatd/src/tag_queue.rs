@@ -673,15 +673,18 @@ impl Server {
         let relative = target
             .strip_prefix(&self.music_dir)?
             .to_str()
-            .ok_or_else(|| anyhow::anyhow!("cover path is not UTF-8"))?;
+            .ok_or_else(|| anyhow::anyhow!("cover path is not UTF-8"))?
+            .replace(std::path::MAIN_SEPARATOR, "/");
         // Keep the record and publication together with respect to batch undo.
         let control = self.tag_queue.control.lock().unwrap();
         if control.undo.is_some() || cancelled(cancel) {
             return Ok(());
         }
-        library.record_tag_cover(job, relative, &image)?;
+        library.record_tag_cover(job, &relative, &image)?;
         let published = art::save_cover(temp, &target);
-        if !matches!(published, Ok(true)) {
+        if matches!(published, Ok(true)) {
+            library.publish_tag_cover(job)?;
+        } else {
             library.clear_tag_cover(job)?;
         }
         published?;
