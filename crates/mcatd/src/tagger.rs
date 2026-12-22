@@ -752,6 +752,16 @@ const TAG_FIELDS: [(Field, &str); 11] = [
     (Field::ReleaseTrackId, "releasetrack"),
 ];
 
+/// Unlike the search key, accents stay: `Año` and `Ano` are different titles.
+fn title_key(title: &[String]) -> String {
+    title
+        .join(" ")
+        .to_lowercase()
+        .chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .collect()
+}
+
 fn has_tag_field(values: &Values, field: Field) -> bool {
     values.contains_key(&field) || (field == Field::Date && values.contains_key(&Field::Year))
 }
@@ -901,8 +911,6 @@ impl Proposals {
                 !values.is_empty()
             });
         }
-        let title_key =
-            |title: &[String]| mcat_core::tagger::text_key(&title.join(" ").to_lowercase());
         edits.retain_mut(|(path, values)| {
             if values.is_empty() {
                 return true;
@@ -1091,6 +1099,15 @@ impl Proposals {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn title_guard_allows_only_case_and_punctuation() {
+        let key = |title: &str| title_key(&[title.to_owned()]);
+        assert_ne!(key("Año"), key("Ano"));
+        assert_ne!(key("ano"), key("Año"));
+        assert_eq!(key("año"), key("Año"));
+        assert_eq!(key("Ano,"), key("Ano"));
+    }
+
     use std::{fs, time::Duration};
 
     use lofty::{

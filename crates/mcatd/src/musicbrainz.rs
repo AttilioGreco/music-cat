@@ -251,7 +251,7 @@ impl Client {
         loop {
             attempt += 1;
             let response = {
-                let waiting_user = is_user.then(|| {
+                let mut waiting_user = is_user.then(|| {
                     service.waiting_users.fetch_add(1, Ordering::SeqCst);
                     WaitingUser(&service.waiting_users)
                 });
@@ -267,15 +267,19 @@ impl Client {
                         if let Some(guard) = guard
                             && has_priority()
                         {
-                            break guard;
+                            drop(waiting_user.take());
+                            if let Some(end) = *guard {
+                                wait(self.spacing.saturating_sub(end.elapsed()), cancel)?;
+                            }
+                            // A user may have arrived during the spacing wait: give the slot up
+                            // without touching last_end, so the spacing stays exact.
+                            if has_priority() {
+                                break guard;
+                            }
                         }
                     }
                     thread::sleep(CANCEL_POLL);
                 };
-                drop(waiting_user);
-                if let Some(end) = *last_end {
-                    wait(self.spacing.saturating_sub(end.elapsed()), cancel)?;
-                }
                 check_cancel(cancel)?;
                 let response = request(&service.agent, url, query);
                 *last_end = Some(Instant::now());
@@ -1110,6 +1114,30 @@ pub(crate) mod tests {
         });
         assert!(stub.request().0.contains("interactive"));
         assert!(stub.request().0.contains("background"));
+    }
+
+    #[test]
+    fn user_arriving_during_background_spacing_goes_first() {
+        let stub = Stub::start(vec![(OK.0, OK.1, OK.2); 3]);
+        let mut client = stub.client();
+        client.spacing = Duration::from_millis(400);
+        let cancel = AtomicBool::new(false);
+        let search = |album, priority| client.search("", album, false, priority, &cancel);
+        search("First", Background).unwrap();
+        stub.request();
+        thread::scope(|scope| {
+            let background = scope.spawn(|| search("Background", Background));
+            thread::sleep(Duration::from_millis(100));
+            let user = scope.spawn(|| search("Interactive", User));
+            assert!(wait_for_user(&client.musicbrainz), "user did not wait");
+            user.join().unwrap().unwrap();
+            background.join().unwrap().unwrap();
+        });
+        let (user, _, user_end) = stub.request();
+        let (background, background_start, _) = stub.request();
+        assert!(user.contains("interactive"));
+        assert!(background.contains("background"));
+        assert!(background_start >= user_end + Duration::from_millis(390));
     }
 
     #[test]
