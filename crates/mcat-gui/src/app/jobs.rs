@@ -127,11 +127,7 @@ impl App {
             ui.set_width(theme::DIALOG_WIDTH);
             ui.label(theme::bold(format!("Undo batch {}?", batch.id)).size(theme::DIALOG_TITLE_SIZE));
             ui.add_space(theme::PLAYER_GAP);
-            let albums = if batch.written == 1 { "album" } else { "albums" };
-            ui.label(format!(
-                "This batch wrote tags for {} {albums}. Undo restores the previous tags and moves any covers downloaded by this batch to the trash.",
-                batch.written
-            ));
+            ui.label("Undo restores the tags this batch changed and moves any covers it downloaded to the trash.");
             destructive_confirmation_buttons(ui, &mut dialog.focus_cancel, "Undo batch", true)
         });
         let (accepted, cancelled) = response.inner;

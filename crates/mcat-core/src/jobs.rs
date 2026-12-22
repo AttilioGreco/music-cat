@@ -262,13 +262,13 @@ impl Library {
             let mut fixed = tx.prepare(
                 "SELECT EXISTS (
                     SELECT 1 FROM (
-                        SELECT status, operation_id FROM tag_jobs
+                        SELECT status, reason, operation_id FROM tag_jobs
                         WHERE directory = ?1 AND artist = ?2 AND album = ?3
                             AND status IN ('written', 'unchanged', 'review', 'failed', 'skipped')
                         ORDER BY id DESC LIMIT 1
                     ) last
                     WHERE last.status = 'unchanged'
-                        OR (last.status = 'written' AND NOT EXISTS (
+                        OR (last.status = 'written' AND last.reason IS NULL AND NOT EXISTS (
                             SELECT 1 FROM retag_operations WHERE undo_of = last.operation_id))
                 )",
             )?;
@@ -456,11 +456,6 @@ impl Library {
         Ok(())
     }
 
-    /// Re-keys a job recovered as written; the caller refreshes the tracks first.
-    pub fn rekey_tag_job(&self, job: i64) -> Result<()> {
-        rekey_written_job(&self.conn, job)
-    }
-
     pub fn requeue_tag_job(&mut self, job: i64) -> Result<()> {
         let tx = self
             .conn
@@ -506,7 +501,8 @@ impl Library {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let batch: Option<i64> = tx.query_row(
             "UPDATE OR IGNORE tag_jobs SET status = 'queued', reason = NULL, operation_id = NULL
-             WHERE id = ?1 AND status IN ('failed', 'review')
+             WHERE id = ?1 AND (status IN ('failed', 'review')
+                 OR (status = 'written' AND reason IS NOT NULL))
              RETURNING batch_id",
             [job],
             |row| row.get(0),
@@ -542,15 +538,17 @@ impl Library {
             .unwrap_or_else(|| (TagJobStatus::Failed, Some(failure.into()))))
     }
 
-    /// Recover before allowing the queue worker to claim another job.
-    pub fn recover_tag_jobs(&mut self) -> Result<Option<i64>> {
+    /// Recover before allowing the queue worker to claim another job. The running job is
+    /// only settled after the tracks are refreshed and rekeyed, so a failure retries it.
+    pub fn recover_tag_jobs(&mut self) -> Result<usize> {
         self.recover_queue_journals()?;
+        let updated = self.refresh_retagged_tracks(None)?;
         if !self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM tag_jobs WHERE status = 'running')",
             [],
             |row| row.get(0),
         )? {
-            return Ok(None);
+            return Ok(updated);
         }
         let tx = self
             .conn
@@ -562,7 +560,6 @@ impl Library {
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get(2)?)),
             )
             .optional()?;
-        let mut written = None;
         if let Some((job, batch, operation)) = running {
             let (status, reason, operation) = job_journal(&tx, operation)?
                 .recovered_outcome()
@@ -573,11 +570,13 @@ impl Library {
                 "UPDATE tag_jobs SET status = ?2, reason = ?3, operation_id = ?4 WHERE id = ?1",
                 params![job, status.as_str(), reason, operation],
             )?;
+            if status == TagJobStatus::Written {
+                rekey_written_job(&tx, job)?;
+            }
             complete_batch(&tx, batch)?;
-            written = (status == TagJobStatus::Written).then_some(job);
         }
         tx.commit()?;
-        Ok(written)
+        Ok(updated)
     }
 
     fn tag_batch_query(&self, condition: &str) -> Result<rusqlite::Statement<'_>> {
@@ -654,6 +653,16 @@ impl Library {
                 return Err(Error::TagQueue(format!("tag batch {batch} is active")));
             }
             Some(_) => {}
+        }
+        // A stopped batch may still be finishing its last admitted write.
+        if tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM tag_jobs WHERE batch_id = ?1 AND status = 'running')",
+            [batch],
+            |row| row.get(0),
+        )? {
+            return Err(Error::TagQueue(format!(
+                "tag batch {batch} is finishing a write"
+            )));
         }
         let covers: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM tag_jobs WHERE batch_id = ?1 AND cover_hash IS NOT NULL)",

@@ -349,6 +349,9 @@ fn undo_batch_error(error: mcat_core::Error) -> Error {
         mcat_core::Error::TagQueue(reason) if reason.ends_with("is active") => {
             Error(50, "tag batch is active: stop it first")
         }
+        mcat_core::Error::TagQueue(reason) if reason.ends_with("is finishing a write") => {
+            Error(50, "batch is still finishing a write, try again")
+        }
         mcat_core::Error::TagQueue(_) => NO_BATCH,
         mcat_core::Error::Retag(reason) if reason == "nothing to undo" => {
             Error(50, "nothing to undo")

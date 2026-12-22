@@ -707,3 +707,48 @@ fn tag_queue_undo_trashes_unchanged_covers_of_a_batch_without_operations() {
         Err(crate::Error::Retag(reason)) if reason == "nothing to undo"
     ));
 }
+
+#[test]
+fn tag_queue_refuses_to_undo_a_stopped_batch_that_is_still_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(dir.path());
+    let (batch, _) = db
+        .create_tag_batch("Fix", &[album("Record")], false)
+        .unwrap()
+        .0
+        .unwrap();
+    db.claim_tag_job().unwrap().unwrap();
+    db.stop_tag_batch(batch).unwrap();
+    assert!(matches!(
+        db.create_undo_batch(batch),
+        Err(crate::Error::TagQueue(reason)) if reason.ends_with("is finishing a write")
+    ));
+}
+
+#[test]
+fn tag_queue_retries_a_partial_write_but_not_a_complete_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (key, edits) = album_with_songs(dir.path(), &["one.flac"]);
+    let mut db = open(dir.path());
+    db.create_tag_batch("Fix", std::slice::from_ref(&key), false)
+        .unwrap();
+    let job = db.claim_tag_job().unwrap().unwrap();
+    let op = db
+        .create_tag_job_retag(job.id, "release", "Record", &edits)
+        .unwrap();
+    let staged = db.stage_retag(op, &edits[0].0, None).unwrap().unwrap();
+    db.commit_retag(staged).unwrap();
+    db.finish_retag(op).unwrap();
+    db.finish_tag_job(job.id, Written, Some("some files were in use"), Some(op))
+        .unwrap();
+
+    db.retry_tag_job(job.id).unwrap();
+    let job = db.claim_tag_job().unwrap().unwrap();
+    db.finish_tag_job(job.id, Failed, Some("again"), None)
+        .unwrap();
+
+    let (key, edits) = album_with_songs(dir.path(), &["two.flac"]);
+    let (batch, _) = write_job(&mut db, key, &edits);
+    let job = db.tag_jobs(batch, Written, 1, 0).unwrap().pop().unwrap();
+    assert!(db.retry_tag_job(job.id).is_err());
+}

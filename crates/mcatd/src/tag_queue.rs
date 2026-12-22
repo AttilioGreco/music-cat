@@ -266,15 +266,8 @@ fn cancelled(cancel: &AtomicBool) -> bool {
 }
 
 pub(super) fn recover(library: &mut Library) -> mcat_core::Result<usize> {
-    let result = panic::catch_unwind(AssertUnwindSafe(|| {
-        let written = library.recover_tag_jobs()?;
-        let updated = library.refresh_retagged_tracks(None)?;
-        if let Some(job) = written {
-            library.rekey_tag_job(job)?;
-        }
-        Ok(updated)
-    }))
-    .unwrap_or_else(|_| Err(io::Error::other("tag queue recovery panicked").into()));
+    let result = panic::catch_unwind(AssertUnwindSafe(|| library.recover_tag_jobs()))
+        .unwrap_or_else(|_| Err(io::Error::other("tag queue recovery panicked").into()));
     if let Err(error) = &result {
         tracing::warn!(%error, "Cannot recover tag queue");
     }
