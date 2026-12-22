@@ -752,14 +752,19 @@ const TAG_FIELDS: [(Field, &str); 11] = [
     (Field::ReleaseTrackId, "releasetrack"),
 ];
 
-/// Unlike the search key, accents stay: `Año` and `Ano` are different titles.
+/// Only letter case and punctuation may differ: spaces and accents separate different titles.
 fn title_key(title: &[String]) -> String {
-    title
+    let words: String = title
         .join(" ")
         .to_lowercase()
         .chars()
-        .filter(|ch| ch.is_alphanumeric())
-        .collect()
+        .filter(|ch| {
+            !(ch.is_ascii_punctuation()
+                || matches!(ch, '\u{2010}'..='\u{2027}' | '\u{2030}'..='\u{205e}')
+                || "\u{a1}\u{bf}\u{ab}\u{bb}\u{b7}".contains(*ch))
+        })
+        .collect();
+    words.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn has_tag_field(values: &Values, field: Field) -> bool {
@@ -1106,6 +1111,9 @@ mod tests {
         assert_ne!(key("ano"), key("Año"));
         assert_eq!(key("año"), key("Año"));
         assert_eq!(key("Ano,"), key("Ano"));
+        assert_ne!(key("Now Here"), key("Nowhere"));
+        assert_ne!(key("An\u{303}o"), key("Ano"));
+        assert_eq!(key("Don't"), key("Don\u{2019}t"));
     }
 
     use std::{fs, time::Duration};
