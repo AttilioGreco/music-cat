@@ -97,7 +97,7 @@ const COMMANDS: &[(&str, usize, usize)] = &[
     ("mcat_editions_cancel", 0, 0),
     ("mcat_editions_scan", 0, 0),
     ("mcat_editions_songs", 3, 3),
-    ("mcat_editions_trash", 3, 3),
+    ("mcat_editions_trash", 3, MANY),
     ("mcat_tag", 0, 1),
     ("mcat_tag_apply", 2, 2),
     ("mcat_tag_cancel", 1, 1),

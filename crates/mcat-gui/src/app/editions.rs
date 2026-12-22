@@ -283,6 +283,7 @@ impl App {
                 scan: dialog.scan,
                 group: dialog.group,
                 keep: dialog.keep,
+                seen: group.editions.iter().map(|edition| edition.index).collect(),
             };
             self.editions.job.dialog = None;
             self.editions.job.pending = true;

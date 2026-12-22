@@ -463,11 +463,26 @@ impl Server {
                 .filter(|song| !search.removed.contains(&song.path))
                 .count();
             // Hidden editions were never shown, so their songs only go if still byte-identical.
-            let hidden: HashSet<String> = dupes
-                .as_ref()
-                .and_then(|dupes| dupes.identical_ids(&snapshot.root))
-                .map(|ids| group.identical_copies(&search.removed, &ids))
-                .unwrap_or_default()
+            let hidden = if args.len() > 3 {
+                let mut seen = HashSet::new();
+                for arg in &args[3..] {
+                    let edition: usize = number(arg)?;
+                    if edition >= group.group.editions.len() {
+                        return Err(Error::arg("no such edition"));
+                    }
+                    seen.insert(edition);
+                }
+                (0..group.group.editions.len())
+                    .filter(|edition| *edition != keep && !seen.contains(edition))
+                    .collect()
+            } else {
+                dupes
+                    .as_ref()
+                    .and_then(|dupes| dupes.identical_ids(&snapshot.root))
+                    .map(|ids| group.identical_copies(&search.removed, &ids))
+                    .unwrap_or_default()
+            };
+            let hidden = hidden
                 .into_iter()
                 .flat_map(|copy| &group.group.editions[copy].songs)
                 .map(|song| song.path.clone())
@@ -851,6 +866,61 @@ mod tests {
         let result = run(&fixture, &id, &keep, fixture.rename_to_trash()).await;
         assert!(result.contains("moved: 6\n"), "{result}");
         assert!(!fixture.music.join("B/one.wav").exists());
+    }
+
+    #[tokio::test]
+    async fn seen_editions_protect_hidden_copies_without_duplicate_results() {
+        let fixture = fixture(&[("A", 3), ("B", 3), ("C", 3)]);
+        make_different(&fixture, "C");
+        find_identical(&fixture).await;
+        let id = scan(&fixture).await;
+        let before = listing(&fixture);
+        assert_eq!(before.matches("\nedition: ").count(), 2, "{before}");
+        let keep = edition_for_folder(&before, "A");
+        let other = edition_for_folder(&before, "C");
+        let args = super::super::parse_args(
+            "mcat_editions_trash",
+            &format!("{id} 0 {keep} {keep} {other}"),
+        )
+        .unwrap();
+
+        *fixture.server.dupes.lock().unwrap() = None;
+        let path = fixture.music.join("B/one.wav");
+        let mut bytes = fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() = 1;
+        fs::write(&path, bytes).unwrap();
+
+        fixture
+            .server
+            .start_edition_trash(&args, fixture.rename_to_trash())
+            .unwrap();
+        wait(&fixture).await;
+        let result = listing(&fixture);
+        assert!(result.contains("moved: 5\n"), "{result}");
+        assert!(
+            result.contains("skipped: B/one.wav\nreason: no longer identical to the kept one\n"),
+            "{result}"
+        );
+        assert!(path.exists());
+        assert!(!fixture.music.join("B/two.wav").exists());
+        assert!(!fixture.music.join("C/one.wav").exists());
+    }
+
+    #[tokio::test]
+    async fn invalid_seen_edition_indices_are_rejected() {
+        let fixture = fixture(&[("A", 3), ("B", 3)]);
+        let id = scan(&fixture).await;
+        for (invalid, message) in [("2", "no such edition"), ("abc", "invalid number")] {
+            let error = dispatch(
+                &fixture,
+                "mcat_editions_trash",
+                &[&id, "0", "0", "0", invalid],
+                true,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!((error.0, error.1), (2, message));
+        }
     }
 
     #[tokio::test]

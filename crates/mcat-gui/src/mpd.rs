@@ -178,6 +178,7 @@ pub enum Action {
         scan: u64,
         group: usize,
         keep: usize,
+        seen: Vec<usize>,
     },
     LoadDuplicateSongs {
         scan: u64,
@@ -884,9 +885,12 @@ impl Action {
             Self::CancelDuplicates => "mcat_dupes_cancel".into(),
             Self::ScanEditions => "mcat_editions_scan".into(),
             Self::CancelEditions => "mcat_editions_cancel".into(),
-            Self::TrashEditions { scan, group, keep } => {
-                format!("{EDITIONS_TRASH_COMMAND} {scan} {group} {keep}")
-            }
+            Self::TrashEditions {
+                scan,
+                group,
+                keep,
+                seen,
+            } => editions_trash_command(scan, group, keep, &seen),
             Self::LoadEditionSongs {
                 scan,
                 group,
@@ -1129,6 +1133,14 @@ impl Action {
         conn.command(&command)?;
         Ok(())
     }
+}
+
+fn editions_trash_command(scan: u64, group: usize, keep: usize, seen: &[usize]) -> String {
+    let mut command = format!("{EDITIONS_TRASH_COMMAND} {scan} {group} {keep}");
+    for edition in seen {
+        let _ = write!(command, " {edition}");
+    }
+    command
 }
 
 fn search_command(query: &str) -> Result<String> {
@@ -1418,6 +1430,14 @@ mod tests {
         assert!(Refresh::changes(&changes).tags);
         assert!(Refresh::changes(&changes).tag_queue);
         assert!(!Refresh::changes(&changes).duplicates);
+    }
+
+    #[test]
+    fn editions_trash_command_includes_displayed_indices() {
+        assert_eq!(
+            editions_trash_command(17, 4, 3, &[0, 3, 8]),
+            "mcat_editions_trash 17 4 3 0 3 8"
+        );
     }
 
     #[test]
