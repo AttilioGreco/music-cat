@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A Nix package, with modules for NixOS (`programs.music-cat`) and home-manager (`services.music-cat`). The programs from the other Linux packages do not start on NixOS.
+- On Linux, `mcatd service install` uses a user service that the system already provides, such as one from NixOS or home-manager, instead of writing its own copy over it, and `uninstall` leaves such a service to the configuration that owns it.
+
 ## 0.1.0 - 2026-12-22
 
 First release, with packages for Linux, Windows and Macs with Apple Silicon.

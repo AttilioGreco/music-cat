@@ -8,8 +8,16 @@ use chrono::{DateTime, Utc};
 
 fn main() {
     let workspace = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../..");
-    let mut commit = git(&workspace, &["rev-parse", "--short=7", "HEAD"]).unwrap_or_default();
-    if !commit.is_empty()
+    // Builds without a checkout, such as the Nix package, pass the commit themselves.
+    let given = env::var("MCAT_COMMIT")
+        .ok()
+        .filter(|commit| !commit.is_empty());
+    let mut commit = given
+        .clone()
+        .or_else(|| git(&workspace, &["rev-parse", "--short=7", "HEAD"]))
+        .unwrap_or_default();
+    if given.is_none()
+        && !commit.is_empty()
         && git(
             &workspace,
             &[
@@ -41,6 +49,7 @@ fn main() {
     println!("cargo:rustc-env=MCAT_LONG={long}");
 
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    println!("cargo:rerun-if-env-changed=MCAT_COMMIT");
     for name in ["crates", "Cargo.toml", "Cargo.lock"] {
         println!("cargo:rerun-if-changed={}", workspace.join(name).display());
     }

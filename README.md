@@ -32,6 +32,34 @@ The [installation guide](https://music-cat.crazylinux.it/install/) has every ste
   curl -fsSL https://github.com/AttilioGreco/music-cat/releases/latest/download/install.sh | sh
   ```
 
+- **NixOS**, or Nix on any Linux: the repository is a flake. The programs from the other packages do not start on
+  NixOS.
+
+  ```sh
+  nix run github:AttilioGreco/music-cat            # try it
+  nix profile install github:AttilioGreco/music-cat
+  ```
+
+  Or add the flake as an input of your configuration and use one of its modules. With home-manager, which also
+  writes the settings file:
+
+  ```nix
+  imports = [ music-cat.homeModules.default ];
+  services.music-cat = {
+    enable = true;
+    settings.music_dir = "~/Music";
+  };
+  ```
+
+  With NixOS, for every user (the settings stay in each user's own file):
+
+  ```nix
+  imports = [ music-cat.nixosModules.default ];
+  programs.music-cat.enable = true;
+  ```
+
+  The window then uses the service from your configuration and does not write one of its own.
+
 Open music-cat: the first time, it sets up the background service, which then starts at login. It plays what is in your
 Music folder. To use another folder, set `music_dir` in the settings file and restart the service with
 `mcatd service stop` and `mcatd service start`. The About box shows where the settings file goes; it may not exist yet.
