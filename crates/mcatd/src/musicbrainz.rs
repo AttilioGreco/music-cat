@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::{Mutex, TryLockError, atomic::AtomicBool},
+    sync::{
+        Mutex, TryLockError,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -10,7 +13,7 @@ use mcat_core::tagger::{Release, Track};
 use serde::{Deserialize, de::DeserializeOwned};
 use ureq::http::{StatusCode, Uri, header::RETRY_AFTER};
 
-use crate::metadata::{Backend, Error, ReleaseHit, check_cancel, normalize_uuid};
+use crate::metadata::{Backend, Error, Priority, ReleaseHit, check_cancel, normalize_uuid};
 
 const VARIOUS_ARTISTS: &str = "89ad4ac3-39f7-470e-963a-56509c546377";
 const BODY_LIMIT: u64 = 16 * 1024 * 1024;
@@ -31,6 +34,8 @@ struct Service {
     name: &'static str,
     agent: ureq::Agent,
     last_end: Mutex<Option<Instant>>,
+    // Background requests yield to waiting users, including those arriving during try_lock.
+    waiting_users: AtomicUsize,
 }
 
 impl Service {
@@ -39,7 +44,16 @@ impl Service {
             name,
             agent,
             last_end: Mutex::new(None),
+            waiting_users: AtomicUsize::new(0),
         }
+    }
+}
+
+struct WaitingUser<'a>(&'a AtomicUsize);
+
+impl Drop for WaitingUser<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -119,6 +133,7 @@ impl Backend for Client {
         artist: &str,
         album: &str,
         various_artists: bool,
+        priority: Priority,
         cancel: &AtomicBool,
     ) -> Result<Vec<ReleaseHit>, Error> {
         let search = |album| {
@@ -126,6 +141,7 @@ impl Backend for Client {
             let list: ReleaseList<SearchHit> = self.get(
                 "/ws/2/release?fmt=json&limit=5",
                 &[("query", &query)],
+                priority,
                 cancel,
             )?;
             Ok(list
@@ -144,7 +160,7 @@ impl Backend for Client {
         Ok(hits)
     }
 
-    fn release(&self, id: &str, cancel: &AtomicBool) -> Result<Release, Error> {
+    fn release(&self, id: &str, priority: Priority, cancel: &AtomicBool) -> Result<Release, Error> {
         let id = uuid(id)?;
         check_cancel(cancel)?;
         if let Some(release) = self.cache.lock().unwrap().get(&id).cloned() {
@@ -153,7 +169,7 @@ impl Backend for Client {
         let path = format!(
             "/ws/2/release/{id}?fmt=json&inc=artist-credits+recordings+release-groups+media"
         );
-        let response: ReleaseResponse = self.get(&path, &[], cancel)?;
+        let response: ReleaseResponse = self.get(&path, &[], priority, cancel)?;
         let release = Release::from(response);
         let mut cache = self.cache.lock().unwrap();
         cache.insert(id, release.clone());
@@ -164,11 +180,16 @@ impl Backend for Client {
         Ok(release)
     }
 
-    fn editions(&self, group_id: &str, cancel: &AtomicBool) -> Result<Vec<ReleaseHit>, Error> {
+    fn editions(
+        &self,
+        group_id: &str,
+        priority: Priority,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<ReleaseHit>, Error> {
         let group_id = uuid(group_id)?;
         // ponytail: Fetch the first 100 editions only.
         let path = format!("/ws/2/release?fmt=json&release-group={group_id}&inc=media&limit=100");
-        let list: ReleaseList<EditionHit> = self.get(&path, &[], cancel)?;
+        let list: ReleaseList<EditionHit> = self.get(&path, &[], priority, cancel)?;
         list.releases
             .into_iter()
             .map(|hit| hit.into_hit(&group_id))
@@ -179,6 +200,7 @@ impl Backend for Client {
         &self,
         release_id: &str,
         group_id: &str,
+        priority: Priority,
         cancel: &AtomicBool,
     ) -> Result<Option<Vec<u8>>, Error> {
         let ids = [
@@ -187,7 +209,7 @@ impl Backend for Client {
         ];
         for (kind, id) in ids {
             let url = format!("{}/{kind}/{id}/front-1200", self.cover_url);
-            match self.get_bytes(&self.cover_art, &url, &[], cancel) {
+            match self.get_bytes(&self.cover_art, &url, &[], priority, cancel) {
                 Err(Error::NotFound) => {}
                 result => return result.map(Some),
             }
@@ -201,12 +223,14 @@ impl Client {
         &self,
         path: &str,
         query: &[(&str, &str)],
+        priority: Priority,
         cancel: &AtomicBool,
     ) -> Result<T, Error> {
         let body = self.get_bytes(
             &self.musicbrainz,
             &format!("{}{path}", self.url),
             query,
+            priority,
             cancel,
         )?;
         serde_json::from_slice(&body).map_err(|_| Error::BadResponse("invalid JSON response"))
@@ -217,22 +241,38 @@ impl Client {
         service: &Service,
         url: &str,
         query: &[(&str, &str)],
+        priority: Priority,
         cancel: &AtomicBool,
     ) -> Result<Vec<u8>, Error> {
         let mut backoff = backoff(self.initial_backoff, self.max_backoff);
         let mut attempt = 0;
+        let is_user = priority == Priority::User;
+        let has_priority = || is_user || service.waiting_users.load(Ordering::SeqCst) == 0;
         loop {
             attempt += 1;
             let response = {
+                let waiting_user = is_user.then(|| {
+                    service.waiting_users.fetch_add(1, Ordering::SeqCst);
+                    WaitingUser(&service.waiting_users)
+                });
                 // Keep the gate until the response body has been read or discarded.
                 let mut last_end = loop {
                     check_cancel(cancel)?;
-                    match service.last_end.try_lock() {
-                        Ok(guard) => break guard,
-                        Err(TryLockError::WouldBlock) => thread::sleep(CANCEL_POLL),
-                        Err(TryLockError::Poisoned(error)) => break error.into_inner(),
+                    if has_priority() {
+                        let guard = match service.last_end.try_lock() {
+                            Ok(guard) => Some(guard),
+                            Err(TryLockError::WouldBlock) => None,
+                            Err(TryLockError::Poisoned(error)) => Some(error.into_inner()),
+                        };
+                        if let Some(guard) = guard
+                            && has_priority()
+                        {
+                            break guard;
+                        }
                     }
+                    thread::sleep(CANCEL_POLL);
                 };
+                drop(waiting_user);
                 if let Some(end) = *last_end {
                     wait(self.spacing.saturating_sub(end.elapsed()), cancel)?;
                 }
@@ -580,10 +620,11 @@ impl From<ReleaseResponse> for Release {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use Priority::{Background, User};
     use std::{
         io::{self, BufRead, BufReader, Write},
         net::TcpListener,
-        sync::{atomic::Ordering, mpsc},
+        sync::mpsc,
     };
 
     pub(crate) const GROUP_ID: &str = "9162580e-5df4-32de-80cc-f45a8d8a9b1d";
@@ -782,14 +823,16 @@ pub(crate) mod tests {
         let client = stub.client();
         let cancel = AtomicBool::new(false);
         client
-            .search("The Beatles", "Abbey Road", false, &cancel)
+            .search("The Beatles", "Abbey Road", false, User, &cancel)
             .unwrap();
-        let release = client.release(RELEASE_ID, &cancel).unwrap();
+        let release = client.release(RELEASE_ID, User, &cancel).unwrap();
         assert_eq!(
-            client.release(&RELEASE_ID.to_uppercase(), &cancel).unwrap(),
+            client
+                .release(&RELEASE_ID.to_uppercase(), User, &cancel)
+                .unwrap(),
             release
         );
-        client.editions(GROUP_ID, &cancel).unwrap();
+        client.editions(GROUP_ID, User, &cancel).unwrap();
         let (search, _, _) = stub.request();
         assert!(search.starts_with("GET /ws/2/release?fmt=json&limit=5&query="));
         assert!(search.to_ascii_lowercase().contains(&format!(
@@ -866,11 +909,11 @@ pub(crate) mod tests {
         let stub = Stub::start(vec![("200 OK", "", r#"{"releases":[]}"#), OK]);
         let client = stub.client();
         let cancel = AtomicBool::new(false);
-        assert!(client.search(" ", " ", false, &cancel).is_err());
-        assert!(client.release("../release", &cancel).is_err());
+        assert!(client.search(" ", " ", false, User, &cancel).is_err());
+        assert!(client.release("../release", User, &cancel).is_err());
         assert_eq!(
             client
-                .search("", "Café (édition)", false, &cancel)
+                .search("", "Café (édition)", false, User, &cancel)
                 .unwrap()
                 .len(),
             2
@@ -887,7 +930,7 @@ pub(crate) mod tests {
         let client = stub.client();
         assert_eq!(
             client
-                .search("", "Abbey Road", false, &AtomicBool::new(false))
+                .search("", "Abbey Road", false, User, &AtomicBool::new(false))
                 .unwrap()
                 .len(),
             2
@@ -908,7 +951,7 @@ pub(crate) mod tests {
             let stub = Stub::start(vec![failure, OK]);
             assert_eq!(
                 stub.client()
-                    .search("", "Abbey Road", false, &AtomicBool::new(false))
+                    .search("", "Abbey Road", false, User, &AtomicBool::new(false))
                     .unwrap()
                     .len(),
                 2
@@ -934,7 +977,7 @@ pub(crate) mod tests {
             let stub = Stub::start(vec![response, OK]);
             assert_eq!(
                 stub.client()
-                    .search("", "Abbey Road", false, &AtomicBool::new(false)),
+                    .search("", "Abbey Road", false, User, &AtomicBool::new(false)),
                 Err(error)
             );
             stub.request();
@@ -951,7 +994,7 @@ pub(crate) mod tests {
             let stub = Stub::start(vec![failure; 12]);
             assert_eq!(
                 stub.client()
-                    .search("", "Abbey Road", false, &AtomicBool::new(false)),
+                    .search("", "Abbey Road", false, User, &AtomicBool::new(false)),
                 Err(error)
             );
             for _ in 0..12 {
@@ -988,7 +1031,7 @@ pub(crate) mod tests {
         let stub = Stub::start(vec![("502 Bad Gateway", "Retry-After: 1\r\n", ""), OK]);
         let client = stub.client();
         client
-            .search("", "Abbey Road", false, &AtomicBool::new(false))
+            .search("", "Abbey Road", false, User, &AtomicBool::new(false))
             .unwrap();
         let (_, _, replied) = stub.request();
         let (_, received, _) = stub.request();
@@ -1008,7 +1051,7 @@ pub(crate) mod tests {
         let client = stub.client();
         let cancel = AtomicBool::new(false);
         thread::scope(|scope| {
-            let worker = scope.spawn(|| client.search("", "Abbey Road", false, &cancel));
+            let worker = scope.spawn(|| client.search("", "Abbey Road", false, User, &cancel));
             stub.request();
             thread::sleep(Duration::from_millis(60));
             let start = Instant::now();
@@ -1026,8 +1069,8 @@ pub(crate) mod tests {
         client.spacing = Duration::from_secs(1);
         let cancel = AtomicBool::new(false);
         thread::scope(|scope| {
-            let first = scope.spawn(|| client.search("", "First", false, &cancel));
-            let second = scope.spawn(|| client.search("", "Second", false, &cancel));
+            let first = scope.spawn(|| client.search("", "First", false, User, &cancel));
+            let second = scope.spawn(|| client.search("", "Second", false, User, &cancel));
             assert!(first.join().unwrap().is_ok());
             assert!(second.join().unwrap().is_ok());
         });
@@ -1037,11 +1080,71 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn waiting_user_is_served_before_background() {
+        let (stub, release) =
+            Stub::with_first_response_held(vec![(OK.0, OK.1, OK.2.to_owned()); 3]);
+        let client = stub.client();
+        let cancel = AtomicBool::new(false);
+        let search = |album, priority| client.search("", album, false, priority, &cancel);
+        thread::scope(|scope| {
+            let release = release;
+            let first = scope.spawn(|| search("First", Background));
+            stub.request();
+
+            let (started, background_started) = mpsc::sync_channel(0);
+            let background = scope.spawn(move || {
+                started.send(()).unwrap();
+                search("Background", Background)
+            });
+            background_started
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap();
+            let user = scope.spawn(|| search("Interactive", User));
+            let waiting = wait_for_user(&client.musicbrainz);
+            release.send(()).unwrap();
+            assert!(waiting, "user did not wait for the gate");
+
+            first.join().unwrap().unwrap();
+            user.join().unwrap().unwrap();
+            background.join().unwrap().unwrap();
+        });
+        assert!(stub.request().0.contains("interactive"));
+        assert!(stub.request().0.contains("background"));
+    }
+
+    #[test]
+    fn cancelled_user_stops_waiting_for_gate() {
+        let client = Client::with_proxy(&Config::default(), None).unwrap();
+        let service = &client.musicbrainz;
+        let _held = service.last_end.lock().unwrap();
+        let cancel = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let user = scope.spawn(|| client.search("", "Interactive", false, User, &cancel));
+            let waiting = wait_for_user(service);
+            cancel.store(true, Ordering::Relaxed);
+            assert!(waiting, "user did not wait for the gate");
+            assert_eq!(user.join().unwrap(), Err(Error::Cancelled));
+            assert_eq!(service.waiting_users.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    fn wait_for_user(service: &Service) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while service.waiting_users.load(Ordering::SeqCst) == 0 {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    #[test]
     fn does_not_follow_redirects() {
         let stub = Stub::start(vec![("302 Found", "Location: /unexpected\r\n", "")]);
         let client = stub.client();
         assert!(matches!(
-            client.release(RELEASE_ID, &AtomicBool::new(false)),
+            client.release(RELEASE_ID, User, &AtomicBool::new(false)),
             Err(Error::BadResponse("unexpected redirect"))
         ));
         stub.request();
@@ -1056,9 +1159,9 @@ pub(crate) mod tests {
         client.cover_url = covers.url.clone();
         let cancel = AtomicBool::new(false);
         thread::scope(|scope| {
-            let cover = scope.spawn(|| client.front_cover(RELEASE_ID, GROUP_ID, &cancel));
+            let cover = scope.spawn(|| client.front_cover(RELEASE_ID, GROUP_ID, User, &cancel));
             covers.request();
-            assert!(client.search("", "First", false, &cancel).is_ok());
+            assert!(client.search("", "First", false, User, &cancel).is_ok());
             release.send(()).unwrap();
             assert!(cover.join().unwrap().is_ok());
         });
@@ -1072,7 +1175,7 @@ pub(crate) mod tests {
         ]);
         let cover = stub
             .client()
-            .front_cover(RELEASE_ID, GROUP_ID, &AtomicBool::new(false));
+            .front_cover(RELEASE_ID, GROUP_ID, User, &AtomicBool::new(false));
         assert_eq!(cover, Ok(Some(b"group-bytes".to_vec())));
         assert!(
             stub.request()
@@ -1091,7 +1194,7 @@ pub(crate) mod tests {
         let stub = Stub::start(vec![("404 Not Found", "", ""); 2]);
         let cover = stub
             .client()
-            .front_cover(RELEASE_ID, GROUP_ID, &AtomicBool::new(false));
+            .front_cover(RELEASE_ID, GROUP_ID, User, &AtomicBool::new(false));
         assert_eq!(cover, Ok(None));
     }
 
@@ -1103,7 +1206,7 @@ pub(crate) mod tests {
         ]);
         let cover = stub
             .client()
-            .front_cover(RELEASE_ID, GROUP_ID, &AtomicBool::new(false));
+            .front_cover(RELEASE_ID, GROUP_ID, User, &AtomicBool::new(false));
         assert_eq!(cover, Ok(Some(b"release-bytes".to_vec())));
         stub.request();
         assert!(stub.request().0.starts_with("GET /stored/cover "));

@@ -4,6 +4,7 @@ use lofty::{file::TaggedFileExt, probe::Probe};
 use mcat_core::jobs::{TagBatchStatus, TagJob, TagJobStatus};
 
 use super::*;
+use crate::metadata::Priority;
 
 fn hits(ids: &[&str]) -> (&'static str, &'static str, String) {
     ok(
@@ -747,38 +748,44 @@ async fn tag_queue_continues_after_a_job_panics() {
             artist: &str,
             album: &str,
             various_artists: bool,
+            priority: Priority,
             cancel: &AtomicBool,
         ) -> std::result::Result<Vec<ReleaseHit>, MetadataError> {
             assert!(
                 self.panicked.swap(true, Ordering::Relaxed),
                 "test search panic"
             );
-            self.client.search(artist, album, various_artists, cancel)
+            self.client
+                .search(artist, album, various_artists, priority, cancel)
         }
 
         fn release(
             &self,
             id: &str,
+            priority: Priority,
             cancel: &AtomicBool,
         ) -> std::result::Result<Release, MetadataError> {
-            self.client.release(id, cancel)
+            self.client.release(id, priority, cancel)
         }
 
         fn editions(
             &self,
             id: &str,
+            priority: Priority,
             cancel: &AtomicBool,
         ) -> std::result::Result<Vec<ReleaseHit>, MetadataError> {
-            self.client.editions(id, cancel)
+            self.client.editions(id, priority, cancel)
         }
 
         fn front_cover(
             &self,
             release_id: &str,
             group_id: &str,
+            priority: Priority,
             cancel: &AtomicBool,
         ) -> std::result::Result<Option<Vec<u8>>, MetadataError> {
-            self.client.front_cover(release_id, group_id, cancel)
+            self.client
+                .front_cover(release_id, group_id, priority, cancel)
         }
     }
 
@@ -1193,31 +1200,36 @@ impl crate::metadata::Backend for Covers {
         artist: &str,
         album: &str,
         various_artists: bool,
+        priority: Priority,
         cancel: &AtomicBool,
     ) -> std::result::Result<Vec<crate::metadata::ReleaseHit>, MetadataError> {
-        self.client.search(artist, album, various_artists, cancel)
+        self.client
+            .search(artist, album, various_artists, priority, cancel)
     }
 
     fn release(
         &self,
         id: &str,
+        priority: Priority,
         cancel: &AtomicBool,
     ) -> std::result::Result<Release, MetadataError> {
-        self.client.release(id, cancel)
+        self.client.release(id, priority, cancel)
     }
 
     fn editions(
         &self,
         id: &str,
+        priority: Priority,
         cancel: &AtomicBool,
     ) -> std::result::Result<Vec<crate::metadata::ReleaseHit>, MetadataError> {
-        self.client.editions(id, cancel)
+        self.client.editions(id, priority, cancel)
     }
 
     fn front_cover(
         &self,
         _release_id: &str,
         _group_id: &str,
+        _priority: Priority,
         _cancel: &AtomicBool,
     ) -> std::result::Result<Option<Vec<u8>>, MetadataError> {
         if self.fail {

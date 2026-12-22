@@ -20,7 +20,7 @@ use super::{
     Server, art,
     tagger::{AMBIGUOUS_GAP, Options, Proposals, SearchError, ambiguous},
 };
-use crate::metadata::Error as MetadataError;
+use crate::metadata::{Error as MetadataError, Priority};
 
 const SERVICE_WAIT: Duration = Duration::from_secs(5 * 60);
 const RECOVERY_WAIT: Duration = Duration::from_secs(30);
@@ -670,7 +670,10 @@ impl Server {
         if art::has_cover(&directory, &songs)? {
             return Ok(());
         }
-        let Some(image) = self.metadata.front_cover(release, group, cancel)? else {
+        let Some(image) =
+            self.metadata
+                .front_cover(release, group, Priority::Background, cancel)?
+        else {
             return Ok(());
         };
         // Recorded so that undoing the batch can trash what it added.

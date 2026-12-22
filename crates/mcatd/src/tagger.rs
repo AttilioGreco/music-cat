@@ -25,7 +25,7 @@ use super::{
     editions::{library_file_metadata, tag},
     number,
 };
-use crate::metadata::{Error as MetadataError, check_cancel, normalize_uuid};
+use crate::metadata::{Error as MetadataError, Priority, check_cancel, normalize_uuid};
 
 pub(super) const SUBSYSTEM: &str = "mcat_tag";
 pub(super) const MAX_SONGS: usize = 300;
@@ -320,8 +320,13 @@ impl Server {
         }
 
         let client = &self.metadata;
+        let priority = if options.unattended.is_some() {
+            Priority::Background
+        } else {
+            Priority::User
+        };
         let mut releases = Vec::new();
-        let fetch = |id: &str, required: bool| match client.release(id, cancel) {
+        let fetch = |id: &str, required: bool| match client.release(id, priority, cancel) {
             Ok(release) => {
                 progress(Progress::Done);
                 Ok(Some(release))
@@ -377,7 +382,7 @@ impl Server {
             releases.extend(fetch(&id, false)?);
         }
         if have_words {
-            let hits = client.search(&artist, &album, various_artists, cancel)?;
+            let hits = client.search(&artist, &album, various_artists, priority, cancel)?;
             let hits: Vec<_> = hits
                 .into_iter()
                 .filter(|hit| seen.insert(hit.id.to_ascii_lowercase()))
@@ -401,7 +406,7 @@ impl Server {
                 .min()
                 .unwrap();
             if best_gap > 0 {
-                let mut hits = client.editions(&best.group_id, cancel)?;
+                let mut hits = client.editions(&best.group_id, priority, cancel)?;
                 hits.sort_by_key(|hit| distance(hit.track_count as usize));
                 let hits: Vec<_> = hits
                     .into_iter()

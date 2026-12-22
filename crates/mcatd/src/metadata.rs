@@ -3,24 +3,37 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use mcat_core::tagger::Release;
 use serde::Deserialize;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Priority {
+    User,
+    Background,
+}
+
 pub trait Backend: Send + Sync {
     fn search(
         &self,
         artist: &str,
         album: &str,
         various_artists: bool,
+        priority: Priority,
         cancel: &AtomicBool,
     ) -> Result<Vec<ReleaseHit>, Error>;
 
-    fn release(&self, id: &str, cancel: &AtomicBool) -> Result<Release, Error>;
+    fn release(&self, id: &str, priority: Priority, cancel: &AtomicBool) -> Result<Release, Error>;
 
-    fn editions(&self, group_id: &str, cancel: &AtomicBool) -> Result<Vec<ReleaseHit>, Error>;
+    fn editions(
+        &self,
+        group_id: &str,
+        priority: Priority,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<ReleaseHit>, Error>;
 
     /// The release's front cover, else its release group's; `None` when neither has one.
     fn front_cover(
         &self,
         release_id: &str,
         group_id: &str,
+        priority: Priority,
         cancel: &AtomicBool,
     ) -> Result<Option<Vec<u8>>, Error>;
 }
