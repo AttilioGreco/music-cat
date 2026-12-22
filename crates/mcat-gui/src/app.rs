@@ -80,6 +80,7 @@ struct Model {
     can_trash_editions: bool,
     editions: Option<crate::mpd::Editions>,
     can_fix_tags: bool,
+    can_queue_tags: bool,
     can_list_tag_queue: bool,
     tag_batch_actions: TagBatchActions,
     can_write_tags: bool,
@@ -136,6 +137,8 @@ pub struct App {
     renamed: Option<(String, String)>,
     drag: Option<playlists::Drag>,
     toast: Option<(String, Instant)>,
+    tag_force: bool,
+    tag_all_dialog: bool,
     screenshot: Option<Screenshot>,
 }
 
@@ -204,6 +207,8 @@ impl App {
             renamed: None,
             drag: None,
             toast: None,
+            tag_force: false,
+            tag_all_dialog: false,
             screenshot: Screenshot::from_env(),
         };
         app.start_service(ctx);
@@ -747,7 +752,8 @@ impl App {
     fn draw(&mut self, ui: &mut Ui) {
         let trash_dialog = self.duplicates.job.dialog.is_some()
             || self.editions.job.dialog.is_some()
-            || self.tag_batch_undo.is_some();
+            || self.tag_batch_undo.is_some()
+            || self.tag_all_dialog;
         if self.dialog.is_none()
             && !trash_dialog
             && !self.history.is_empty()
@@ -849,6 +855,7 @@ impl App {
         self.duplicates_dialog(ui.ctx());
         self.editions_dialog(ui.ctx());
         self.tag_batch_undo_dialog(ui.ctx());
+        self.tag_all_dialog(ui.ctx());
         self.tag_dialog(ui.ctx());
         self.show_toast(ui.ctx());
     }
@@ -879,6 +886,7 @@ impl eframe::App for App {
                     can_list_tag_queue,
                     tag_batch_actions,
                     can_write_tags,
+                    can_queue_tags,
                     daemon,
                     music_directory,
                 } => {
@@ -891,6 +899,7 @@ impl eframe::App for App {
                     self.model.can_list_tag_queue = can_list_tag_queue;
                     self.model.tag_batch_actions = tag_batch_actions;
                     self.model.can_write_tags = can_write_tags;
+                    self.model.can_queue_tags = can_queue_tags;
                     self.model.tag_changes = None;
                     self.model.connected = true;
                     self.model.daemon = daemon;
@@ -923,6 +932,8 @@ impl eframe::App for App {
                     self.model.can_fix_tags = false;
                     self.model.can_list_tag_queue = false;
                     self.model.tag_batch_actions = TagBatchActions::default();
+                    self.model.can_queue_tags = false;
+                    self.tag_all_dialog = false;
                     self.model.tag_queue = None;
                     self.tag_batch_undo = None;
                     if !self.model.can_write_tags {
@@ -1038,6 +1049,16 @@ impl eframe::App for App {
                         self.model.tag_changes = None;
                     }
                     self.tags.change_started(request, result);
+                }
+                Event::TagsQueued { queued, done } => {
+                    let skipped = if done > 0 {
+                        format!(", {done} already fixed skipped")
+                    } else {
+                        String::new()
+                    };
+                    let noun = if queued == 1 { "album" } else { "albums" };
+                    let text = format!("{queued} {noun} queued{skipped}");
+                    self.toast = Some((text, Instant::now() + TOAST_DURATION));
                 }
                 Event::Error(error) => self.toast = Some((error, Instant::now() + TOAST_DURATION)),
             }

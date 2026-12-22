@@ -13,6 +13,8 @@ use crate::{
     theme,
 };
 
+const REDO_FIXED: &str = "Also redo albums already fixed";
+
 pub(super) fn greeting() -> &'static str {
     match chrono::Local::now().hour() {
         5..12 => "Good morning",
@@ -49,7 +51,20 @@ impl App {
     }
 
     pub(super) fn albums(&mut self, ui: &mut Ui) {
-        page_title(ui, "Albums");
+        ui.horizontal(|ui| {
+            page_title(ui, "Albums");
+            if self.model.can_queue_tags {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let queue = ui.add_enabled(
+                        self.model.connected,
+                        egui::Button::new("Fix tags of all albums"),
+                    );
+                    if queue.clicked() {
+                        self.tag_all_dialog = true;
+                    }
+                });
+            }
+        });
         ui.add_space(theme::SECTION_GAP);
         let Some(albums) = self.library(ui) else {
             return;
@@ -61,6 +76,39 @@ impl App {
             albums.len(),
             |ui, row, width| self.album_cards(ui, albums[row].iter(), width, true),
         );
+    }
+
+    pub(super) fn tag_all_dialog(&mut self, ctx: &egui::Context) {
+        if !self.tag_all_dialog {
+            return;
+        }
+        let response = egui::Modal::new(egui::Id::unique("tag-all-dialog"))
+            .frame(theme::dialog_frame(&ctx.global_style()))
+            .show(ctx, |ui| {
+                ui.set_width(theme::DIALOG_WIDTH);
+                ui.label(theme::bold("Fix tags of all albums?").size(theme::DIALOG_TITLE_SIZE));
+                ui.add_space(theme::PLAYER_GAP);
+                ui.label("Every album is added to the tag queue and fixed in the background.");
+                ui.checkbox(&mut self.tag_force, REDO_FIXED);
+                ui.add_space(theme::PLAYER_GAP);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let accepted = ui
+                        .add_enabled(self.model.connected, egui::Button::new("Add to queue"))
+                        .clicked();
+                    (accepted, ui.button("Cancel").clicked())
+                })
+                .inner
+            });
+        let (accepted, cancelled) = response.inner;
+        if accepted {
+            self.dispatch(Action::QueueTags {
+                albums: Vec::new(),
+                force: self.tag_force,
+            });
+        }
+        if accepted || cancelled || response.should_close() {
+            self.tag_all_dialog = false;
+        }
     }
 
     fn library(&self, ui: &mut Ui) -> Option<std::sync::Arc<Vec<Album>>> {
@@ -215,6 +263,17 @@ impl App {
                 && ui.button("Fix tags").clicked()
             {
                 self.navigate(View::FixTags(key.clone()));
+            }
+            if self.model.can_queue_tags && !key.directory.is_empty() {
+                let queue =
+                    ui.add_enabled(self.model.connected, egui::Button::new("Add to tag queue"));
+                if queue.clicked() {
+                    self.dispatch(Action::QueueTags {
+                        albums: vec![key.clone()],
+                        force: self.tag_force,
+                    });
+                }
+                ui.checkbox(&mut self.tag_force, REDO_FIXED);
             }
         });
         ui.add_space(theme::PLAYER_GAP);

@@ -50,6 +50,8 @@ const TAG_SEARCH_COMMAND: &str = "mcat_tag_search";
 const TAG_APPLY_COMMAND: &str = "mcat_tag_apply";
 const TAG_CHANGES_COMMAND: &str = "mcat_tag_changes";
 const TAG_JOBS_COMMAND: &str = "mcat_tag_jobs";
+const TAG_QUEUE_COMMAND: &str = "mcat_tag_queue";
+const TAG_QUEUE_ALL_COMMAND: &str = "mcat_tag_queue_all";
 // The daemon abandons a stuck cover read after 10 s; waiting less would drop the connection.
 const COVER_TIMEOUT: Duration = Duration::from_secs(12);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -165,6 +167,11 @@ pub enum Action {
     LoadDuplicates,
     LoadTagQueue,
     ChangeTagBatch(TagBatchAction, u64),
+    /// An empty list queues the whole library.
+    QueueTags {
+        albums: Vec<AlbumKey>,
+        force: bool,
+    },
     ScanDuplicates,
     CancelDuplicates,
     ScanEditions,
@@ -396,6 +403,7 @@ pub enum Event {
         can_list_tag_queue: bool,
         tag_batch_actions: TagBatchActions,
         can_write_tags: bool,
+        can_queue_tags: bool,
         daemon: Option<DaemonInfo>,
         music_directory: Option<String>,
     },
@@ -423,6 +431,10 @@ pub enum Event {
     EditionSongs(usize, usize, u64, Option<Vec<EditionSong>>),
     DuplicateSongs(u64, usize, Option<Vec<DupeSong>>),
     TagQueue(TagQueue),
+    TagsQueued {
+        queued: u64,
+        done: u64,
+    },
     TagSearch(Option<TagSearch>),
     TagSearchStarted(std::result::Result<u64, String>),
     TagTracks(u64, usize, std::result::Result<TagTracks, String>),
@@ -696,6 +708,7 @@ fn command_loop(
                 can_list_tag_queue: library.can_list_tag_queue,
                 tag_batch_actions: TagBatchActions::from_announced(announced),
                 can_write_tags: library.can_write_tags,
+                can_queue_tags: announced(TAG_QUEUE_COMMAND) && announced(TAG_QUEUE_ALL_COMMAND),
                 daemon,
                 music_directory,
             });
@@ -883,7 +896,7 @@ impl Action {
                 duplicates: true,
                 ..Refresh::default()
             },
-            Self::LoadTagQueue | Self::ChangeTagBatch(..) => Refresh {
+            Self::LoadTagQueue | Self::ChangeTagBatch(..) | Self::QueueTags { .. } => Refresh {
                 tag_queue: true,
                 ..Refresh::default()
             },
@@ -931,6 +944,21 @@ impl Action {
         let command = match self {
             Self::LoadDuplicates | Self::LoadTagQueue => return Ok(()),
             Self::ChangeTagBatch(action, batch) => action.command(batch),
+            Self::QueueTags { albums, force } => {
+                let fields = conn.command(&tag_queue_command(&albums, force)?)?;
+                let count = |name| {
+                    fields
+                        .values(name)
+                        .next()
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(0)
+                };
+                publish(Event::TagsQueued {
+                    queued: count("queued"),
+                    done: count("done"),
+                });
+                return Ok(());
+            }
             Self::ScanDuplicates => "mcat_dupes_scan".into(),
             Self::CancelDuplicates => "mcat_dupes_cancel".into(),
             Self::ScanEditions => "mcat_editions_scan".into(),
@@ -1196,6 +1224,26 @@ fn editions_trash_command(scan: u64, group: usize, keep: usize, seen: &[usize]) 
 fn search_command(query: &str) -> Result<String> {
     let query = quote(query).ok_or(Error::Argument("Invalid search query"))?;
     Ok(format!("search any {query}"))
+}
+
+fn tag_queue_command(albums: &[AlbumKey], force: bool) -> Result<String> {
+    let mut command = String::from(if albums.is_empty() {
+        TAG_QUEUE_ALL_COMMAND
+    } else {
+        TAG_QUEUE_COMMAND
+    });
+    if force {
+        command.push_str(" --force");
+    }
+    for album in albums {
+        for argument in [&album.directory, &album.artist, &album.title] {
+            command.push(' ');
+            command.push_str(
+                &quote(argument).ok_or(Error::Argument("Invalid album name for the tag queue"))?,
+            );
+        }
+    }
+    Ok(command)
 }
 
 fn tag_search_command(uri: &str, only: Option<&str>, query: TagQuery) -> Result<String> {
@@ -1521,6 +1569,30 @@ mod tests {
             editions_trash_command(17, 4, 3, &[0, 3, 8]),
             "mcat_editions_trash 17 4 3 0 3 8"
         );
+    }
+
+    #[test]
+    fn tag_queue_command_quotes_album_keys() {
+        let key = AlbumKey {
+            artist: "The \"Band\"".into(),
+            title: "Live at home".into(),
+            directory: "my records/Live".into(),
+        };
+        assert_eq!(
+            tag_queue_command(&[key], true).unwrap(),
+            r#"mcat_tag_queue --force "my records/Live" "The \"Band\"" "Live at home""#
+        );
+        assert_eq!(tag_queue_command(&[], false).unwrap(), "mcat_tag_queue_all");
+        assert_eq!(
+            tag_queue_command(&[], true).unwrap(),
+            "mcat_tag_queue_all --force"
+        );
+        let bad = AlbumKey {
+            artist: String::new(),
+            title: "a\nb".into(),
+            directory: "d".into(),
+        };
+        assert!(tag_queue_command(&[bad], false).is_err());
     }
 
     #[test]
