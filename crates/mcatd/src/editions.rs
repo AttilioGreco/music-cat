@@ -850,6 +850,7 @@ mod tests {
         let mut data = fs::read(&path).unwrap();
         *data.last_mut().unwrap() = 1;
         fs::write(path, data).unwrap();
+        reindex(&fixture);
         scan(&fixture).await;
         let listing = listing(&fixture);
         assert_eq!(listing.matches("\nedition: ").count(), 2, "{listing}");
