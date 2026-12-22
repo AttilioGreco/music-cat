@@ -310,38 +310,26 @@ pub(crate) fn stage_cover(
             "cover is not a JPEG or PNG image",
         ));
     };
-    // NamedTempFile creates a random path with create_new and cleans up on drop.
-    let mut temp = tempfile::Builder::new()
-        .prefix(".cover-")
-        .suffix(".tmp")
-        .tempfile_in(dir)?;
-    temp.write_all(image)?;
-    // tempfile creates 0600, but the cover must be readable like any other file in the album.
+    // Created with the usual mode so the umask applies, as for playlists.
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".cover-").suffix(".tmp");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        temp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o644))?;
+        builder.permissions(fs::Permissions::from_mode(0o666));
     }
+    let mut temp = builder.tempfile_in(dir)?;
+    temp.write_all(image)?;
     temp.as_file().sync_all()?;
     Ok((temp, dir.join(name)))
 }
 
-/// Publishes the staged cover only when the destination is free and the filesystem supports links.
+/// Publishes the staged cover only when the destination is free.
 pub(crate) fn save_cover(temp: tempfile::NamedTempFile, target: &Path) -> io::Result<bool> {
-    let (file, path) = temp.into_parts();
-    drop(file);
-    match fs::hard_link(&path, target) {
-        Ok(()) => Ok(true),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::AlreadyExists | io::ErrorKind::Unsupported
-            ) =>
-        {
-            Ok(false)
-        }
-        Err(error) => Err(error),
+    match temp.persist_noclobber(target) {
+        Ok(_) => Ok(true),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error.error),
     }
 }
 
