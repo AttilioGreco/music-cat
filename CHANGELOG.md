@@ -19,4 +19,7 @@ First release, with packages for Linux, Windows and Macs with Apple Silicon.
 - `mcat tag --all` queues the whole library, `mcat tag --queue DIR...` the albums in some folders (albums already fixed are skipped unless you add `--force`), and `mcat jobs` follows the batches, lists jobs to review or failed, and stops, resumes or retries them.
 - `mcat tag --undo-batch ID` undoes a whole queue batch after a preview and a confirmation, one album at a time. Songs changed after the batch wrote them stay as they are and are listed. The undo is a new batch that can be undone in turn; a batch still running must be stopped first.
 - Undoing a batch also moves the covers it downloaded to the trash, listed in the preview, unless they changed since. A batch that only downloaded covers can be undone too.
+- The window has a "Tag queue" page: progress of every batch, the album being fixed, stop, resume and undo. Albums, or the whole library, can be added to the queue from the album and Albums pages.
+- When you check an album yourself, your MusicBrainz and Cover Art Archive requests go before the queue's, still at one request per second for each service.
+- The "Other editions" tab no longer lists identical copies as editions; trashing an edition checks byte for byte any copy it did not show.
 - The service starts at login. `mcat status` and the About box show which version is running.
