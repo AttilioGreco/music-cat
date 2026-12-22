@@ -1776,7 +1776,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "mcat"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1786,7 +1786,7 @@ dependencies = [
 
 [[package]]
 name = "mcat-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "deunicode",
  "lofty",
@@ -1805,7 +1805,7 @@ dependencies = [
 
 [[package]]
 name = "mcat-gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "directories",
@@ -1819,14 +1819,14 @@ dependencies = [
 
 [[package]]
 name = "mcat-version"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
 ]
 
 [[package]]
 name = "mcatd"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
