@@ -1127,7 +1127,15 @@ pub(crate) mod tests {
         stub.request();
         thread::scope(|scope| {
             let background = scope.spawn(|| search("Background", Background));
-            thread::sleep(Duration::from_millis(100));
+            // The background request holds the gate while it waits out the spacing.
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while client.musicbrainz.last_end.try_lock().is_ok() {
+                assert!(
+                    Instant::now() < deadline,
+                    "background did not start waiting"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
             let user = scope.spawn(|| search("Interactive", User));
             assert!(wait_for_user(&client.musicbrainz), "user did not wait");
             user.join().unwrap().unwrap();
