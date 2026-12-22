@@ -97,7 +97,7 @@ const COMMANDS: &[(&str, usize, usize)] = &[
     ("mcat_editions_cancel", 0, 0),
     ("mcat_editions_scan", 0, 0),
     ("mcat_editions_songs", 3, 3),
-    ("mcat_editions_trash", 3, MANY),
+    ("mcat_editions_trash", 4, MANY),
     ("mcat_tag", 0, 1),
     ("mcat_tag_apply", 2, 2),
     ("mcat_tag_cancel", 1, 1),
@@ -735,7 +735,11 @@ fn parse_args(command: &str, input: &str) -> Result<Vec<String>> {
     };
     let args = tokenize(input)?;
     if !(*min..=*max).contains(&args.len()) {
-        return Err(Error::arg("wrong number of arguments"));
+        return Err(Error::arg(if command == "mcat_editions_trash" {
+            editions::TRASH_USAGE
+        } else {
+            "wrong number of arguments"
+        }));
     }
     Ok(args)
 }

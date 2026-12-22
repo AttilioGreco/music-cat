@@ -1651,7 +1651,7 @@ mod tests {
         for (trash, args) in [
             ("mcat_dupes_trash", "1 0 0"),
             ("mcat_dupes_trash_all", "1 0:0"),
-            ("mcat_editions_trash", "1 0 0"),
+            ("mcat_editions_trash", "1 0 0 0"),
         ] {
             assert_eq!(
                 command(&mut client, &format!("{trash} {args}")).await,

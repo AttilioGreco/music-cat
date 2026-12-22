@@ -256,12 +256,13 @@ fn trash_group(
     let command = format!("{}_trash", mode.prefix());
     ensure_trash_command(connection, &command)?;
 
-    let keep = if let Some(edition) = edition {
+    let request = if let Some(edition) = edition {
         print_edition_trash(group, edition);
-        edition.index
+        edition_trash_command(scan, group, edition)
     } else {
-        print_dupe_trash(connection, scan, group, keep - 1)?;
-        keep - 1
+        let keep = keep - 1;
+        print_dupe_trash(connection, scan, group, keep)?;
+        format!("{command} {scan} {index} {keep}")
     };
     println!("You can restore them from the trash. Disk space is freed when you empty it.");
     print!("Move to trash? [y/N] ");
@@ -275,12 +276,17 @@ fn trash_group(
         return Ok(true);
     }
 
-    run_trash(
-        connection,
-        mode,
-        scan,
-        &format!("{command} {scan} {index} {keep}"),
-    )
+    run_trash(connection, mode, scan, &request)
+}
+
+fn edition_trash_command(scan: u64, group: &Group, kept: &Edition) -> String {
+    use std::fmt::Write as _;
+
+    let mut command = format!("mcat_editions_trash {scan} {} {}", group.index, kept.index);
+    for edition in &group.editions {
+        write!(command, " {}", edition.index).unwrap();
+    }
+    command
 }
 
 fn finished_scan(mode: Mode, status: &Status) -> Result<u64> {
@@ -901,6 +907,32 @@ mod tests {
         assert_eq!(
             trash_all_command(&status, 42, 3).unwrap_err().to_string(),
             "--keep 3 is out of range for duplicate group [3]. Choose a root from 1 to 2."
+        );
+    }
+
+    #[test]
+    fn edition_trash_command_includes_displayed_indices() {
+        let status = Status::parse(
+            Mode::Editions,
+            [
+                "scan: 42",
+                "state: done",
+                "group: 3",
+                "edition: 2",
+                "folder: USA",
+                "edition: 5",
+                "folder: Japan",
+                "group: 4",
+                "edition: 0",
+                "folder: Other",
+            ],
+        )
+        .unwrap();
+        let group = &status.groups[0];
+        let kept = group.edition_to_keep(2).unwrap();
+        assert_eq!(
+            edition_trash_command(42, group, kept),
+            "mcat_editions_trash 42 3 5 2 5"
         );
     }
 
