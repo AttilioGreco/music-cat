@@ -429,7 +429,9 @@ async fn tag_queue_reviews_stale_album_tags_at_the_indexed_mtime() {
         edit_mp3(&paths[0], |tag| {
             tag.insert_text(changed, "Different album key".into());
         });
-        fs::File::open(&paths[0])
+        fs::File::options()
+            .write(true)
+            .open(&paths[0])
             .unwrap()
             .set_modified(modified)
             .unwrap();
@@ -534,7 +536,9 @@ async fn tag_queue_rechecks_unchanged_album_at_admission() {
         assert!(stub.request().0.contains("/ws/2/release"));
         let extra = server.music_dir.join("records/Disc 2/extra.mp3");
         if change == "modified time" {
-            fs::File::open(&paths[0])
+            fs::File::options()
+                .write(true)
+                .open(&paths[0])
                 .unwrap()
                 .set_modified(UNIX_EPOCH + Duration::from_secs(1))
                 .unwrap();
