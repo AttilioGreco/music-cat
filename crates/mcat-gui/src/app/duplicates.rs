@@ -540,13 +540,20 @@ pub(super) fn confirmation_buttons(
     can_trash: bool,
 ) -> (bool, bool) {
     ui.label("You can restore them from the trash. Disk space is freed when you empty it.");
+    destructive_confirmation_buttons(ui, &mut dialog.focus_cancel, "Move to trash", can_trash)
+}
+
+pub(super) fn destructive_confirmation_buttons(
+    ui: &mut Ui,
+    focus_cancel: &mut bool,
+    label: &str,
+    enabled: bool,
+) -> (bool, bool) {
     ui.add_space(theme::PLAYER_GAP);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        let accepted = ui
-            .add_enabled(can_trash, trash_button("Move to trash"))
-            .clicked();
+        let accepted = ui.add_enabled(enabled, trash_button(label)).clicked();
         let cancel = ui.button("Cancel");
-        if std::mem::take(&mut dialog.focus_cancel) {
+        if std::mem::take(focus_cancel) {
             cancel.request_focus();
         }
         (accepted, cancel.clicked())

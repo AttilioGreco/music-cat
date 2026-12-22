@@ -164,6 +164,7 @@ pub enum Action {
     UpdateLibrary,
     LoadDuplicates,
     LoadTagQueue,
+    ChangeTagBatch(TagBatchAction, u64),
     ScanDuplicates,
     CancelDuplicates,
     ScanEditions,
@@ -333,6 +334,52 @@ impl DaemonInfo {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum TagBatchAction {
+    Stop,
+    Resume,
+    Undo,
+}
+
+impl TagBatchAction {
+    fn command_name(self) -> &'static str {
+        match self {
+            Self::Stop => "mcat_tag_jobs_stop",
+            Self::Resume => "mcat_tag_jobs_resume",
+            Self::Undo => "mcat_tag_undo_batch",
+        }
+    }
+
+    fn command(self, batch: u64) -> String {
+        format!("{} {batch}", self.command_name())
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct TagBatchActions {
+    stop: bool,
+    resume: bool,
+    undo: bool,
+}
+
+impl TagBatchActions {
+    fn from_announced(announced: impl Fn(&str) -> bool) -> Self {
+        Self {
+            stop: announced(TagBatchAction::Stop.command_name()),
+            resume: announced(TagBatchAction::Resume.command_name()),
+            undo: announced(TagBatchAction::Undo.command_name()),
+        }
+    }
+
+    pub fn allows(self, action: TagBatchAction, status: &str) -> bool {
+        match action {
+            TagBatchAction::Stop => self.stop && status == "active",
+            TagBatchAction::Resume => self.resume && status == "stopped",
+            TagBatchAction::Undo => self.undo && matches!(status, "done" | "stopped"),
+        }
+    }
+}
+
 pub struct Duplicates {
     pub status: JobStatus<DupeGroup>,
     pub supports_trash_all: bool,
@@ -347,6 +394,7 @@ pub enum Event {
         can_trash_editions: bool,
         can_fix_tags: bool,
         can_list_tag_queue: bool,
+        tag_batch_actions: TagBatchActions,
         can_write_tags: bool,
         daemon: Option<DaemonInfo>,
         music_directory: Option<String>,
@@ -610,7 +658,7 @@ fn command_loop(
                 conn.command("commands").map(|fields| commands = fields),
                 &publish,
             )?;
-            let announced = |command| commands.values("command").any(|name| name == command);
+            let announced = |command: &str| commands.values("command").any(|name| name == command);
             library.can_list_duplicates = announced(DUPES_COMMAND);
             library.supports_trash_all_duplicates = announced(DUPES_TRASH_ALL_COMMAND);
             library.can_list_editions = announced(EDITIONS_COMMAND);
@@ -646,6 +694,7 @@ fn command_loop(
                 can_trash_editions: announced(EDITIONS_TRASH_COMMAND),
                 can_fix_tags: library.can_fix_tags,
                 can_list_tag_queue: library.can_list_tag_queue,
+                tag_batch_actions: TagBatchActions::from_announced(announced),
                 can_write_tags: library.can_write_tags,
                 daemon,
                 music_directory,
@@ -834,7 +883,7 @@ impl Action {
                 duplicates: true,
                 ..Refresh::default()
             },
-            Self::LoadTagQueue => Refresh {
+            Self::LoadTagQueue | Self::ChangeTagBatch(..) => Refresh {
                 tag_queue: true,
                 ..Refresh::default()
             },
@@ -881,6 +930,7 @@ impl Action {
         let albums = &library.albums;
         let command = match self {
             Self::LoadDuplicates | Self::LoadTagQueue => return Ok(()),
+            Self::ChangeTagBatch(action, batch) => action.command(batch),
             Self::ScanDuplicates => "mcat_dupes_scan".into(),
             Self::CancelDuplicates => "mcat_dupes_cancel".into(),
             Self::ScanEditions => "mcat_editions_scan".into(),
@@ -1430,6 +1480,39 @@ mod tests {
         assert!(Refresh::changes(&changes).tags);
         assert!(Refresh::changes(&changes).tag_queue);
         assert!(!Refresh::changes(&changes).duplicates);
+    }
+
+    #[test]
+    fn tag_batch_actions_use_announced_commands_and_batch_status() {
+        for (action, name, command, statuses) in [
+            (
+                TagBatchAction::Stop,
+                "mcat_tag_jobs_stop",
+                "mcat_tag_jobs_stop 17",
+                &["active"][..],
+            ),
+            (
+                TagBatchAction::Resume,
+                "mcat_tag_jobs_resume",
+                "mcat_tag_jobs_resume 17",
+                &["stopped"][..],
+            ),
+            (
+                TagBatchAction::Undo,
+                "mcat_tag_undo_batch",
+                "mcat_tag_undo_batch 17",
+                &["stopped", "done"][..],
+            ),
+        ] {
+            assert_eq!(action.command(17), command);
+            assert!(Action::ChangeTagBatch(action, 17).refresh().tag_queue);
+            let supported = TagBatchActions::from_announced(|command| command == name);
+            let unsupported = TagBatchActions::from_announced(|command| command != name);
+            for status in ["active", "stopped", "done", "unknown"] {
+                assert_eq!(supported.allows(action, status), statuses.contains(&status));
+                assert!(!unsupported.allows(action, status));
+            }
+        }
     }
 
     #[test]

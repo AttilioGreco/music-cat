@@ -12,7 +12,7 @@ use eframe::egui::{
 use crate::{
     mpd::{
         Action, Album, AlbumKey, Artist, Client, DaemonInfo, Event, Output, Playback,
-        PlaylistTrack, QueueSong, Song, Status,
+        PlaylistTrack, QueueSong, Song, Status, TagBatchActions,
     },
     screenshot::Screenshot,
     service, theme,
@@ -81,6 +81,7 @@ struct Model {
     editions: Option<crate::mpd::Editions>,
     can_fix_tags: bool,
     can_list_tag_queue: bool,
+    tag_batch_actions: TagBatchActions,
     can_write_tags: bool,
     tag_queue: Option<crate::mpd::TagQueue>,
     tag_search: Option<crate::mpd::TagSearch>,
@@ -116,6 +117,7 @@ pub struct App {
     duplicates: duplicates::State,
     editions: editions::State,
     tags: tags::State,
+    tag_batch_undo: Option<jobs::UndoConfirmation>,
     show_editions: bool,
     covers: covers::Covers,
     model: Model,
@@ -183,6 +185,7 @@ impl App {
             duplicates: duplicates::State::default(),
             editions: editions::State::default(),
             tags: tags::State::default(),
+            tag_batch_undo: None,
             show_editions: startup == "editions",
             covers: covers::Covers::default(),
             model: Model::default(),
@@ -226,6 +229,7 @@ impl App {
             self.artists.invalidate();
             self.duplicates.job.dialog = None;
             self.editions.job.dialog = None;
+            self.tag_batch_undo = None;
             self.search.focus = view == View::Search;
             self.history.push(std::mem::replace(&mut self.view, view));
         }
@@ -238,6 +242,7 @@ impl App {
             self.artists.invalidate();
             self.duplicates.job.dialog = None;
             self.editions.job.dialog = None;
+            self.tag_batch_undo = None;
             self.search.focus = view == View::Search;
             self.view = view;
         }
@@ -740,8 +745,9 @@ impl App {
     }
 
     fn draw(&mut self, ui: &mut Ui) {
-        let trash_dialog =
-            self.duplicates.job.dialog.is_some() || self.editions.job.dialog.is_some();
+        let trash_dialog = self.duplicates.job.dialog.is_some()
+            || self.editions.job.dialog.is_some()
+            || self.tag_batch_undo.is_some();
         if self.dialog.is_none()
             && !trash_dialog
             && !self.history.is_empty()
@@ -842,6 +848,7 @@ impl App {
         self.about_dialog(ui.ctx());
         self.duplicates_dialog(ui.ctx());
         self.editions_dialog(ui.ctx());
+        self.tag_batch_undo_dialog(ui.ctx());
         self.tag_dialog(ui.ctx());
         self.show_toast(ui.ctx());
     }
@@ -870,6 +877,7 @@ impl eframe::App for App {
                     can_trash_editions,
                     can_fix_tags,
                     can_list_tag_queue,
+                    tag_batch_actions,
                     can_write_tags,
                     daemon,
                     music_directory,
@@ -881,6 +889,7 @@ impl eframe::App for App {
                     self.model.can_trash_editions = can_trash_editions;
                     self.model.can_fix_tags = can_fix_tags;
                     self.model.can_list_tag_queue = can_list_tag_queue;
+                    self.model.tag_batch_actions = tag_batch_actions;
                     self.model.can_write_tags = can_write_tags;
                     self.model.tag_changes = None;
                     self.model.connected = true;
@@ -913,7 +922,9 @@ impl eframe::App for App {
                     self.model.editions = None;
                     self.model.can_fix_tags = false;
                     self.model.can_list_tag_queue = false;
+                    self.model.tag_batch_actions = TagBatchActions::default();
                     self.model.tag_queue = None;
+                    self.tag_batch_undo = None;
                     if !self.model.can_write_tags {
                         self.model.tag_search = None;
                     }

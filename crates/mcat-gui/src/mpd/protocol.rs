@@ -413,6 +413,7 @@ pub struct TagBatch {
     pub review: u64,
     pub failed: u64,
     pub skipped: u64,
+    pub undo_remaining: Option<u64>,
     pub current: Option<(String, String)>,
 }
 
@@ -439,6 +440,7 @@ impl TagQueue {
                             "review" => batch.review = tag_number(&value)?,
                             "failed" => batch.failed = tag_number(&value)?,
                             "skipped" => batch.skipped = tag_number(&value)?,
+                            "undo_remaining" => batch.undo_remaining = Some(tag_number(&value)?),
                             "current_artist" => batch.current.get_or_insert_default().0 = value,
                             "current_album" => batch.current.get_or_insert_default().1 = value,
                             _ => {}
@@ -998,6 +1000,7 @@ mod tests {
                         review: 4,
                         failed: 5,
                         skipped: 6,
+                        undo_remaining: Some(2),
                         current: Some(("The Beatles".into(), "Abbey Road".into())),
                     },
                     TagBatch {
