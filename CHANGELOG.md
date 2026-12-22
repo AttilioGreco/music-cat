@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0 - 2026-12-22
+
 First release, with packages for Linux, Windows and Macs with Apple Silicon.
 
 - A window (`mcat-gui`), a background service (`mcatd`) and a command-line tool (`mcat`).
