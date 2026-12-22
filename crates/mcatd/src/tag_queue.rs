@@ -659,8 +659,8 @@ impl Server {
             .iter()
             .map(|track| self.music_dir.join(&track.path))
             .collect();
-        let directory = self.music_dir.join(directory);
-        if art::has_cover(&directory, &songs)? {
+        let album_path = self.music_dir.join(directory);
+        if art::has_cover(&album_path, &songs)? {
             return Ok(());
         }
         let Some(image) =
@@ -669,15 +669,22 @@ impl Server {
         else {
             return Ok(());
         };
-        // Recorded so that undoing the batch can trash what it added.
-        if let Some(saved) = art::save_cover(&directory, &image)?
-            && let Some(relative) = saved
-                .strip_prefix(&self.music_dir)
-                .ok()
-                .and_then(std::path::Path::to_str)
-        {
-            library.record_tag_cover(job, relative, &image)?;
+        let (temp, target) = art::stage_cover(&album_path, &image)?;
+        let relative = target
+            .strip_prefix(&self.music_dir)?
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("cover path is not UTF-8"))?;
+        // Keep the record and publication together with respect to batch undo.
+        let control = self.tag_queue.control.lock().unwrap();
+        if control.undo.is_some() || cancelled(cancel) {
+            return Ok(());
         }
+        library.record_tag_cover(job, relative, &image)?;
+        let published = art::save_cover(temp, &target);
+        if !matches!(published, Ok(true)) {
+            library.clear_tag_cover(job)?;
+        }
+        published?;
         Ok(())
     }
 

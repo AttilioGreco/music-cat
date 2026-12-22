@@ -1,4 +1,9 @@
-use std::{collections::BTreeSet, fs, io, path::Path};
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::{self, Read},
+    path::{Component, Path},
+};
 
 use rusqlite::{
     Connection, OptionalExtension, Row, TransactionBehavior, params,
@@ -693,11 +698,22 @@ impl Library {
         Ok((undo, operations))
     }
 
-    /// Remembers the cover a job downloaded, so undoing its batch can trash it unchanged.
+    /// Commits the cover record before publication, so batch undo can find it after a crash.
     pub fn record_tag_cover(&self, job: i64, path: &str, image: &[u8]) -> Result<()> {
-        self.conn.execute(
+        let updated = self.conn.execute(
             "UPDATE tag_jobs SET cover_path = ?2, cover_hash = ?3 WHERE id = ?1",
             params![job, path, Sha256::digest(image).as_slice()],
+        )?;
+        if updated == 0 {
+            return Err(Error::TagQueue(format!("tag job {job} is missing")));
+        }
+        Ok(())
+    }
+
+    pub fn clear_tag_cover(&self, job: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tag_jobs SET cover_path = NULL, cover_hash = NULL WHERE id = ?1",
+            [job],
         )?;
         Ok(())
     }
@@ -712,8 +728,8 @@ impl Library {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Trashes the covers of `batch` that still hold the downloaded bytes. A cover that
-    /// changed or vanished stays and is listed as kept; neither is looked at again.
+    /// Trashes unchanged covers of `batch`, reports unsafe or changed covers as kept,
+    /// and clears records for missing covers.
     // ponytail: undoing the undo does not bring a trashed cover back.
     pub fn trash_tag_covers(
         &self,
@@ -728,14 +744,18 @@ impl Library {
             .query_map([batch], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<rusqlite::Result<Vec<(i64, String, Vec<u8>)>>>()?;
         for (job, path, hash) in covers {
-            let file = self.root.join(&path);
-            let unchanged =
-                fs::read(&file).is_ok_and(|bytes| Sha256::digest(bytes)[..] == hash[..]);
-            if unchanged && trash(&file).is_ok() {
-                self.conn.execute(
-                    "UPDATE tag_jobs SET cover_path = NULL, cover_hash = NULL WHERE id = ?1",
-                    [job],
-                )?;
+            let relative = Path::new(&path);
+            let file = self.root.join(relative);
+            let clear = match cover_metadata(&self.root, relative) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+                Ok(Some(before)) => {
+                    cover_unchanged(&self.root, relative, &file, &before, &hash)
+                        && trash(&file).is_ok()
+                }
+                _ => false,
+            };
+            if clear {
+                self.clear_tag_cover(job)?;
             } else {
                 self.conn
                     .execute("UPDATE tag_jobs SET cover_hash = NULL WHERE id = ?1", [job])?;
@@ -760,6 +780,65 @@ impl Library {
         let rows = query.query_map([batch], |row| row.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+}
+
+// Check each directory before descending so even a dangling symlink is treated as kept.
+fn cover_metadata(root: &Path, relative: &Path) -> io::Result<Option<fs::Metadata>> {
+    let mut path = root.to_owned();
+    let mut components = relative.components().peekable();
+    while let Some(Component::Normal(name)) = components.next() {
+        path.push(name);
+        let metadata = path.symlink_metadata()?;
+        if components.peek().is_none() {
+            return Ok(metadata.is_file().then_some(metadata));
+        }
+        if !metadata.is_dir() {
+            break;
+        }
+    }
+    Ok(None)
+}
+
+fn cover_unchanged(
+    root: &Path,
+    relative: &Path,
+    path: &Path,
+    before: &fs::Metadata,
+    hash: &[u8],
+) -> bool {
+    (|| -> io::Result<bool> {
+        let mut file = fs::File::open(path)?;
+        let opened = file.metadata()?;
+        if !same_cover_metadata(before, &opened) {
+            return Ok(false);
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        if Sha256::digest(bytes)[..] != *hash {
+            return Ok(false);
+        }
+        Ok(cover_metadata(root, relative)?
+            .is_some_and(|after| same_cover_metadata(&opened, &after)))
+    })()
+    .unwrap_or(false)
+}
+
+fn same_cover_metadata(before: &fs::Metadata, after: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (
+            before.dev(),
+            before.ino(),
+            before.ctime(),
+            before.ctime_nsec(),
+        ) != (after.dev(), after.ino(), after.ctime(), after.ctime_nsec())
+        {
+            return false;
+        }
+    }
+    before.len() == after.len()
+        && matches!((before.modified(), after.modified()), (Ok(a), Ok(b)) if a == b)
 }
 
 fn read_batch_summary(row: &Row<'_>) -> rusqlite::Result<TagBatchSummary> {

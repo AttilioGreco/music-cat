@@ -295,9 +295,11 @@ pub(crate) fn has_cover(dir: &Path, songs: &[PathBuf]) -> io::Result<bool> {
         .any(|folder| scan_covers(folder, true, None).is_ok_and(|cover| cover.is_some())))
 }
 
-/// Saves a downloaded JPEG or PNG as `cover.*` without replacing a file that is already there.
-/// Returns the path written, or None if the file existed.
-pub(crate) fn save_cover(dir: &Path, image: &[u8]) -> io::Result<Option<PathBuf>> {
+/// Stages a downloaded JPEG or PNG in the album and returns its intended destination.
+pub(crate) fn stage_cover(
+    dir: &Path,
+    image: &[u8],
+) -> io::Result<(tempfile::NamedTempFile, PathBuf)> {
     let name = if image.starts_with(&[0xff, 0xd8, 0xff]) {
         "cover.jpg"
     } else if image.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -308,23 +310,39 @@ pub(crate) fn save_cover(dir: &Path, image: &[u8]) -> io::Result<Option<PathBuf>
             "cover is not a JPEG or PNG image",
         ));
     };
-    let target = dir.join(name);
-    let temp = dir.join(format!(".{name}.tmp"));
-    let result = (|| {
-        let mut file = File::create(&temp)?;
-        file.write_all(image)?;
-        file.sync_all()?;
-        // ponytail: the check and the rename are not atomic; hard_link would be, but fails on
-        // FAT and some network mounts. The tag worker is the only writer of cover files.
-        if target.try_exists()? {
-            return Ok(None);
+    // NamedTempFile creates a random path with create_new and cleans up on drop.
+    let mut temp = tempfile::Builder::new()
+        .prefix(".cover-")
+        .suffix(".tmp")
+        .tempfile_in(dir)?;
+    temp.write_all(image)?;
+    // tempfile creates 0600, but the cover must be readable like any other file in the album.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
+    }
+    temp.as_file().sync_all()?;
+    Ok((temp, dir.join(name)))
+}
+
+/// Publishes the staged cover only when the destination is free and the filesystem supports links.
+pub(crate) fn save_cover(temp: tempfile::NamedTempFile, target: &Path) -> io::Result<bool> {
+    let (file, path) = temp.into_parts();
+    drop(file);
+    match fs::hard_link(&path, target) {
+        Ok(()) => Ok(true),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(false)
         }
-        fs::rename(&temp, &target)?;
-        Ok(Some(target))
-    })();
-    // Nothing is left behind after a rename, so this only cleans up the other paths.
-    let _ = fs::remove_file(&temp);
-    result
+        Err(error) => Err(error),
+    }
 }
 
 struct EmbeddedProbe {
@@ -434,6 +452,46 @@ mod tests {
         picture::{MimeType, Picture},
         tag::{Accessor, Tag, TagExt, TagType},
     };
+
+    const JPEG: &[u8] = b"\xff\xd8\xff\xe0 jpeg";
+
+    #[test]
+    fn save_cover_leaves_existing_temp_and_destination_files_untouched() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let old_temp = dir.path().join(".cover.jpg.tmp");
+        fs::write(&old_temp, b"existing temp")?;
+        let (temp, target) = stage_cover(dir.path(), JPEG)?;
+        let staged = temp.path().to_owned();
+        fs::write(&target, b"existing cover")?;
+        assert!(!save_cover(temp, &target)?);
+        assert_eq!(fs::read(old_temp)?, b"existing temp");
+        assert_eq!(fs::read(target)?, b"existing cover");
+        assert!(!staged.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_cover_leaves_temp_and_dangling_destination_symlinks_untouched() -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir()?;
+        let song = dir.path().join("song.mp3");
+        let old_temp = dir.path().join(".cover.jpg.tmp");
+        fs::write(&song, b"music")?;
+        symlink(&song, &old_temp)?;
+        let (temp, target) = stage_cover(dir.path(), JPEG)?;
+        let staged = temp.path().to_owned();
+        let missing = dir.path().join("missing.jpg");
+        symlink(&missing, &target)?;
+        assert!(!save_cover(temp, &target)?);
+        assert_eq!(fs::read_link(old_temp)?, song);
+        assert_eq!(fs::read(song)?, b"music");
+        assert_eq!(fs::read_link(target)?, missing);
+        assert!(!missing.exists());
+        assert!(!staged.exists());
+        Ok(())
+    }
 
     fn write_song(path: &Path, album: &str, artist: &str, embedded: bool) -> anyhow::Result<()> {
         fs::write(

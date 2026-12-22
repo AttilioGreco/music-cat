@@ -1295,6 +1295,51 @@ async fn tag_queue_downloads_a_missing_cover_for_written_and_unchanged_albums() 
 }
 
 #[tokio::test]
+async fn tag_queue_records_cover_before_publishing() {
+    let stub = Stub::with_bodies(good_replies().into());
+    let (_temp, server) = album(&stub);
+    let server = with_covers(&server, &stub, Some(JPEG), false);
+    let db = rusqlite::Connection::open(&server.db_path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_cover_record BEFORE UPDATE OF cover_path ON tag_jobs
+         WHEN NEW.cover_path IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'cover record rejected'); END;",
+    )
+    .unwrap();
+    let batch = enqueue(&server);
+    let _worker = server.start_tag_worker().unwrap();
+    job(&server, batch, TagJobStatus::Written).await;
+    worker_idle(&server).await;
+    let folder = server.music_dir.join("records");
+    assert!(!folder.join("cover.jpg").exists());
+    assert!(fs::read_dir(folder).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp")
+    }));
+}
+
+#[tokio::test]
+async fn tag_queue_clears_cover_record_when_publication_is_blocked() {
+    let stub = Stub::with_bodies(good_replies().into());
+    let (_temp, server) = album(&stub);
+    let cover = server.music_dir.join("records/cover.jpg");
+    // A directory is not a cover for has_cover, yet hard_link cannot replace it.
+    fs::create_dir(&cover).unwrap();
+    let server = with_covers(&server, &stub, Some(JPEG), false);
+    let batch = enqueue(&server);
+    let _worker = server.start_tag_worker().unwrap();
+    job(&server, batch, TagJobStatus::Written).await;
+    worker_idle(&server).await;
+    assert!(cover.is_dir());
+    let library = Library::open(&server.db_path, &server.music_dir).unwrap();
+    assert!(library.tag_batch_covers(batch, false).unwrap().is_empty());
+    assert!(library.tag_batch_covers(batch, true).unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn tag_queue_keeps_existing_covers_and_ignores_bad_or_failed_downloads() {
     // (existing file, downloaded bytes, download fails, expected files)
     let png: &[u8] = b"\x89PNG\r\n\x1a\n png";
@@ -1425,4 +1470,26 @@ async fn tag_queue_undo_batch_keeps_a_cover_changed_after_the_download() {
             .unwrap()
             .contains("cover_kept: records/cover.jpg\n")
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tag_queue_undo_batch_keeps_a_cover_behind_a_symlinked_album_directory() {
+    let (_temp, server, batch, _worker) = cover_batch(true).await;
+    let folder = server.music_dir.join("records");
+    let moved = server.music_dir.join("moved");
+    fs::rename(&folder, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &folder).unwrap();
+    assert!(undo_trashing(&server, batch).await.is_empty());
+    assert!(moved.join("cover.jpg").exists());
+}
+
+#[tokio::test]
+async fn tag_queue_undo_batch_ignores_a_cover_that_is_already_gone() {
+    let (_temp, server, batch, _worker) = cover_batch(true).await;
+    fs::remove_file(server.music_dir.join("records/cover.jpg")).unwrap();
+    assert!(undo_trashing(&server, batch).await.is_empty());
+    let library = Library::open(&server.db_path, &server.music_dir).unwrap();
+    assert!(library.tag_batch_covers(batch, false).unwrap().is_empty());
+    assert!(library.tag_batch_covers(batch, true).unwrap().is_empty());
 }
