@@ -6,6 +6,18 @@ import artist from '../assets/artist.png';
 import queue from '../assets/queue.png';
 
 const repo = 'https://github.com/AttilioGreco/music-cat';
+const jsonLd = JSON.stringify({
+	'@context': 'https://schema.org',
+	'@type': 'SoftwareApplication',
+	name: 'music-cat',
+	applicationCategory: 'MultimediaApplication',
+	operatingSystem: 'Linux, macOS, Windows',
+	offers: { '@type': 'Offer', price: 0, priceCurrency: 'USD' },
+	license: 'https://spdx.org/licenses/MIT.html',
+	url: 'https://music-cat.crazylinux.it/',
+	codeRepository: repo,
+	sameAs: [repo],
+});
 const widths = [640, 960, 1280];
 const features = [
 	['Keeps playing with the window closed', 'A small background service owns the library, the queue and the sound. The window is only a view on top of it: open it, close it, the music goes on.'],
@@ -15,6 +27,7 @@ const features = [
 ];
 ---
 <Base title="music-cat: a music player for the files you own" description="A music player for Linux, Windows and Mac, for the music files you own. It runs in the background, plays on your computer or on Sonos, and works with MPD clients.">
+	<script slot="head" type="application/ld+json" set:html={jsonLd} />
 	<section class="py-10">
 		<h1 class="max-w-3xl text-4xl font-bold tracking-tight sm:text-5xl">A music player for the files you own.</h1>
 		<p class="mt-5 max-w-2xl text-lg text-muted">
