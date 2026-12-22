@@ -118,7 +118,7 @@ impl Search {
     }
 
     /// Maps each surviving path to its (group, song) so editions can tell byte-identical files apart.
-    /// Files touched since the scan started are left out: the scan's hash no longer vouches for them.
+    /// Files changed since the scan started are left out: the scan's hash no longer vouches for them.
     /// `None` while the scan has no complete result.
     pub(super) fn identical_ids(&self, root: &Path) -> Option<HashMap<&str, (usize, usize)>> {
         let started = UNIX_EPOCH + Duration::from_nanos(self.id);
@@ -132,13 +132,13 @@ impl Search {
                         copies
                             .paths
                             .iter()
-                            .map(move |path| (path, copies.size, (group, song)))
+                            .map(move |path| (path, copies, (group, song)))
                     })
             });
             songs
-                .filter(|(path, size, _)| {
+                .filter(|(path, copies, _)| {
                     !self.removed.contains(*path)
-                        && untouched_since(&root.join(path), *size, started)
+                        && still_identical(&root.join(path), copies, started)
                 })
                 .map(|(path, _, id)| (path.as_str(), id))
                 .collect()
@@ -763,19 +763,34 @@ pub(super) fn real_dir(path: &Path) -> bool {
         && path.canonicalize().is_ok_and(|canonical| canonical == path)
 }
 
-fn untouched_since(path: &Path, size: u64, since: SystemTime) -> bool {
+/// File times come from a clock that advances in ticks, and some file systems keep them in
+/// whole seconds: this close to the scan's start they cannot tell before from after.
+const RACY: Duration = Duration::from_secs(2);
+
+/// Whether the file still has the content the scan hashed. Its times decide when they are
+/// clearly before or after the scan's start; in between the file is hashed again.
+fn still_identical(path: &Path, song: &dupes::Song, since: SystemTime) -> bool {
     let Ok(Some(metadata)) = dupes::file_metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = metadata.modified() else {
         return false;
     };
     #[cfg(unix)]
     let changed = {
         use std::os::unix::fs::MetadataExt;
         let ctime = Duration::new(metadata.ctime().max(0) as u64, metadata.ctime_nsec() as u32);
-        UNIX_EPOCH + ctime > since
+        modified.max(UNIX_EPOCH + ctime)
     };
     #[cfg(not(unix))]
-    let changed = false;
-    metadata.len() == size && !changed && metadata.modified().is_ok_and(|time| time <= since)
+    let changed = modified;
+    if metadata.len() != song.size || changed > since + RACY {
+        false
+    } else if changed + RACY <= since {
+        true
+    } else {
+        dupes::hash_file(path).is_ok_and(|hash| hash == song.hash)
+    }
 }
 
 pub(super) fn identical_files(path: &Path, kept: &Path) -> bool {
