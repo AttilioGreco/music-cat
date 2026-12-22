@@ -12,7 +12,7 @@ use eframe::egui::{
 use crate::{
     mpd::{
         Action, Album, AlbumKey, Artist, Client, DaemonInfo, Event, Output, Playback,
-        PlaylistTrack, QueueSong, Song, Status,
+        PlaylistTrack, QueueSong, Song, Status, TagBatchActions,
     },
     screenshot::Screenshot,
     service, theme,
@@ -24,6 +24,7 @@ mod artists;
 mod covers;
 mod duplicates;
 mod editions;
+mod jobs;
 mod playlists;
 mod queue;
 mod search;
@@ -42,6 +43,7 @@ enum View {
     Artist(String),
     Search,
     Duplicates,
+    TagQueue,
     Playlist(String),
 }
 
@@ -54,6 +56,7 @@ impl View {
             Self::Artists => "Artists",
             Self::Search => "Search",
             Self::Duplicates => "Duplicates",
+            Self::TagQueue => "Tag queue",
             Self::Artist(name) | Self::Playlist(name) => name,
         }
     }
@@ -77,7 +80,14 @@ struct Model {
     can_trash_editions: bool,
     editions: Option<crate::mpd::Editions>,
     can_fix_tags: bool,
+    can_queue_tags: bool,
+    can_list_tag_queue: bool,
+    tag_batch_actions: TagBatchActions,
+    can_write_tags: bool,
+    tag_queue: Option<crate::mpd::TagQueue>,
     tag_search: Option<crate::mpd::TagSearch>,
+    tag_changes: Option<Vec<crate::mpd::TagChange>>,
+    tag_change: Option<crate::mpd::TagChange>,
     albums: Option<Arc<Vec<Album>>>,
     artists: Option<Result<Arc<Vec<Artist>>, String>>,
     playlist: Option<PlaylistData>,
@@ -108,6 +118,7 @@ pub struct App {
     duplicates: duplicates::State,
     editions: editions::State,
     tags: tags::State,
+    tag_batch_undo: Option<jobs::UndoConfirmation>,
     show_editions: bool,
     covers: covers::Covers,
     model: Model,
@@ -126,6 +137,8 @@ pub struct App {
     renamed: Option<(String, String)>,
     drag: Option<playlists::Drag>,
     toast: Option<(String, Instant)>,
+    tag_force: bool,
+    tag_all_dialog: bool,
     screenshot: Option<Screenshot>,
 }
 
@@ -155,6 +168,8 @@ impl App {
             View::Artists
         } else if matches!(startup.as_str(), "duplicates" | "editions") {
             View::Duplicates
+        } else if startup == "tag-queue" {
+            View::TagQueue
         } else {
             View::Home
         };
@@ -173,6 +188,7 @@ impl App {
             duplicates: duplicates::State::default(),
             editions: editions::State::default(),
             tags: tags::State::default(),
+            tag_batch_undo: None,
             show_editions: startup == "editions",
             covers: covers::Covers::default(),
             model: Model::default(),
@@ -191,6 +207,8 @@ impl App {
             renamed: None,
             drag: None,
             toast: None,
+            tag_force: false,
+            tag_all_dialog: false,
             screenshot: Screenshot::from_env(),
         };
         app.start_service(ctx);
@@ -216,6 +234,7 @@ impl App {
             self.artists.invalidate();
             self.duplicates.job.dialog = None;
             self.editions.job.dialog = None;
+            self.tag_batch_undo = None;
             self.search.focus = view == View::Search;
             self.history.push(std::mem::replace(&mut self.view, view));
         }
@@ -228,6 +247,7 @@ impl App {
             self.artists.invalidate();
             self.duplicates.job.dialog = None;
             self.editions.job.dialog = None;
+            self.tag_batch_undo = None;
             self.search.focus = view == View::Search;
             self.view = view;
         }
@@ -285,6 +305,18 @@ impl App {
             && nav_item(ui, icon::COPY, "Duplicates", self.view == View::Duplicates)
         {
             self.navigate(View::Duplicates);
+        }
+        if self.model.can_list_tag_queue
+            && nav_item(
+                ui,
+                icon::QUEUE,
+                View::TagQueue.title(),
+                self.view == View::TagQueue,
+            )
+            && self.view != View::TagQueue
+        {
+            self.dispatch(Action::LoadTagQueue);
+            self.navigate(View::TagQueue);
         }
 
         ui.add_space(theme::SECTION_GAP);
@@ -718,8 +750,10 @@ impl App {
     }
 
     fn draw(&mut self, ui: &mut Ui) {
-        let trash_dialog =
-            self.duplicates.job.dialog.is_some() || self.editions.job.dialog.is_some();
+        let trash_dialog = self.duplicates.job.dialog.is_some()
+            || self.editions.job.dialog.is_some()
+            || self.tag_batch_undo.is_some()
+            || self.tag_all_dialog;
         if self.dialog.is_none()
             && !trash_dialog
             && !self.history.is_empty()
@@ -813,12 +847,16 @@ impl App {
                     View::Playlist(name) => self.playlist_page(ui, &name),
                     View::Search => self.search_page(ui),
                     View::Duplicates => self.duplicates_page(ui),
+                    View::TagQueue => self.tag_queue_page(ui),
                 }
             });
         self.dialog(ui.ctx());
         self.about_dialog(ui.ctx());
         self.duplicates_dialog(ui.ctx());
         self.editions_dialog(ui.ctx());
+        self.tag_batch_undo_dialog(ui.ctx());
+        self.tag_all_dialog(ui.ctx());
+        self.tag_dialog(ui.ctx());
         self.show_toast(ui.ctx());
     }
 }
@@ -845,6 +883,10 @@ impl eframe::App for App {
                     can_list_editions,
                     can_trash_editions,
                     can_fix_tags,
+                    can_list_tag_queue,
+                    tag_batch_actions,
+                    can_write_tags,
+                    can_queue_tags,
                     daemon,
                     music_directory,
                 } => {
@@ -854,6 +896,11 @@ impl eframe::App for App {
                     self.model.can_list_editions = can_list_editions;
                     self.model.can_trash_editions = can_trash_editions;
                     self.model.can_fix_tags = can_fix_tags;
+                    self.model.can_list_tag_queue = can_list_tag_queue;
+                    self.model.tag_batch_actions = tag_batch_actions;
+                    self.model.can_write_tags = can_write_tags;
+                    self.model.can_queue_tags = can_queue_tags;
+                    self.model.tag_changes = None;
                     self.model.connected = true;
                     self.model.daemon = daemon;
                     self.model.music_directory = music_directory;
@@ -883,8 +930,16 @@ impl eframe::App for App {
                     self.model.can_trash_editions = false;
                     self.model.editions = None;
                     self.model.can_fix_tags = false;
-                    self.model.tag_search = None;
-                    self.tags.disconnect();
+                    self.model.can_list_tag_queue = false;
+                    self.model.tag_batch_actions = TagBatchActions::default();
+                    self.model.can_queue_tags = false;
+                    self.tag_all_dialog = false;
+                    self.model.tag_queue = None;
+                    self.tag_batch_undo = None;
+                    if !self.model.can_write_tags {
+                        self.model.tag_search = None;
+                    }
+                    self.tags.disconnect(self.model.can_write_tags);
                     self.editions.disconnect();
                     self.discovering = false;
                     self.seek = None;
@@ -966,6 +1021,7 @@ impl eframe::App for App {
                 Event::EditionSongs(group, keep, revision, songs) => {
                     self.editions.receive_songs(group, keep, revision, songs);
                 }
+                Event::TagQueue(queue) => self.model.tag_queue = Some(queue),
                 Event::TagSearch(search) => {
                     self.tags.receive_status(search.as_ref());
                     self.model.tag_search = search;
@@ -977,6 +1033,32 @@ impl eframe::App for App {
                 }
                 Event::TagTracks(search, proposal, result) => {
                     self.tags.receive_tracks(search, proposal, result);
+                }
+                Event::TagChanges(changes, detail) => {
+                    if let Some(change) = &detail {
+                        self.tags.receive_change(change);
+                    }
+                    self.model.tag_changes = Some(changes);
+                    self.model.tag_change = detail;
+                }
+                Event::TagChangeDetail(id, result) => {
+                    self.tags.receive_undo_detail(id, result);
+                }
+                Event::TagChangeStarted(request, result) => {
+                    if result.is_ok() {
+                        self.model.tag_changes = None;
+                    }
+                    self.tags.change_started(request, result);
+                }
+                Event::TagsQueued { queued, done } => {
+                    let skipped = if done > 0 {
+                        format!(", {done} already fixed skipped")
+                    } else {
+                        String::new()
+                    };
+                    let noun = if queued == 1 { "album" } else { "albums" };
+                    let text = format!("{queued} {noun} queued{skipped}");
+                    self.toast = Some((text, Instant::now() + TOAST_DURATION));
                 }
                 Event::Error(error) => self.toast = Some((error, Instant::now() + TOAST_DURATION)),
             }

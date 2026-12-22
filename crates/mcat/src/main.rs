@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 
+mod jobs;
 mod status;
 mod tag;
 
@@ -25,19 +26,24 @@ enum Command {
     Status,
     /// Preview MusicBrainz tag proposals for a folder or song
     Tag(tag::Args),
+    /// Follow and manage the queue of tag fixes
+    Jobs(jobs::Args),
     /// Find and manage duplicate music folders
     Dupes {
         /// Find alternate pressings of the same album
         #[arg(long)]
         editions: bool,
         /// Start a new duplicate search
-        #[arg(long, conflicts_with = "trash")]
+        #[arg(long, conflicts_with = "trash_action")]
         rescan: bool,
         /// Move copies from this group to the trash
-        #[arg(long, value_name = "N")]
+        #[arg(long, value_name = "N", group = "trash_action")]
         trash: Option<usize>,
+        /// Move other copies from every duplicate group to the trash without prompting
+        #[arg(long, group = "trash_action", conflicts_with = "editions")]
+        trash_all: bool,
         /// Keep this numbered root or edition (default 1)
-        #[arg(long, requires = "trash", value_name = "K")]
+        #[arg(long, requires = "trash_action", value_name = "K")]
         keep: Option<usize>,
     },
 }
@@ -83,15 +89,17 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<bool> {
-    let (editions, rescan, trash, keep) = match cli.command {
+    let (editions, rescan, trash, trash_all, keep) = match cli.command {
         Command::Status => return status::run(),
         Command::Tag(args) => return args.run(),
+        Command::Jobs(args) => return args.run(),
         Command::Dupes {
             editions,
             rescan,
             trash,
+            trash_all,
             keep,
-        } => (editions, rescan, trash, keep),
+        } => (editions, rescan, trash, trash_all, keep.unwrap_or(1)),
     };
     let mode = if editions {
         Mode::Editions
@@ -101,7 +109,13 @@ fn run(cli: Cli) -> Result<bool> {
     let mut connection = Connection::connect()?;
     let mut status = connection.status(mode)?;
     if let Some(index) = trash {
-        return trash_group(&mut connection, mode, &status, index, keep.unwrap_or(1));
+        return trash_group(&mut connection, mode, &status, index, keep);
+    }
+    if trash_all {
+        let scan = finished_scan(mode, &status)?;
+        let command = trash_all_command(&status, scan, keep)?;
+        ensure_trash_command(&mut connection, "mcat_dupes_trash_all")?;
+        return run_trash(&mut connection, mode, scan, &command);
     }
 
     if !rescan && status.state == State::Done {
@@ -221,13 +235,7 @@ fn trash_group(
 ) -> Result<bool> {
     let label = mode.label();
     let invocation = mode.invocation();
-    ensure!(
-        status.state == State::Done,
-        "No finished {label} search. Run {invocation} first."
-    );
-    let scan = status
-        .scan
-        .with_context(|| format!("Missing {label} search ID"))?;
+    let scan = finished_scan(mode, status)?;
     let group = status
         .groups
         .iter()
@@ -246,21 +254,15 @@ fn trash_group(
     };
 
     let command = format!("{}_trash", mode.prefix());
-    let advertised = format!("command: {command}");
-    ensure!(
-        connection
-            .command("commands")?
-            .iter()
-            .any(|line| line == &advertised),
-        "This server does not offer {command} on this connection. Run mcat on the daemon host."
-    );
+    ensure_trash_command(connection, &command)?;
 
-    let keep = if let Some(edition) = edition {
+    let request = if let Some(edition) = edition {
         print_edition_trash(group, edition);
-        edition.index
+        edition_trash_command(scan, group, edition)
     } else {
-        print_dupe_trash(connection, scan, group, keep - 1)?;
-        keep - 1
+        let keep = keep - 1;
+        print_dupe_trash(connection, scan, group, keep)?;
+        format!("{command} {scan} {index} {keep}")
     };
     println!("You can restore them from the trash. Disk space is freed when you empty it.");
     print!("Move to trash? [y/N] ");
@@ -274,7 +276,63 @@ fn trash_group(
         return Ok(true);
     }
 
-    connection.command(&format!("{command} {scan} {index} {keep}"))?;
+    run_trash(connection, mode, scan, &request)
+}
+
+fn edition_trash_command(scan: u64, group: &Group, kept: &Edition) -> String {
+    use std::fmt::Write as _;
+
+    let mut command = format!("mcat_editions_trash {scan} {} {}", group.index, kept.index);
+    for edition in &group.editions {
+        write!(command, " {}", edition.index).unwrap();
+    }
+    command
+}
+
+fn finished_scan(mode: Mode, status: &Status) -> Result<u64> {
+    let label = mode.label();
+    let invocation = mode.invocation();
+    ensure!(
+        status.state == State::Done,
+        "No finished {label} search. Run {invocation} first."
+    );
+    status
+        .scan
+        .with_context(|| format!("Missing {label} search ID"))
+}
+
+fn trash_all_command(status: &Status, scan: u64, keep: usize) -> Result<String> {
+    use std::fmt::Write as _;
+
+    ensure!(!status.groups.is_empty(), "No duplicate groups to trash.");
+    let mut command = format!("mcat_dupes_trash_all {scan}");
+    for group in &status.groups {
+        ensure!(
+            (1..=group.roots.len()).contains(&keep),
+            "--keep {keep} is out of range for duplicate group [{}]. Choose a root from 1 to {}.",
+            group.index,
+            group.roots.len()
+        );
+        write!(command, " {}:{}", group.index, keep - 1)?;
+    }
+    Ok(command)
+}
+
+fn ensure_trash_command(connection: &mut Connection, command: &str) -> Result<()> {
+    let advertised = format!("command: {command}");
+    ensure!(
+        connection
+            .command("commands")?
+            .iter()
+            .any(|line| line == &advertised),
+        "This server does not offer {command} on this connection. Run mcat on the daemon host."
+    );
+    Ok(())
+}
+
+fn run_trash(connection: &mut Connection, mode: Mode, scan: u64, command: &str) -> Result<bool> {
+    let label = mode.label();
+    connection.command(command)?;
     let status = connection.status(mode)?;
     let status = wait(connection, mode, status)?;
     ensure!(
@@ -303,8 +361,11 @@ fn trash_group(
             "Nothing was moved: the edition to keep has damaged songs. Choose another one with --keep."
         );
     }
+    if status.stopped {
+        println!("Stopped before the end: some copies were not moved.");
+    }
     ensure_done(status.state, "Moving to trash")?;
-    Ok(status.skipped.is_empty())
+    Ok(status.skipped.is_empty() && !status.stopped)
 }
 
 fn print_dupe_trash(
@@ -589,13 +650,13 @@ impl fmt::Display for Ack {
         } else if (self.code(4) || self.code(5))
             && matches!(
                 self.command.as_str(),
-                "mcat_dupes_trash" | "mcat_editions_trash"
+                "mcat_dupes_trash" | "mcat_dupes_trash_all" | "mcat_editions_trash"
             )
         {
-            let items = if self.command == "mcat_dupes_trash" {
-                "duplicates"
-            } else {
+            let items = if self.command == "mcat_editions_trash" {
                 "editions"
+            } else {
+                "duplicates"
             };
             writeln!(
                 f,
@@ -647,6 +708,7 @@ struct Status {
     done: u64,
     total: u64,
     moved: Option<u64>,
+    stopped: bool,
     skipped: Vec<(String, String)>,
     groups: Vec<Group>,
 }
@@ -750,6 +812,7 @@ impl Status {
                 "done" => status.done = value.parse()?,
                 "total" => status.total = value.parse()?,
                 "moved" => status.moved = Some(value.parse()?),
+                "stopped" => status.stopped = value == "1",
                 "skipped" => skipped = Some(value),
                 "reason" => {
                     if let Some(path) = skipped.take() {
@@ -784,6 +847,94 @@ impl Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_trash_all_flags() {
+        for (flags, keep) in [
+            (&["--trash-all"][..], None),
+            (&["--trash-all", "--keep", "2"], Some(2)),
+        ] {
+            let cli =
+                Cli::try_parse_from(["mcat", "dupes"].into_iter().chain(flags.iter().copied()))
+                    .unwrap();
+            assert!(
+                matches!(cli.command, Command::Dupes { trash_all: true, keep: parsed, .. } if parsed == keep)
+            );
+        }
+        for flags in [
+            &["--trash-all", "--trash", "0"][..],
+            &["--trash-all", "--editions"],
+            &["--trash-all", "--rescan"],
+            &["--keep", "2"],
+        ] {
+            assert!(
+                Cli::try_parse_from(["mcat", "dupes"].into_iter().chain(flags.iter().copied()))
+                    .is_err(),
+                "{flags:?}"
+            );
+        }
+        assert!(
+            Cli::try_parse_from(["mcat", "dupes", "--editions", "--trash", "0", "--keep", "2"])
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn trash_all_command_checks_keep_for_every_group() {
+        let status = Status::parse(
+            Mode::Dupes,
+            [
+                "scan: 42",
+                "state: done",
+                "group: 0",
+                "root: a",
+                "root: b",
+                "root: c",
+                "group: 3",
+                "root: d",
+                "root: e",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            trash_all_command(&status, 42, 1).unwrap(),
+            "mcat_dupes_trash_all 42 0:0 3:0"
+        );
+        assert_eq!(
+            trash_all_command(&status, 42, 2).unwrap(),
+            "mcat_dupes_trash_all 42 0:1 3:1"
+        );
+        assert_eq!(
+            trash_all_command(&status, 42, 3).unwrap_err().to_string(),
+            "--keep 3 is out of range for duplicate group [3]. Choose a root from 1 to 2."
+        );
+    }
+
+    #[test]
+    fn edition_trash_command_includes_displayed_indices() {
+        let status = Status::parse(
+            Mode::Editions,
+            [
+                "scan: 42",
+                "state: done",
+                "group: 3",
+                "edition: 2",
+                "folder: USA",
+                "edition: 5",
+                "folder: Japan",
+                "group: 4",
+                "edition: 0",
+                "folder: Other",
+            ],
+        )
+        .unwrap();
+        let group = &status.groups[0];
+        let kept = group.edition_to_keep(2).unwrap();
+        assert_eq!(
+            edition_trash_command(42, group, kept),
+            "mcat_editions_trash 42 3 5 2 5"
+        );
+    }
 
     #[test]
     fn parses_groups_and_skipped_paths() {

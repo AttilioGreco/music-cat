@@ -5,6 +5,7 @@ use std::{
     future::poll_fn,
     io,
     net::IpAddr,
+    panic,
     path::PathBuf,
     str::FromStr,
     sync::{Arc, LazyLock, Mutex},
@@ -28,7 +29,7 @@ use tokio::{
 use crate::{
     http::{self, Media},
     local::{CallbackGuard, LocalOutput, PlaybackSync},
-    musicbrainz,
+    metadata::Backend,
     output::{NullOutput, Output, OutputEvent},
     player::Player,
     sonos,
@@ -42,6 +43,10 @@ mod dupes;
 mod editions;
 #[path = "playlists.rs"]
 mod playlists;
+#[path = "tag_queue.rs"]
+mod tag_queue;
+#[path = "tag_queue_commands.rs"]
+mod tag_queue_commands;
 #[path = "tagger.rs"]
 mod tagger;
 
@@ -87,15 +92,27 @@ const COMMANDS: &[(&str, usize, usize)] = &[
     ("mcat_dupes_scan", 0, 0),
     ("mcat_dupes_songs", 2, 2),
     ("mcat_dupes_trash", 3, 3),
+    ("mcat_dupes_trash_all", 2, MANY),
     ("mcat_editions", 0, 0),
     ("mcat_editions_cancel", 0, 0),
     ("mcat_editions_scan", 0, 0),
     ("mcat_editions_songs", 3, 3),
-    ("mcat_editions_trash", 3, 3),
+    ("mcat_editions_trash", 4, MANY),
     ("mcat_tag", 0, 1),
+    ("mcat_tag_apply", 2, 2),
     ("mcat_tag_cancel", 1, 1),
+    ("mcat_tag_changes", 0, 1),
+    ("mcat_tag_jobs", 0, 3),
+    ("mcat_tag_jobs_resume", 1, 1),
+    ("mcat_tag_jobs_retry", 1, 1),
+    ("mcat_tag_jobs_stop", 1, 1),
+    ("mcat_tag_queue", 3, MANY),
+    ("mcat_tag_queue_all", 0, 1),
+    ("mcat_tag_queue_folders", 1, MANY),
     ("mcat_tag_search", 1, 9),
     ("mcat_tag_tracks", 2, 2),
+    ("mcat_tag_undo", 1, 1),
+    ("mcat_tag_undo_batch", 1, 1),
     ("mcat_version", 0, 0),
     ("move", 2, 2),
     ("moveid", 2, 2),
@@ -175,6 +192,8 @@ struct State {
     last_scan: Option<SystemTime>,
     scanning: bool,
     pending_scan: Option<bool>,
+    tag_change: Option<i64>,
+    tag_recovery_pending: bool,
 }
 
 struct OutputSlot {
@@ -201,10 +220,11 @@ pub(crate) struct Server {
     dupes: Mutex<Option<dupes::Search>>,
     editions: Mutex<editions::Search>,
     tag_search: Mutex<Option<tagger::Search>>,
+    tag_queue: tag_queue::Queue,
     // Extension events must not wake bare idle, even if the standard event queue lags.
     dupes_events: watch::Sender<()>,
     tag_events: watch::Sender<()>,
-    musicbrainz: musicbrainz::Client,
+    metadata: Box<dyn Backend>,
     transitions: Arc<Mutex<()>>,
     local: Option<Arc<PlaybackSync>>,
     sonos: Option<SonosDiscovery>,
@@ -297,34 +317,7 @@ pub struct ServerPaths {
     pub music_dir: PathBuf,
     pub playlist_dir: PathBuf,
     pub config_path: Option<PathBuf>,
-    pub musicbrainz: Option<musicbrainz::Client>,
-}
-
-pub async fn serve(
-    listener: TcpListener,
-    library: Library,
-    db_path: PathBuf,
-    music_dir: PathBuf,
-    last_scan: Option<SystemTime>,
-    output_config: impl Into<OutputsConfig>,
-    media: Option<(TcpListener, Arc<Media>)>,
-) -> io::Result<()> {
-    let playlist_dir = db_path.with_file_name("playlists");
-    serve_with_paths(
-        listener,
-        library,
-        ServerPaths {
-            db_path,
-            music_dir,
-            playlist_dir,
-            config_path: None,
-            musicbrainz: None,
-        },
-        last_scan,
-        output_config,
-        media,
-    )
-    .await
+    pub metadata: Box<dyn Backend>,
 }
 
 pub async fn serve_with_paths(
@@ -361,6 +354,7 @@ pub async fn serve_with_paths(
     if last_scan.is_none() {
         server.start_scan(false);
     }
+    let _tag_worker = server.start_tag_worker()?;
     let mut watcher = tokio::task::JoinSet::new();
     let watch_server = Arc::clone(&server);
     watcher.spawn(async move {
@@ -407,7 +401,7 @@ pub async fn serve_with_paths(
 }
 
 fn create_server(
-    library: Library,
+    mut library: Library,
     paths: ServerPaths,
     last_scan: Option<SystemTime>,
     output_config: OutputsConfig,
@@ -418,14 +412,9 @@ fn create_server(
         music_dir,
         playlist_dir,
         config_path,
-        musicbrainz,
+        metadata,
     } = paths;
-    let musicbrainz = match musicbrainz {
-        Some(client) => client,
-        None => {
-            musicbrainz::Client::new(&musicbrainz::Config::default()).map_err(io::Error::other)?
-        }
-    };
+    let tag_recovery_pending = tag_queue::recover(&mut library).is_err();
     let music_dir = std::path::absolute(music_dir)?;
     let playlists = playlists::Store::new(playlist_dir)?;
     let (events, _) = broadcast::channel(64);
@@ -479,13 +468,16 @@ fn create_server(
             last_scan,
             scanning: false,
             pending_scan: None,
+            tag_change: None,
+            tag_recovery_pending,
         }),
         dupes: Mutex::default(),
         editions: Mutex::default(),
         tag_search: Mutex::default(),
+        tag_queue: tag_queue::Queue::default(),
         dupes_events: watch::Sender::new(()),
         tag_events: watch::Sender::new(()),
-        musicbrainz,
+        metadata,
         transitions,
         local,
         sonos,
@@ -505,11 +497,23 @@ fn local_only(command: &str) -> bool {
         command,
         "config"
             | "mcat_dupes_trash"
+            | "mcat_dupes_trash_all"
             | "mcat_editions_trash"
             | "mcat_tag"
+            | "mcat_tag_apply"
             | "mcat_tag_cancel"
+            | "mcat_tag_changes"
+            | "mcat_tag_jobs"
+            | "mcat_tag_jobs_resume"
+            | "mcat_tag_jobs_retry"
+            | "mcat_tag_jobs_stop"
+            | "mcat_tag_queue"
+            | "mcat_tag_queue_all"
+            | "mcat_tag_queue_folders"
             | "mcat_tag_search"
             | "mcat_tag_tracks"
+            | "mcat_tag_undo"
+            | "mcat_tag_undo_batch"
             | "mcat_version"
     )
 }
@@ -731,7 +735,11 @@ fn parse_args(command: &str, input: &str) -> Result<Vec<String>> {
     };
     let args = tokenize(input)?;
     if !(*min..=*max).contains(&args.len()) {
-        return Err(Error::arg("wrong number of arguments"));
+        return Err(Error::arg(if command == "mcat_editions_trash" {
+            editions::TRASH_USAGE
+        } else {
+            "wrong number of arguments"
+        }));
     }
     Ok(args)
 }
@@ -899,15 +907,30 @@ impl Server {
             "mcat_dupes_scan" => self.start_dupes()?,
             "mcat_dupes_songs" => self.list_dupe_songs(&args, out)?,
             "mcat_dupes_trash" => self.trash_dupes(&args)?,
+            "mcat_dupes_trash_all" => self.trash_all_dupes(&args)?,
             "mcat_editions" => self.list_editions(out),
             "mcat_editions_cancel" => self.cancel_editions(),
             "mcat_editions_scan" => self.start_editions()?,
             "mcat_editions_songs" => self.list_edition_songs(&args, out)?,
             "mcat_editions_trash" => self.trash_editions(&args)?,
             "mcat_tag" => self.list_tag_search(&args, out)?,
+            "mcat_tag_apply" => self.apply_tag_change(&args, out)?,
             "mcat_tag_cancel" => self.cancel_tag_search(&args[0])?,
+            "mcat_tag_changes" => self.list_tag_changes(&args, out)?,
+            "mcat_tag_jobs" => self.list_tag_jobs(&args, out)?,
+            "mcat_tag_jobs_resume" => self.resume_tag_jobs(&args[0]).await?,
+            "mcat_tag_jobs_retry" => self.retry_tag_job(&args[0]).await?,
+            "mcat_tag_jobs_stop" => self.stop_tag_jobs(&args[0]).await?,
+            "mcat_tag_queue" => self.queue_tags(&args, out).await?,
+            "mcat_tag_queue_all" => self.queue_all_tags(&args, out).await?,
+            "mcat_tag_queue_folders" => self.queue_folder_tags(&args, out).await?,
             "mcat_tag_search" => self.start_tag_search(&args, out)?,
             "mcat_tag_tracks" => self.list_tag_tracks(&args, out)?,
+            "mcat_tag_undo" => self.undo_tag_change(&args[0], out)?,
+            "mcat_tag_undo_batch" => {
+                self.undo_tag_batch(&args[0], out, dupes::trash_path)
+                    .await?
+            }
             "mcat_version" => self.write_version(out),
             "albumart" | "readpicture" => {
                 self.artwork(command, &args, *binary_limit, out).await?;
@@ -1189,18 +1212,28 @@ impl Server {
         state.scanning = true;
         let _ = self.events.send("update");
         let server = Arc::clone(self);
-        tokio::task::spawn_blocking(move || server.scan(force));
+        tokio::task::spawn_blocking(move || server.scan(force, None));
     }
 
-    fn scan(&self, mut force: bool) {
+    fn scan(&self, mut force: bool, mut tag_change: Option<i64>) {
+        let (db_path, music_dir) = (&self.db_path, &self.music_dir);
         loop {
-            let result = Library::open(&self.db_path, &self.music_dir).and_then(|mut library| {
+            let result = panic::catch_unwind(|| {
+                let mut library = Library::open(db_path, music_dir)?;
                 if force {
                     library.rescan()
                 } else {
                     library.update()
                 }
-            });
+            })
+            .unwrap_or_else(|_| Err(io::Error::other("library scan panicked").into()));
+            if let Err(error) = &result
+                && let Some(id) = tag_change.take()
+            {
+                tracing::error!(change = id, %error, "Tag change scan failed, retrying");
+                self.recover_tag_changes();
+                continue;
+            }
             let mut state = self.state.lock().unwrap();
             match result {
                 Ok(stats) => {
@@ -1222,7 +1255,11 @@ impl Server {
             let pending = state.pending_scan.take();
             state.scanning = pending.is_some();
             let _ = self.events.send("update");
-            let Some(next) = pending else { return };
+            let Some(next) = pending else {
+                drop(state);
+                self.tag_queue.wake();
+                return;
+            };
             force = next;
             let _ = self.events.send("update");
         }
@@ -1507,7 +1544,7 @@ mod tests {
                     music_dir: music_dir.clone(),
                     playlist_dir: temp.path().join("playlists"),
                     config_path: None,
-                    musicbrainz: None,
+                    metadata: Box::new(crate::musicbrainz::Client::new(&Default::default())?),
                 },
                 None,
                 OutputConfig::Null.into(),
@@ -1574,7 +1611,7 @@ mod tests {
                     music_dir: temp.path().to_owned(),
                     playlist_dir: temp.path().join("playlists"),
                     config_path: None,
-                    musicbrainz: None,
+                    metadata: Box::new(crate::musicbrainz::Client::new(&Default::default())?),
                 },
                 Some(SystemTime::now()),
                 config,
@@ -1635,20 +1672,21 @@ mod tests {
                 music_dir: temp.path().to_owned(),
                 playlist_dir: temp.path().join("playlists"),
                 config_path: Some(PathBuf::from("config\r\nfile.toml")),
-                musicbrainz: None,
+                metadata: Box::new(crate::musicbrainz::Client::new(&Default::default())?),
             },
             Some(SystemTime::now()),
             OutputConfig::Null.into(),
             None,
         )?;
         let denied = "ACK [4@0] {mcat_dupes_trash} permission denied\n";
+        let denied_all = "ACK [4@0] {mcat_dupes_trash_all} permission denied\n";
         let mut remote = connect_as(&server, false);
         let mut local = connect(&server);
         for client in [&mut remote, &mut local] {
             client.read_line(&mut String::new()).await?;
         }
         remote
-            .write_all(b"commands\nconfig\nmcat_dupes_trash 1 0 0\nmcat_version\n")
+            .write_all(b"commands\nconfig\nmcat_dupes_trash 1 0 0\nmcat_dupes_trash_all 1 0:0\nmcat_version\n")
             .await?;
         let commands = read_response(&mut remote).await?;
         assert!(commands.contains("command: mcat_dupes\n"));
@@ -1660,6 +1698,7 @@ mod tests {
             "ACK [4@0] {config} permission denied\n"
         );
         assert_eq!(read_response(&mut remote).await?, denied);
+        assert_eq!(read_response(&mut remote).await?, denied_all);
         assert_eq!(
             read_response(&mut remote).await?,
             "ACK [4@0] {mcat_version} permission denied\n"
@@ -1668,11 +1707,16 @@ mod tests {
             .write_all(b"command_list_begin\nmcat_dupes_trash 1 0 0\ncommand_list_end\n")
             .await?;
         assert_eq!(read_response(&mut remote).await?, denied);
+        remote
+            .write_all(b"command_list_begin\nmcat_dupes_trash_all 1 0:0\ncommand_list_end\n")
+            .await?;
+        assert_eq!(read_response(&mut remote).await?, denied_all);
         local
             .write_all(b"commands\nconfig\nmcat_dupes_trash 1 0 0\nmcat_version\n")
             .await?;
         let commands = read_response(&mut local).await?;
         assert!(commands.contains("command: mcat_dupes_trash\n"));
+        assert!(commands.contains("command: mcat_dupes_trash_all\n"));
         assert!(commands.contains("command: config\n"));
         assert!(commands.contains("command: mcat_version\n"));
         assert_eq!(
@@ -1690,6 +1734,27 @@ mod tests {
         browser.read_line(&mut String::new()).await?;
         browser.write_all(b"POST / HTTP/1.1\nping\n").await?;
         assert_eq!(browser.read_line(&mut String::new()).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn trash_all_protocol_reads_thousands_of_pairs() -> anyhow::Result<()> {
+        use std::fmt::Write as _;
+
+        let fixture = super::dupes::tests::Fixture::new(&[("A/one.wav", 16), ("B/one.wav", 16)]);
+        let mut client = connect(&fixture.server);
+        client.read_line(&mut String::new()).await?;
+        let mut command = String::from("mcat_dupes_trash_all 1");
+        for group in 0..10_000 {
+            write!(command, " {group}:0")?;
+        }
+        command.push_str(" malformed\nping\n");
+        client.write_all(command.as_bytes()).await?;
+        assert_eq!(
+            read_response(&mut client).await?,
+            "ACK [2@0] {mcat_dupes_trash_all} expected duplicate group:keep pair\n"
+        );
+        assert_eq!(read_response(&mut client).await?, "OK\n");
         Ok(())
     }
 
@@ -1716,6 +1781,7 @@ mod tests {
             "find title \"HTTP/1\"",
             "GET",
             "mcat_dupes_trash 1 0 0",
+            "mcat_dupes_trash_all 1 0:0",
         ] {
             let (command, args) = split_command(line);
             assert!(!is_http_request(command, args), "{line}");

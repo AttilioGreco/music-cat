@@ -220,7 +220,14 @@ async fn duplicate_search_lists_nested_copies_and_notifies_only_explicit_idle() 
         let mut client = Client::connect(addr).await?;
         let mut observer = Client::connect(addr).await?;
         let commands = client.command("commands\n").await?;
-        for command in ["mcat_dupes", "mcat_dupes_cancel", "mcat_dupes_scan", "mcat_dupes_songs", "mcat_dupes_trash"] {
+        for command in [
+            "mcat_dupes",
+            "mcat_dupes_cancel",
+            "mcat_dupes_scan",
+            "mcat_dupes_songs",
+            "mcat_dupes_trash",
+            "mcat_dupes_trash_all",
+        ] {
             assert!(commands.contains(&format!("command: {command}\n")));
         }
         assert_eq!(client.command("mcat_dupes_cancel\n").await?, "OK\n");
@@ -437,7 +444,7 @@ async fn start_mpd_with_playlists(
             music_dir: root.to_owned(),
             playlist_dir: playlist_dir.to_owned(),
             config_path: None,
-            musicbrainz: None,
+            metadata: Box::new(mcatd::musicbrainz::Client::new(&Default::default())?),
         },
         Some(SystemTime::now()),
         mcatd::OutputConfig::Null,

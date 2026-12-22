@@ -1,16 +1,16 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, Metadata},
     io::{self, Write as _},
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use mcat_core::{
     Library, Track,
-    dupes::{self, Group, Progress},
+    dupes::{self, Group, Progress, unchanged},
 };
 
 use super::{Error, Result, Server, number};
@@ -37,10 +37,17 @@ enum SearchState {
     Failed,
 }
 
+struct TrashGroup {
+    group: Arc<Group>,
+    keep: usize,
+    songs: Vec<usize>,
+}
+
 #[derive(Default)]
 pub(super) struct TrashReport {
     pub(super) moved: usize,
     pub(super) skipped: Vec<(PathBuf, &'static str)>,
+    stopped: bool,
 }
 
 impl TrashReport {
@@ -48,6 +55,9 @@ impl TrashReport {
         let _ = writeln!(out, "moved: {}", self.moved);
         for (path, reason) in &self.skipped {
             let _ = write!(out, "skipped: {}\nreason: {reason}\n", path.display());
+        }
+        if self.stopped {
+            let _ = writeln!(out, "stopped: 1");
         }
     }
 }
@@ -107,6 +117,54 @@ impl Search {
             .filter(|path| !self.removed.contains(*path))
     }
 
+    /// Maps each surviving path to its (group, song) so editions can tell byte-identical files apart.
+    /// Files touched since the scan started are left out: the scan's hash no longer vouches for them.
+    /// `None` while the scan has no complete result.
+    pub(super) fn identical_ids(&self, root: &Path) -> Option<HashMap<&str, (usize, usize)>> {
+        let started = UNIX_EPOCH + Duration::from_nanos(self.id);
+        matches!(self.state, SearchState::Done | SearchState::Trashing { .. }).then(|| {
+            let songs = self.groups.iter().enumerate().flat_map(|(group, found)| {
+                found
+                    .songs
+                    .iter()
+                    .enumerate()
+                    .flat_map(move |(song, copies)| {
+                        copies
+                            .paths
+                            .iter()
+                            .map(move |path| (path, copies.size, (group, song)))
+                    })
+            });
+            songs
+                .filter(|(path, size, _)| {
+                    !self.removed.contains(*path)
+                        && untouched_since(&root.join(path), *size, started)
+                })
+                .map(|(path, _, id)| (path.as_str(), id))
+                .collect()
+        })
+    }
+
+    fn write_groups(&self, out: &mut Vec<u8>) {
+        for (index, group) in self.groups.iter().enumerate() {
+            let (mut songs, mut bytes) = (0, 0);
+            for song in &group.songs {
+                let copies = self.copies(song).count();
+                if copies > 1 {
+                    songs += 1;
+                    bytes += song.size * (copies as u64 - 1);
+                }
+            }
+            if songs == 0 {
+                continue;
+            }
+            let _ = write!(out, "group: {index}\nsongs: {songs}\nbytes: {bytes}\n");
+            for root in &group.roots {
+                let _ = writeln!(out, "root: {root}");
+            }
+        }
+    }
+
     fn group(&self, index: usize) -> Result<&Arc<Group>> {
         self.groups
             .get(index)
@@ -117,6 +175,12 @@ impl Search {
     pub(super) fn busy(&self) -> Result<()> {
         match self.state {
             SearchState::Scanning(_) => Err(Error(56, "duplicate search already running")),
+            _ => self.trash_busy(),
+        }
+    }
+
+    pub(super) fn trash_busy(&self) -> Result<()> {
+        match self.state {
             SearchState::Trashing { .. } => Err(Error(56, "duplicate trash already running")),
             _ => Ok(()),
         }
@@ -202,6 +266,8 @@ impl Server {
             }
             SearchState::Trashing { done, total, .. } => {
                 let _ = write!(out, "state: trashing\ndone: {done}\ntotal: {total}\n");
+                // Clients keep drawing the list while files move instead of blanking the page.
+                search.write_groups(out);
             }
             SearchState::Done | SearchState::Failed => {
                 let state = if matches!(search.state, SearchState::Done) {
@@ -213,23 +279,7 @@ impl Server {
                 if let Some(report) = &search.report {
                     report.write_to(out);
                 }
-                for (index, group) in search.groups.iter().enumerate() {
-                    let (mut songs, mut bytes) = (0, 0);
-                    for song in &group.songs {
-                        let copies = search.copies(song).count();
-                        if copies > 1 {
-                            songs += 1;
-                            bytes += song.size * (copies as u64 - 1);
-                        }
-                    }
-                    if songs == 0 {
-                        continue;
-                    }
-                    let _ = write!(out, "group: {index}\nsongs: {songs}\nbytes: {bytes}\n");
-                    for root in &group.roots {
-                        let _ = writeln!(out, "root: {root}");
-                    }
-                }
+                search.write_groups(out);
             }
             SearchState::Cancelled => {
                 let _ = writeln!(out, "state: cancelled");
@@ -260,19 +310,58 @@ impl Server {
     }
 
     pub(super) fn trash_dupes(self: &Arc<Self>, args: &[String]) -> Result<()> {
-        self.start_trash(args, trash_path)
+        self.start_trash_group(args, trash_path)
     }
 
-    fn start_trash(
+    pub(super) fn trash_all_dupes(self: &Arc<Self>, args: &[String]) -> Result<()> {
+        self.start_trash_all(args, trash_path)
+    }
+
+    pub(super) fn start_trash_group(
         self: &Arc<Self>,
         args: &[String],
         trash: impl Fn(&Path) -> io::Result<()> + Send + 'static,
     ) -> Result<()> {
-        let scan: u64 = number(&args[0])?;
-        let index: usize = number(&args[1])?;
-        let keep: usize = number(&args[2])?;
-        let (group, removed) = {
+        self.start_trash(
+            number(&args[0])?,
+            vec![(number(&args[1])?, number(&args[2])?)],
+            trash,
+        )
+    }
+
+    fn start_trash_all(
+        self: &Arc<Self>,
+        args: &[String],
+        trash: impl Fn(&Path) -> io::Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let (scan, pairs) = args
+            .split_first()
+            .ok_or(Error::arg("missing duplicate scan"))?;
+        let scan: u64 = number(scan)?;
+        if pairs.is_empty() {
+            return Err(Error::arg("missing duplicate group:keep pair"));
+        }
+        let pairs = pairs
+            .iter()
+            .map(|pair| {
+                let (group, keep) = pair
+                    .split_once(':')
+                    .ok_or(Error::arg("expected duplicate group:keep pair"))?;
+                Ok((number(group)?, number(keep)?))
+            })
+            .collect::<Result<_>>()?;
+        self.start_trash(scan, pairs, trash)
+    }
+
+    fn start_trash(
+        self: &Arc<Self>,
+        scan: u64,
+        pairs: Vec<(usize, usize)>,
+        trash: impl Fn(&Path) -> io::Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let groups = {
             let mut search = self.dupes.lock().unwrap();
+            self.tag_change_busy()?;
             if let Some(search) = search.as_ref() {
                 search.busy()?;
             }
@@ -281,27 +370,74 @@ impl Server {
                 .as_mut()
                 .filter(|search| search.id == scan && matches!(search.state, SearchState::Done))
                 .ok_or(Error(50, "no such finished duplicate search"))?;
-            let group = Arc::clone(search.group(index)?);
-            if keep >= group.roots.len() {
-                return Err(Error::arg("no such duplicate root"));
+            let mut seen = HashSet::new();
+            let mut groups = Vec::with_capacity(pairs.len());
+            for (index, keep) in pairs {
+                if !seen.insert(index) {
+                    return Err(Error::arg("duplicate group given more than once"));
+                }
+                let group = Arc::clone(search.group(index)?);
+                if keep >= group.roots.len() {
+                    return Err(Error::arg("no such duplicate root"));
+                }
+                let songs = group
+                    .songs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, song)| search.copies(song).count() > 1)
+                    .map(|(index, _)| index)
+                    .collect();
+                groups.push(TrashGroup { group, keep, songs });
             }
-            let total = group
-                .songs
-                .iter()
-                .filter(|song| search.copies(song).count() > 1)
-                .count();
             search.state = SearchState::Trashing {
                 done: 0,
-                total,
+                total: groups.iter().map(|group| group.songs.len()).sum(),
                 cancelled: false,
             };
             search.report = Some(TrashReport::default());
             let _ = self.dupes_events.send(());
-            (group, search.removed.clone())
+            groups
         };
         let worker = Arc::clone(self);
-        let task =
-            tokio::task::spawn_blocking(move || worker.move_group(&group, &removed, keep, &trash));
+        let task = tokio::task::spawn_blocking(move || {
+            let root = worker
+                .music_dir
+                .canonicalize()
+                .unwrap_or_else(|_| worker.music_dir.clone());
+            let library = Library::open(&worker.db_path, &worker.music_dir)
+                .inspect_err(
+                    |error| tracing::warn!(%error, "Cannot open library for duplicate trash"),
+                )
+                .ok();
+            // A copy selected to stay in any group must survive every group in the batch.
+            let kept_paths: HashSet<_> = groups
+                .iter()
+                .flat_map(|selection| {
+                    selection
+                        .group
+                        .songs
+                        .iter()
+                        .map(|song| song.paths[selection.keep].as_str())
+                })
+                .collect();
+            let kept_roots: HashSet<_> = groups
+                .iter()
+                .map(|selection| root.join(&selection.group.roots[selection.keep]))
+                .collect();
+            for selection in &groups {
+                if worker.trash_cancelled() {
+                    break;
+                }
+                worker.move_group(
+                    selection,
+                    &kept_paths,
+                    &kept_roots,
+                    &root,
+                    library.as_ref(),
+                    &trash,
+                );
+            }
+        });
         let server = Arc::clone(self);
         tokio::spawn(async move {
             let state = match task.await {
@@ -312,9 +448,23 @@ impl Server {
                 }
             };
             server.start_scan(false);
-            let mut search = server.dupes.lock().unwrap();
-            search.as_mut().unwrap().state = state;
+            let mut slot = server.dupes.lock().unwrap();
+            let search = slot.as_mut().unwrap();
+            if let (
+                SearchState::Trashing {
+                    done,
+                    total,
+                    cancelled: true,
+                },
+                Some(report),
+            ) = (&search.state, &mut search.report)
+            {
+                report.stopped = done < total;
+            }
+            search.state = state;
             let _ = server.dupes_events.send(());
+            drop(slot);
+            server.tag_queue.wake();
         });
         Ok(())
     }
@@ -331,54 +481,58 @@ impl Server {
 
     fn move_group(
         &self,
-        group: &Group,
-        removed: &HashSet<String>,
-        keep: usize,
+        selection: &TrashGroup,
+        kept_paths: &HashSet<&str>,
+        kept_roots: &HashSet<PathBuf>,
+        root: &Path,
+        library: Option<&Library>,
         trash: &dyn Fn(&Path) -> io::Result<()>,
     ) {
-        let root = self
-            .music_dir
-            .canonicalize()
-            .unwrap_or_else(|_| self.music_dir.clone());
-        let library = Library::open(&self.db_path, &self.music_dir)
-            .inspect_err(|error| tracing::warn!(%error, "Cannot open library for duplicate trash"))
-            .ok();
+        let TrashGroup { group, keep, songs } = selection;
+        let keep = *keep;
         let mut directories = vec![HashSet::new(); group.roots.len()];
-        'songs: for song in &group.songs {
-            if song
-                .paths
-                .iter()
-                .filter(|path| !removed.contains(*path))
-                .count()
-                < 2
-            {
+        for &index in songs {
+            if self.trash_cancelled() {
+                return;
+            }
+            let song = &group.songs[index];
+            let copies: Vec<_> = {
+                let search = self.dupes.lock().unwrap();
+                let removed = &search.as_ref().unwrap().removed;
+                song.paths
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, path)| !removed.contains(*path))
+                    .collect()
+            };
+            if copies.len() < 2 {
+                self.finish_trash_song();
                 continue;
             }
-            if self.trash_cancelled() {
-                break;
-            }
             let kept_path = &song.paths[keep];
-            let kept = (!removed.contains(kept_path))
-                .then(|| VerifiedFile::new(&root, kept_path, song))
+            let kept = copies
+                .iter()
+                .any(|&(index, _)| index == keep)
+                .then(|| VerifiedFile::new(root, kept_path, song))
                 .flatten();
             let track = kept.as_ref().and_then(|kept| {
-                library
-                    .as_ref()?
+                library?
                     .track_by_path(kept.relative)
                     .inspect_err(|error| tracing::warn!(%error, "Cannot look up kept track"))
                     .ok()
                     .flatten()
             });
-            for (index, copy) in song.paths.iter().enumerate() {
-                if index == keep || removed.contains(copy) {
+            for (index, copy) in copies {
+                if index == keep {
                     continue;
                 }
                 if self.trash_cancelled() {
-                    break 'songs;
+                    return;
                 }
                 let result = match &kept {
+                    _ if kept_paths.contains(copy.as_str()) => Err("kept by another group"),
                     Some(kept) if kept_path != copy && kept.unchanged() => {
-                        VerifiedFile::new(&root, copy, song)
+                        VerifiedFile::new(root, copy, song)
                             .ok_or("copy changed or unavailable")
                             .and_then(|copy| self.move_song(&copy, kept, track.as_ref(), trash))
                     }
@@ -398,14 +552,25 @@ impl Server {
                     Err(reason) => report.skipped.push((PathBuf::from(copy), reason)),
                 }
             }
-            let mut search = self.dupes.lock().unwrap();
-            if let SearchState::Trashing { done, .. } = &mut search.as_mut().unwrap().state {
-                *done += 1;
-            }
+            self.finish_trash_song();
         }
         let kept_root = root.join(&group.roots[keep]);
         for (copy_root, directories) in group.roots.iter().zip(directories) {
-            self.move_companions(&root, &kept_root, &root.join(copy_root), directories, trash);
+            self.move_companions(
+                root,
+                &kept_root,
+                kept_roots,
+                &root.join(copy_root),
+                directories,
+                trash,
+            );
+        }
+    }
+
+    fn finish_trash_song(&self) {
+        let mut search = self.dupes.lock().unwrap();
+        if let SearchState::Trashing { done, .. } = &mut search.as_mut().unwrap().state {
+            *done += 1;
         }
     }
 
@@ -472,11 +637,12 @@ impl Server {
         &self,
         root: &Path,
         kept_root: &Path,
+        kept_roots: &HashSet<PathBuf>,
         copy_root: &Path,
         directories: HashSet<PathBuf>,
         trash: &dyn Fn(&Path) -> io::Result<()>,
     ) {
-        if directories.is_empty() || !real_dir(kept_root) {
+        if self.trash_cancelled() || directories.is_empty() || !real_dir(kept_root) {
             return;
         }
         let mut companions = HashSet::new();
@@ -505,6 +671,16 @@ impl Server {
             }
         }
         for path in companions {
+            if self.trash_cancelled() {
+                return;
+            }
+            // Another group in the batch may keep this folder, so its artwork stays too.
+            if path
+                .ancestors()
+                .any(|dir| dir != kept_root && kept_roots.contains(dir))
+            {
+                continue;
+            }
             let kept = kept_root.join(path.strip_prefix(copy_root).unwrap());
             if identical_files(&path, &kept)
                 && let Err(reason) = move_to_trash(&path, trash)
@@ -581,34 +757,28 @@ fn same_file(_source: &Metadata, _target: &Metadata) -> bool {
     false
 }
 
-fn unchanged(path: &Path, before: &Metadata) -> bool {
-    let Ok(Some(after)) = dupes::file_metadata(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if (
-            before.dev(),
-            before.ino(),
-            before.ctime(),
-            before.ctime_nsec(),
-        ) != (after.dev(), after.ino(), after.ctime(), after.ctime_nsec())
-        {
-            return false;
-        }
-    }
-    before.len() == after.len()
-        && matches!((before.modified(), after.modified()), (Ok(a), Ok(b)) if a == b)
-}
-
 pub(super) fn real_dir(path: &Path) -> bool {
     path.symlink_metadata()
         .is_ok_and(|metadata| metadata.is_dir())
         && path.canonicalize().is_ok_and(|canonical| canonical == path)
 }
 
-fn identical_files(path: &Path, kept: &Path) -> bool {
+fn untouched_since(path: &Path, size: u64, since: SystemTime) -> bool {
+    let Ok(Some(metadata)) = dupes::file_metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    let changed = {
+        use std::os::unix::fs::MetadataExt;
+        let ctime = Duration::new(metadata.ctime().max(0) as u64, metadata.ctime_nsec() as u32);
+        UNIX_EPOCH + ctime > since
+    };
+    #[cfg(not(unix))]
+    let changed = false;
+    metadata.len() == size && !changed && metadata.modified().is_ok_and(|time| time <= since)
+}
+
+pub(super) fn identical_files(path: &Path, kept: &Path) -> bool {
     let files = || -> Option<bool> {
         let source = dupes::file_metadata(path).ok()??;
         let target = dupes::file_metadata(kept).ok()??;
@@ -716,7 +886,9 @@ pub(super) mod tests {
                     music_dir: music.clone(),
                     playlist_dir: playlists.clone(),
                     config_path: None,
-                    musicbrainz: None,
+                    metadata: Box::new(
+                        crate::musicbrainz::Client::new(&Default::default()).unwrap(),
+                    ),
                 },
                 None,
                 OutputConfig::Null.into(),
@@ -795,7 +967,7 @@ pub(super) mod tests {
 
         async fn run(&self, keep: &str) {
             self.server
-                .start_trash(&args(&["1", "0", keep]), self.rename_to_trash())
+                .start_trash_group(&args(&["1", "0", keep]), self.rename_to_trash())
                 .unwrap();
             self.wait().await;
         }
@@ -906,7 +1078,7 @@ pub(super) mod tests {
         let rename = fixture.rename_to_trash();
         fixture
             .server
-            .start_trash(&args(&["1", "0", "0"]), move |path| {
+            .start_trash_group(&args(&["1", "0", "0"]), move |path| {
                 if path.ends_with("C/one.wav") {
                     return Err(io::Error::other("injected failure"));
                 }
@@ -1081,7 +1253,7 @@ pub(super) mod tests {
         write(&playlist, "B/one.wav\n");
         fixture
             .server
-            .start_trash(&args(&["1", "0", "0"]), |_| Ok(()))
+            .start_trash_group(&args(&["1", "0", "0"]), |_| Ok(()))
             .unwrap();
         fixture.wait().await;
         assert!(
@@ -1094,7 +1266,187 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn trash_rejects_bad_arguments_and_cancels_between_files() {
+    async fn trash_all_validates_before_moving_any_file() {
+        let fixture = Fixture::new(&[
+            ("A/one.wav", 16),
+            ("B/one.wav", 16),
+            ("C/two.wav", 32),
+            ("D/two.wav", 32),
+        ]);
+        let before = fixture.listing();
+        for (values, code, message) in [
+            (&["1"][..], 2, "missing duplicate group:keep pair"),
+            (&["2", "0:0"], 50, "no such finished duplicate search"),
+            (&["1", "0:0", "1"], 2, "expected duplicate group:keep pair"),
+            (&["1", "0:0", "1:0:1"], 2, "invalid number"),
+            (&["1", "0:0", "2:0"], 50, "no such duplicate group"),
+            (&["1", "0:0", "1:2"], 2, "no such duplicate root"),
+            (
+                &["1", "0:0", "0:1"],
+                2,
+                "duplicate group given more than once",
+            ),
+        ] {
+            let mut out = Vec::new();
+            fixture
+                .server
+                .start_trash_all(&args(values), fixture.rename_to_trash())
+                .unwrap_err()
+                .ack(&mut out, 0, "mcat_dupes_trash_all");
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                format!("ACK [{code}@0] {{mcat_dupes_trash_all}} {message}\n")
+            );
+            assert_eq!(fixture.listing(), before);
+            assert!(!fixture.trash.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn trash_all_accumulates_progress_and_report() {
+        let fixture = Fixture::new(&[
+            ("A/one.wav", 128),
+            ("B/one.wav", 128),
+            ("C/two.wav", 32),
+            ("D/two.wav", 32),
+            ("C/three.wav", 48),
+            ("D/three.wav", 48),
+        ]);
+        let (resume, wait) = mpsc::channel();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let notify = Arc::clone(&entered);
+        let rename = fixture.rename_to_trash();
+        fixture
+            .server
+            .start_trash_all(&args(&["1", "0:0", "1:1"]), move |path| {
+                if path.ends_with("C/three.wav") {
+                    notify.notify_one();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                    return Err(io::Error::other("injected failure"));
+                }
+                rename(path)
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        assert!(
+            fixture
+                .listing()
+                .starts_with("scan: 1\nstate: trashing\ndone: 1\ntotal: 3\n")
+        );
+        resume.send(()).unwrap();
+        fixture.wait().await;
+        assert!(fixture.listing().starts_with(
+            "scan: 1\nstate: done\nmoved: 2\nskipped: C/three.wav\nreason: trash failed\n"
+        ));
+        for path in ["B/one.wav", "C/two.wav"] {
+            assert!(fixture.trash.join(path).is_file());
+        }
+        for path in ["A/one.wav", "D/two.wav", "C/three.wav", "D/three.wav"] {
+            assert!(fixture.music.join(path).is_file());
+        }
+    }
+
+    #[tokio::test]
+    async fn trash_all_preserves_kept_copies_in_overlapping_groups() {
+        let fixture = Fixture::new(&[
+            ("A/one.wav", 16),
+            ("B/one.wav", 16),
+            ("C/one.wav", 16),
+            ("D/one.wav", 16),
+        ]);
+        {
+            let mut search = fixture.server.dupes.lock().unwrap();
+            let search = search.as_mut().unwrap();
+            let song = &search.groups[0].songs[0];
+            let groups = [&[0, 1, 2][..], &[1, 2], &[0, 2, 3]]
+                .into_iter()
+                .map(|indices| {
+                    Arc::new(Group {
+                        roots: indices
+                            .iter()
+                            .map(|&i| search.groups[0].roots[i].clone())
+                            .collect(),
+                        songs: vec![dupes::Song {
+                            size: song.size,
+                            hash: song.hash,
+                            paths: indices.iter().map(|&i| song.paths[i].clone()).collect(),
+                        }],
+                    })
+                })
+                .collect();
+            search.groups = groups;
+        }
+        fixture
+            .server
+            .start_trash_all(
+                &args(&["1", "0:0", "1:1", "2:1"]),
+                fixture.rename_to_trash(),
+            )
+            .unwrap();
+        fixture.wait().await;
+        assert!(fixture.listing().starts_with(concat!(
+            "scan: 1\nstate: done\nmoved: 2\n",
+            "skipped: C/one.wav\nreason: kept by another group\n",
+            "skipped: A/one.wav\nreason: kept by another group\n",
+        )));
+        for path in ["A/one.wav", "C/one.wav"] {
+            assert!(fixture.music.join(path).is_file());
+        }
+        for path in ["B/one.wav", "D/one.wav"] {
+            assert!(fixture.trash.join(path).is_file());
+        }
+    }
+
+    #[tokio::test]
+    async fn trash_all_keeps_artwork_of_folders_kept_by_other_groups() {
+        let fixture = Fixture::new(&[
+            ("A/one.wav", 16),
+            ("B/one.wav", 16),
+            ("A/art/two.wav", 32),
+            ("C/two.wav", 32),
+        ]);
+        for cover in ["A/art/cover.jpg", "B/art/cover.jpg", "C/cover.jpg"] {
+            write(&fixture.music.join(cover), b"same");
+        }
+        let pairs: Vec<_> = {
+            let search = fixture.server.dupes.lock().unwrap();
+            let groups = &search.as_ref().unwrap().groups;
+            assert_eq!(groups.len(), 2);
+            groups
+                .iter()
+                .enumerate()
+                .map(|(index, group)| {
+                    let keep = group
+                        .roots
+                        .iter()
+                        .position(|root| root == "A" || root == "C")
+                        .unwrap();
+                    format!("{index}:{keep}")
+                })
+                .collect()
+        };
+        fixture
+            .server
+            .start_trash_all(
+                &args(&["1", &pairs[0], &pairs[1]]),
+                fixture.rename_to_trash(),
+            )
+            .unwrap();
+        fixture.wait().await;
+        assert!(
+            fixture
+                .listing()
+                .starts_with("scan: 1\nstate: done\nmoved: 2\n")
+        );
+        assert!(fixture.music.join("A/art/cover.jpg").is_file());
+        assert!(fixture.trash.join("A/art/two.wav").is_file());
+        assert!(fixture.trash.join("B/art/cover.jpg").is_file());
+    }
+
+    #[tokio::test]
+    async fn trash_all_cancels_between_files_and_before_later_groups() {
         let fixture = Fixture::new(&[
             ("A/Disc 1/one.wav", 16),
             ("B/Disc 1/one.wav", 16),
@@ -1102,6 +1454,8 @@ pub(super) mod tests {
             ("A/Disc 2/two.wav", 32),
             ("B/Disc 2/two.wav", 32),
             ("C/Disc 2/two.wav", 32),
+            ("D/other.wav", 48),
+            ("E/other.wav", 48),
         ]);
         for album in ["A", "B", "C"] {
             for cover in ["Disc 1/cover.jpg", "Disc 2/cover.jpg"] {
@@ -1111,7 +1465,7 @@ pub(super) mod tests {
         let request = |values: &[&str]| {
             fixture
                 .server
-                .start_trash(&args(values), |_| panic!("unexpected move"))
+                .start_trash_group(&args(values), |_| panic!("unexpected move"))
         };
         for (values, ack) in [
             (
@@ -1119,7 +1473,7 @@ pub(super) mod tests {
                 "ACK [50@0] {mcat_dupes_trash} no such finished duplicate search\n",
             ),
             (
-                ["1", "1", "0"],
+                ["1", "2", "0"],
                 "ACK [50@0] {mcat_dupes_trash} no such duplicate group\n",
             ),
             (
@@ -1140,7 +1494,7 @@ pub(super) mod tests {
         let mut events = fixture.server.dupes_events.subscribe();
         fixture
             .server
-            .start_trash(&args(&["1", "0", "0"]), move |path| {
+            .start_trash_all(&args(&["1", "0:0", "1:0"]), move |path| {
                 if path.ends_with("one.wav") {
                     notify.notify_one();
                     wait.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1152,9 +1506,10 @@ pub(super) mod tests {
         tokio::time::timeout(Duration::from_secs(5), entered.notified())
             .await
             .unwrap();
-        assert_eq!(
-            fixture.listing(),
-            "scan: 1\nstate: trashing\ndone: 0\ntotal: 2\n"
+        assert!(
+            fixture
+                .listing()
+                .starts_with("scan: 1\nstate: trashing\ndone: 0\ntotal: 3\n")
         );
         assert_eq!(fixture.server.start_dupes().unwrap_err().0, 56);
         assert_eq!(request(&["1", "0", "0"]).unwrap_err().0, 56);
@@ -1166,16 +1521,17 @@ pub(super) mod tests {
         assert!(
             fixture
                 .listing()
-                .starts_with("scan: 1\nstate: done\nmoved: 1\n")
+                .starts_with("scan: 1\nstate: done\nmoved: 1\nstopped: 1\n")
         );
         assert_eq!(
             fixture.songs("0"),
             "size: 60\ncopy: A/Disc 1/one.wav\ncopy: C/Disc 1/one.wav\nsize: 76\ncopy: A/Disc 2/two.wav\ncopy: B/Disc 2/two.wav\ncopy: C/Disc 2/two.wav\n"
         );
-        assert!(!fixture.music.join("B/Disc 1").exists());
-        assert!(fixture.trash.join("B/Disc 1/cover.jpg").is_file());
+        assert!(fixture.trash.join("B/Disc 1/one.wav").is_file());
+        assert!(fixture.music.join("B/Disc 1/cover.jpg").is_file());
         assert!(fixture.music.join("B/Disc 2/cover.jpg").is_file());
         assert!(fixture.music.join("C/Disc 1/cover.jpg").is_file());
+        assert!(fixture.music.join("E/other.wav").is_file());
     }
 
     #[tokio::test]
@@ -1189,7 +1545,7 @@ pub(super) mod tests {
         let rename = fixture.rename_to_trash();
         fixture
             .server
-            .start_trash(&args(&["1", "0", "0"]), move |path| {
+            .start_trash_group(&args(&["1", "0", "0"]), move |path| {
                 assert!(!path.ends_with("B/two.wav"), "injected panic");
                 rename(path)
             })

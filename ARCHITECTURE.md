@@ -30,8 +30,11 @@ justfile      # dev, gui, test, lint, fmt, install
   `<data_dir>/playlists`). Si può riusare la directory di MPD. I comandi per
   consultarle, modificarle e caricarle usano la sintassi MPD, con notifiche
   `idle stored_playlist` per le modifiche e `idle playlist` per il caricamento.
-  `albumart` cerca la copertina nella directory del brano e `readpicture` legge
-  quella incorporata nei tag. Entrambi trasferiscono i dati a blocchi binari
+  `albumart` cerca prima i nomi convenzionali nella directory del brano. Per le
+  directory di un solo album prova anche le immagini con «front» o «cover» nel nome,
+  l'unica immagine idonea e le sottocartelle immediate di scansioni, dando precedenza
+  alla copertina incorporata che si legge con `readpicture`. La ricerca estesa
+  esclude la radice della libreria. Entrambi trasferiscono i dati a blocchi binari
   con offset e limite per connessione (`binarylimit`, predefinito 8192 byte).
 - **HTTP** (`6680`, `http_bind`, tutte le interfacce): serve i file della libreria
   agli output che "tirano" l'audio, cioè Sonos. Vedi sotto.
@@ -130,13 +133,19 @@ brani della libreria, in sola lettura. `mcat_dupes` mostra stato, avanzamento e
 gruppi trovati, `mcat_dupes_songs` elenca le copie di un gruppo e
 `mcat_dupes_trash SCAN GROUP KEEP` ricontrolla i file del gruppo, aggiorna
 playlist e coda, sposta le copie nel cestino del desktop e avvia una scansione
-incrementale. `mcat_dupes_cancel` richiede l'annullamento. Dopo lo spostamento,
+incrementale. `mcat_dupes_trash_all SCAN GROUP:KEEP ...` convalida tutte le
+coppie prima di spostare i file. Elabora i gruppi in sequenza, preserva i brani
+da tenere in ciascun gruppo e usa un solo avanzamento, resoconto e scansione
+incrementale per l'intero lotto. Il lettore MPD accetta righe di lunghezza
+dinamica e il comando non impone un limite al numero di coppie.
+`mcat_dupes_cancel` richiede l'annullamento tra un file e l'altro. Dopo lo spostamento,
 `mcat_dupes` riporta il conteggio delle copie spostate e i file saltati con la
 relativa causa. I risultati e gli indici dei gruppi restano in memoria fino
 alla ricerca successiva. I cambi di stato sono visibili ai client che indicano
 esplicitamente `mcat_dupes` in `idle`. Poiché la porta MPD
-non ha autenticazione, `mcat_dupes_trash` è accettato solo da client sulla stessa
-macchina (indirizzo loopback o uguale a quello locale della connessione); agli altri
+non ha autenticazione, `mcat_dupes_trash` e `mcat_dupes_trash_all` sono accettati
+solo da client sulla stessa macchina (indirizzo loopback o uguale a quello
+locale della connessione). Agli altri il daemon
 risponde `permission denied` e non compare in `commands`. Il daemon chiude inoltre
 la connessione davanti a una richiesta HTTP, per evitare che una pagina web nel
 browser dell'utente invii comandi MPD nel corpo di un POST.
@@ -147,6 +156,101 @@ l'avanzamento e le proposte raggruppate per album, `mcat_tag_tracks` mostra i
 tag attuali e proposti, e `mcat_tag_cancel` annulla la ricerca indicata. I
 comandi sono riservati ai client locali e gli aggiornamenti arrivano con
 `idle mcat_tag`. La ricerca successiva sostituisce le proposte in memoria.
+
+### Coda dei tag
+
+All’avvio il daemon ripristina il giornale delle modifiche, risolve i lavori
+rimasti in esecuzione e aggiorna le righe della libreria invalidate dal
+giornale. Se il ripristino fallisce, il lavoratore avvisa nel log e riprova
+ogni 30 secondi prima di prendere lavori. Un solo lavoratore prende gli album
+dei lotti attivi nell’ordine della coda e dorme in attesa di una notifica
+quando non può procedere. Seleziona i brani per cartella, incluse le
+sottocartelle dei dischi, titolo dell’album e artista.
+
+La coda usa la ricerca di «Fix tags» senza condividere il suo stato di
+avanzamento. La ricerca interattiva ha la precedenza all’avvio di un album e
+all’ammissione del risultato. La coda calcola le distanze senza gli ID
+MusicBrainz presenti nei file. Per scrivere richiede una proposta `strong`,
+uno scarto sufficiente dal secondo gruppo e un abbinamento completo con
+distanza inferiore a `0,20` per ogni coppia. Scrive solo i valori condivisi
+dalle edizioni complete del miglior gruppo entro la soglia di ambiguità.
+Non scrive gli ID dell’edizione e delle sue tracce, perché un’edizione
+identica può non essere tra i risultati scaricati. Un titolo cambia solo
+nelle maiuscole o nella punteggiatura, altrimenti restano titolo e ID del
+brano già presenti. Un titolo senza lettere né cifre manda
+l’album in `review`. Se la cartella della musica manca, la coda aspetta.
+Verifica la chiave dell’album dai tag su disco e controlla la presenza di
+file audio fuori indice nelle cartelle dell’album. Prima di scrivere o
+concludere in `unchanged` ricontrolla le cartelle, l’elenco dei brani in
+libreria e i file letti durante la ricerca.
+
+La scrittura usa il giornale associato al lotto e salta i brani in uso. Dopo
+la scrittura rilegge solo i file sostituiti secondo il giornale, aggiorna le
+righe esistenti e notifica i client con `database`. Il costo dipende dai file
+scritti nell’album. Le scansioni richieste dal client o dal monitor del
+filesystem continuano a seguire il percorso normale, che visita tutta la
+libreria anche quando i tag di molti file sono già aggiornati.
+
+L’ammissione della coda prende i lock nell’ordine controllo della coda,
+ricerca interattiva, duplicati, edizioni, stato del daemon. La scrittura usa
+i lock della riproduzione nell’ordine transizioni e stato, dopo aver preparato
+il file. Le ricerche, le attese e il calcolo degli hash non trattengono i lock
+del daemon. Se il servizio è occupato o irraggiungibile il lavoro torna in
+coda con una pausa di cinque minuti prima della prossima presa. Fermare un
+lotto annulla la ricerca o l’attesa e rimette il lavoro in coda. Una scrittura
+già iniziata termina normalmente. Se il processo si chiude mentre il
+giornale è aperto, il ripristino riprende al prossimo avvio.
+
+I comandi MPD della coda sono riservati ai client locali e usano
+`idle mcat_tag` per notificare le transizioni.
+
+- `mcat_tag_queue <directory> <artist> <album> [...]` accoda gli album indicati.
+  `mcat_tag_queue_all` accoda gli album della libreria,
+  `mcat_tag_queue_folders <directory> [...]` quelli dentro le cartelle indicate. La risposta contiene
+  `batch` e `queued`, il numero di lavori aggiunti. Se non viene aggiunto
+  alcun lavoro, il daemon risponde con un `ACK`.
+- `mcat_tag_jobs` restituisce `waiting` (0 o 1) e, durante la pausa per il
+  servizio di ricerca, `wait_seconds` arrotondato per eccesso. Seguono i lotti
+  dal più recente, con `batch`, `status`, `label` e il conteggio per ciascuno stato
+  dei lavori. Se un album è in esecuzione, il lotto include
+  `current_directory`, `current_artist` e `current_album`.
+- `mcat_tag_jobs <batch> <status> [offset]` restituisce fino a 100 lavori
+  dello stato richiesto, in ordine di accodamento. Ogni lavoro include
+  `job`, `directory`, `artist`, `album` e, se disponibili, `reason` e
+  `operation`. L'offset parte da zero.
+- `mcat_tag_jobs_stop <batch>` ferma il lotto, `mcat_tag_jobs_resume <batch>`
+  lo riattiva e `mcat_tag_jobs_retry <job>` rimette in coda un lavoro
+  `review` o `failed`. In caso di successo rispondono con `OK`.
+- `mcat_tag_jobs <batch>` elenca le modifiche del lotto, dalla più recente,
+  con gli stessi campi di `mcat_tag_changes <id>` senza i file. Serve a
+  vedere quanti album e file si possono ancora annullare e l'esito di un
+  annullamento.
+- `mcat_tag_undo_batch <batch>` annulla il lotto, tranne se è `active`
+  (`ACK 50`: va prima fermato). Risponde subito con `batch`, il nuovo lotto
+  `done` con etichetta "Undo of batch N" e senza lavori, e `operations`, il
+  numero di operazioni da annullare. Se nessuna ha più nulla da annullare
+  risponde `nothing to undo`. Un solo annullamento di lotto alla volta
+  (`ACK 56`).
+
+### Annullare un lotto
+
+Un thread dedicato annulla le operazioni dalla più recente. Ognuna passa
+dalla stessa ammissione di `mcat_tag_undo` (dupes, edizioni, stato), crea
+l'operazione di annullamento collegata al nuovo lotto, scrive e riscansiona
+con `run_tag_change`, poi rilascia l'ammissione. Se l'ammissione è occupata
+da un'altra modifica, una scansione o un cestino, il thread aspetta su
+`Queue::wait` e si sveglia quando uno di loro finisce, senza polling. Il
+lavoratore della coda non prende nuovi lavori finché l'annullamento è in
+corso e il lavoro che sta cercando viene rimesso in coda. I file cambiati
+dopo la scrittura restano come sono: l'operazione di annullamento li
+registra come `conflict`. L'esito per file è in `mcat_tag_changes <id>`
+di ciascuna operazione.
+
+L'avanzamento è `undo_remaining` nel lotto dell'annullamento in
+`mcat_tag_jobs`, con un evento `mcat_tag` a ogni operazione. Lo stato vive in
+memoria. Se il daemon si chiude, il giornale ripara l'operazione in corso
+come per ogni modifica; le altre non partono da sole al riavvio. Ripetere il
+comando le annulla, perché quelle già annullate vengono saltate.
 
 ## Player
 

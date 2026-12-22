@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use directories::{BaseDirs, ProjectDirs, UserDirs};
 use mcat_core::Library;
-use mcatd::{Media, OutputConfig, OutputsConfig, ServerPaths, musicbrainz};
+use mcatd::{Media, OutputConfig, OutputsConfig, ServerPaths, metadata, musicbrainz};
 use serde::Deserialize;
 use tokio::net::TcpListener;
 
@@ -48,6 +48,8 @@ struct Config {
     #[serde(default)]
     output: OutputConfig,
     sonos: Option<Vec<IpAddr>>,
+    #[serde(default)]
+    metadata: metadata::Config,
     #[serde(default)]
     musicbrainz: musicbrainz::Config,
 }
@@ -151,8 +153,12 @@ async fn run(config_arg: Option<PathBuf>, dirs: ProjectDirs) -> Result<()> {
     let config_path =
         std::path::absolute(config_arg.unwrap_or_else(|| dirs.config_dir().join("config.toml")))?;
     let config = parse_config(&config_path, explicit, fs::read_to_string(&config_path))?;
-    let musicbrainz = musicbrainz::Client::new(&config.musicbrainz)
-        .context("invalid [musicbrainz] configuration")?;
+    let backend: Box<dyn metadata::Backend> = match config.metadata.backend {
+        metadata::BackendName::MusicBrainz => Box::new(
+            musicbrainz::Client::new(&config.musicbrainz)
+                .context("invalid [musicbrainz] configuration")?,
+        ),
+    };
     let music_dir = match config.music_dir {
         Some(path) => expand_home(&path, home_dir)?,
         None => {
@@ -190,7 +196,7 @@ async fn run(config_arg: Option<PathBuf>, dirs: ProjectDirs) -> Result<()> {
             music_dir,
             playlist_dir,
             config_path: Some(config_path),
-            musicbrainz: Some(musicbrainz),
+            metadata: backend,
         },
         None,
         OutputsConfig::with_sonos(config.output, config.sonos),
@@ -203,6 +209,17 @@ async fn run(config_arg: Option<PathBuf>, dirs: ProjectDirs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_backend_config_defaults_to_musicbrainz_and_rejects_unknown_names() -> Result<()> {
+        let path = Path::new("config.toml");
+        for contents in ["", "[metadata]", "[metadata]\nbackend = 'musicbrainz'"] {
+            let config = parse_config(path, true, Ok(contents.into()))?;
+            assert_eq!(config.metadata.backend, metadata::BackendName::MusicBrainz);
+        }
+        assert!(parse_config(path, true, Ok("[metadata]\nbackend = 'unknown'".into())).is_err());
+        Ok(())
+    }
 
     #[test]
     fn default_config_is_used_only_when_the_default_file_is_missing() -> Result<()> {

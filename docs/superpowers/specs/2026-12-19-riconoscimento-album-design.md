@@ -1,6 +1,6 @@
 # Riconoscere gli album e sistemare i tag
 
-Stato: fatte le fasi 1-5 (abbinamento, ricerca su MusicBrainz, `mcat tag`, confronto con beets, pagina "Fix tags" in sola lettura). Prossima: la scrittura (fase 6), dopo la prima release.
+Stato: fatte le fasi 1-5 (abbinamento, ricerca su MusicBrainz, `mcat tag`, confronto con beets, pagina "Fix tags"). La scrittura (fase 6) è sul ramo `retag`, in revisione; uscirà dopo la prima release.
 
 ## Perché
 Una parte della libreria ha tag mancanti o sbagliati. beets risolve il problema

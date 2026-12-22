@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     time::{Duration, Instant},
 };
@@ -15,6 +15,7 @@ use eframe::egui::{self, Align, Button, Frame, Label, Layout, RichText, ScrollAr
 pub(super) struct State {
     pub job: Job,
     songs: HashMap<(u64, usize), Songs<DupeSong>>,
+    excluded: HashSet<usize>,
 }
 
 pub(super) enum Songs<T> {
@@ -89,10 +90,41 @@ impl Job {
 }
 
 impl State {
-    pub(super) fn receive(&mut self, previous: Option<&Duplicates>, status: &Duplicates) {
-        if self.job.receive(previous, status) {
+    pub(super) fn receive(&mut self, previous: Option<&Duplicates>, duplicates: &Duplicates) {
+        let scan = self.job.scan;
+        if self.job.receive(
+            previous.map(|previous| &previous.status),
+            &duplicates.status,
+        ) {
             self.songs.clear();
         }
+        if self.job.scan != scan {
+            self.excluded.clear();
+        }
+    }
+
+    fn can_trash(
+        &self,
+        status: &JobStatus<DupeGroup>,
+        permitted: bool,
+        editions_busy: bool,
+    ) -> bool {
+        permitted && status.state == DupeState::Done && !self.job.pending && !editions_busy
+    }
+
+    fn trash_all_action(
+        &self,
+        duplicates: &Duplicates,
+        permitted: bool,
+        editions_busy: bool,
+    ) -> Option<Action> {
+        let status = &duplicates.status;
+        let scan = status.scan?;
+        if !duplicates.supports_trash_all || !self.can_trash(status, permitted, editions_busy) {
+            return None;
+        }
+        let pairs = trash_pairs(&status.groups, &self.excluded, &self.job.keep);
+        (!pairs.is_empty()).then_some(Action::TrashAllDuplicates { scan, pairs })
     }
 
     pub(super) fn receive_songs(&mut self, scan: u64, group: usize, songs: Option<Vec<DupeSong>>) {
@@ -147,10 +179,10 @@ impl App {
                     self.editions.job.pending = true;
                     scan = Some(Action::ScanEditions);
                 }
-            } else if let Some(status) = &self.model.duplicates
+            } else if let Some(duplicates) = &self.model.duplicates
                 && search_button(
                     ui,
-                    status.state,
+                    duplicates.status.state,
                     self.duplicates.job.pending || self.editions_busy(),
                     "Find duplicates",
                 )
@@ -174,7 +206,12 @@ impl App {
     }
 
     pub(super) fn duplicates_busy(&self) -> bool {
-        self.duplicates.job.busy(self.model.duplicates.as_ref())
+        self.duplicates.job.busy(
+            self.model
+                .duplicates
+                .as_ref()
+                .map(|duplicates| &duplicates.status),
+        )
     }
 
     fn editions_busy(&self) -> bool {
@@ -191,13 +228,16 @@ impl App {
         if !self.model.can_trash_duplicates {
             ui.label("Copies can be moved only from the computer running the daemon.");
         }
-        let Some(status) = &self.model.duplicates else {
+        let Some(duplicates) = &self.model.duplicates else {
             ui.label("Loading duplicates…");
             return;
         };
+        let status = &duplicates.status;
+        let permitted = self.model.can_trash_duplicates;
         let mut actions = Vec::new();
         let editions_busy = self.editions_busy();
-        if status.state.busy() {
+        let busy = status.state.busy();
+        if busy {
             let text = if status.state == DupeState::Scanning {
                 format!(
                     "Comparing files… {:.1} of {:.1} GB",
@@ -216,7 +256,8 @@ impl App {
                 self.duplicates.job.pending = true;
                 actions.push(Action::CancelDuplicates);
             }
-        } else {
+        }
+        ui.add_enabled_ui(!busy, |ui| {
             if status.state == DupeState::Done || !status.groups.is_empty() {
                 let copies: u64 = status.groups.iter().map(extra_copies).sum();
                 let bytes: u64 = status.groups.iter().map(|group| group.bytes).sum();
@@ -225,7 +266,24 @@ impl App {
                         .weak(),
                 );
             }
+            if duplicates.supports_trash_all {
+                let action = self
+                    .duplicates
+                    .trash_all_action(duplicates, permitted, editions_busy);
+                if ui
+                    .add_enabled(
+                        action.is_some(),
+                        trash_button("Move all other copies to trash"),
+                    )
+                    .clicked()
+                    && let Some(action) = action
+                {
+                    self.duplicates.job.pending = true;
+                    actions.push(action);
+                }
+            }
             ui.add_space(theme::PLAYER_GAP);
+            let can_trash = self.duplicates.can_trash(status, permitted, editions_busy);
             ScrollArea::vertical()
                 .id_salt("duplicate-groups")
                 .show(ui, |ui| {
@@ -245,21 +303,22 @@ impl App {
                     if let Some(scan) = status.scan {
                         for group in &status.groups {
                             let key = (scan, group.index);
-                            let can_trash = self.model.can_trash_duplicates
-                                && status.state == DupeState::Done
-                                && !self.duplicates.job.pending
-                                && !editions_busy;
                             ui.push_id(key, |ui| {
                                 group_card(ui, |ui| {
+                                    if duplicates.supports_trash_all {
+                                        let mut included =
+                                            !self.duplicates.excluded.contains(&group.index);
+                                        if ui.checkbox(&mut included, "Include").changed() {
+                                            if included {
+                                                self.duplicates.excluded.remove(&group.index);
+                                            } else {
+                                                self.duplicates.excluded.insert(group.index);
+                                            }
+                                        }
+                                    }
                                     let keep =
                                         self.duplicates.job.keep.entry(group.index).or_default();
-                                    if group_controls(
-                                        ui,
-                                        group,
-                                        keep,
-                                        self.model.can_trash_duplicates,
-                                        can_trash,
-                                    ) {
+                                    if group_controls(ui, group, keep, permitted, can_trash) {
                                         self.duplicates.job.dialog = Some(Confirmation {
                                             scan,
                                             group: group.index,
@@ -283,7 +342,7 @@ impl App {
                         }
                     }
                 });
-        }
+        });
         for action in actions {
             self.dispatch(action);
         }
@@ -294,7 +353,8 @@ impl App {
         let Some(dialog) = &mut self.duplicates.job.dialog else {
             return;
         };
-        let Some(group) = self.model.duplicates.as_ref().and_then(|status| {
+        let Some(group) = self.model.duplicates.as_ref().and_then(|duplicates| {
+            let status = &duplicates.status;
             (status.scan == Some(dialog.scan) && status.state == DupeState::Done)
                 .then(|| {
                     status
@@ -314,9 +374,12 @@ impl App {
         let key = (dialog.scan, dialog.group);
         let songs = self.duplicates.songs.get(&key);
         let mut retry = false;
-        let response = egui::Modal::new(egui::Id::unique("duplicates-dialog")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("duplicates-dialog"))
+            .frame(theme::dialog_frame(&ctx.global_style()));
+        let response = modal.show(ctx, |ui| {
             ui.set_width(theme::DIALOG_WIDTH);
             ui.label(theme::bold("Move copies to trash?").size(theme::DIALOG_TITLE_SIZE));
+            ui.add_space(theme::PLAYER_GAP);
             match songs {
                 Some(Songs::Loaded(songs)) => {
                     let copies: usize = songs
@@ -375,6 +438,23 @@ impl App {
             self.dispatch(action);
         }
     }
+}
+
+fn trash_pairs(
+    groups: &[DupeGroup],
+    excluded: &HashSet<usize>,
+    keep: &HashMap<usize, usize>,
+) -> Vec<(usize, usize)> {
+    groups
+        .iter()
+        .filter(|group| !excluded.contains(&group.index))
+        .map(|group| {
+            (
+                group.index,
+                keep.get(&group.index).copied().unwrap_or_default(),
+            )
+        })
+        .collect()
 }
 
 fn group_controls(
@@ -460,20 +540,29 @@ pub(super) fn confirmation_buttons(
     can_trash: bool,
 ) -> (bool, bool) {
     ui.label("You can restore them from the trash. Disk space is freed when you empty it.");
+    destructive_confirmation_buttons(ui, &mut dialog.focus_cancel, "Move to trash", can_trash)
+}
+
+pub(super) fn destructive_confirmation_buttons(
+    ui: &mut Ui,
+    focus_cancel: &mut bool,
+    label: &str,
+    enabled: bool,
+) -> (bool, bool) {
+    ui.add_space(theme::PLAYER_GAP);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        let accepted = ui
-            .add_enabled(
-                can_trash,
-                Button::new(RichText::new("Move to trash").color(theme::ERROR)),
-            )
-            .clicked();
+        let accepted = ui.add_enabled(enabled, trash_button(label)).clicked();
         let cancel = ui.button("Cancel");
-        if std::mem::take(&mut dialog.focus_cancel) {
+        if std::mem::take(focus_cancel) {
             cancel.request_focus();
         }
         (accepted, cancel.clicked())
     })
     .inner
+}
+
+fn trash_button(label: &str) -> Button<'_> {
+    Button::new(RichText::new(label).color(egui::Color32::WHITE)).fill(theme::ERROR_FILL)
 }
 
 pub(super) fn moving_text(done: u64, total: u64) -> String {
@@ -605,5 +694,96 @@ pub(super) fn format_size(bytes: u64) -> String {
         1_000..1_000_000 => format!("{:.1} KB", bytes as f64 / 1_000.0),
         1_000_000..1_000_000_000 => format!("{:.1} MB", bytes as f64 / 1_000_000.0),
         _ => format_gb(bytes),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn finished_scan() -> Duplicates {
+        Duplicates {
+            supports_trash_all: true,
+            status: JobStatus {
+                scan: Some(12),
+                state: DupeState::Done,
+                done: 0,
+                total: 0,
+                moved: None,
+                skipped: Vec::new(),
+                identical_unknown: false,
+                groups: [3, 5, 9]
+                    .into_iter()
+                    .map(|index| DupeGroup {
+                        index,
+                        songs: 1,
+                        bytes: 100,
+                        roots: vec!["first".into(), "second".into()],
+                    })
+                    .collect(),
+            },
+        }
+    }
+
+    #[test]
+    fn bulk_trash_sends_included_groups_with_their_selected_keeps() {
+        let mut duplicates = finished_scan();
+        let mut state = State::default();
+        state.receive(None, &duplicates);
+        state.excluded.insert(5);
+        state.job.keep.extend([(3, 1), (5, 1)]);
+
+        let Some(Action::TrashAllDuplicates { scan, pairs }) =
+            state.trash_all_action(&duplicates, true, false)
+        else {
+            panic!("expected a bulk trash action");
+        };
+        assert_eq!(scan, 12);
+        assert_eq!(pairs, [(3, 1), (9, 0)]);
+
+        duplicates.status.scan = Some(13);
+        state.receive(None, &duplicates);
+        let Some(Action::TrashAllDuplicates { scan, pairs }) =
+            state.trash_all_action(&duplicates, true, false)
+        else {
+            panic!("expected a bulk trash action for the new scan");
+        };
+        assert_eq!(scan, 13);
+        assert_eq!(pairs, [(3, 0), (5, 0), (9, 0)]);
+    }
+
+    #[test]
+    fn bulk_trash_button_requires_a_finished_permitted_scan_with_included_groups() {
+        let mut duplicates = finished_scan();
+        let mut state = State::default();
+        assert!(state.trash_all_action(&duplicates, true, false).is_some());
+        assert!(state.trash_all_action(&duplicates, false, false).is_none());
+        assert!(state.trash_all_action(&duplicates, true, true).is_none());
+
+        state.job.pending = true;
+        assert!(state.trash_all_action(&duplicates, true, false).is_none());
+        state.job.pending = false;
+
+        duplicates.supports_trash_all = false;
+        assert!(state.trash_all_action(&duplicates, true, false).is_none());
+        duplicates.supports_trash_all = true;
+
+        for unfinished in [
+            DupeState::Scanning,
+            DupeState::Trashing,
+            DupeState::Cancelled,
+        ] {
+            duplicates.status.state = unfinished;
+            assert!(state.trash_all_action(&duplicates, true, false).is_none());
+        }
+        duplicates.status.state = DupeState::Done;
+
+        state.excluded.extend([3, 5, 9]);
+        assert!(state.trash_all_action(&duplicates, true, false).is_none());
+        state.excluded.remove(&5);
+        assert!(state.trash_all_action(&duplicates, true, false).is_some());
+
+        duplicates.status.scan = None;
+        assert!(state.trash_all_action(&duplicates, true, false).is_none());
     }
 }

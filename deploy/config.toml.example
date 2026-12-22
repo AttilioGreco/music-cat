@@ -8,6 +8,9 @@
 
 # output = "local"  # use "null" to simulate playback without a sound card
 
+# [metadata]
+# backend = "musicbrainz"  # default and currently the only supported backend
+
 # [musicbrainz]
 # url = "https://musicbrainz.org"  # or an HTTP(S) mirror
 # contact = "https://music-cat.crazylinux.it"  # URL or email for the User-Agent

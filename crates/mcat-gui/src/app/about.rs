@@ -56,7 +56,9 @@ impl App {
             &self.mpd.address,
             about.installed.as_ref(),
         );
-        let response = egui::Modal::new(egui::Id::unique("about-dialog")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("about-dialog"))
+            .frame(theme::dialog_frame(&ctx.global_style()));
+        let response = modal.show(ctx, |ui| {
             ui.set_width(theme::ABOUT_WIDTH);
             ui.label(theme::bold("About").size(theme::DIALOG_TITLE_SIZE));
             egui::ScrollArea::vertical()

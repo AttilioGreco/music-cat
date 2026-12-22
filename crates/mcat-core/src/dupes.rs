@@ -223,6 +223,27 @@ pub fn file_metadata(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
     Ok(Some(metadata))
 }
 
+pub fn unchanged(path: &Path, before: &std::fs::Metadata) -> bool {
+    let Ok(Some(after)) = file_metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (
+            before.dev(),
+            before.ino(),
+            before.ctime(),
+            before.ctime_nsec(),
+        ) != (after.dev(), after.ino(), after.ctime(), after.ctime_nsec())
+        {
+            return false;
+        }
+    }
+    before.len() == after.len()
+        && matches!((before.modified(), after.modified()), (Ok(a), Ok(b)) if a == b)
+}
+
 pub fn hash_file(path: &Path) -> io::Result<[u8; 32]> {
     hash(path, None).map(|(_, hash)| hash)
 }
