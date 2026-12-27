@@ -353,7 +353,7 @@ impl MatchSong {
                 && self.position.1 != 0
                 && self.versions == other.versions
                 && duration <= Duration::from_secs(10))
-            .then(|| 1.0 + duration.as_secs_f64() / 10.0)
+            .then_some(1.0 + duration.as_secs_f64() / 10.0)
         })
     }
 
@@ -367,7 +367,7 @@ impl MatchSong {
             return None;
         }
         let title = prepared_string_dist(&self.title, &other.title);
-        (title <= 0.25).then(|| title + duration.as_secs_f64() / 10.0)
+        (title <= 0.25).then_some(title + duration.as_secs_f64() / 10.0)
     }
 }
 
