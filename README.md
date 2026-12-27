@@ -1,3 +1,5 @@
+<p align="center"><img src="crates/mcat-gui/icons/icon.svg" alt="The music-cat logo" width="160"></p>
+
 # music-cat
 
 A music player for the files you own, for Linux, Windows and Mac. Site: <https://music-cat.crazylinux.it>
