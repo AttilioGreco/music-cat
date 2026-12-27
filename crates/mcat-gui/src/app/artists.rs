@@ -52,12 +52,12 @@ impl App {
         let artists = match self.model.artists.clone() {
             Some(Ok(artists)) => artists,
             Some(Err(error)) => {
-                ui.label(RichText::new(error).color(theme::ERROR));
+                ui.label(RichText::new(error).color(theme::error()));
                 return;
             }
             None => {
                 if self.model.connected {
-                    ui.label(RichText::new("Loading artists…").color(theme::SECONDARY));
+                    ui.label(RichText::new("Loading artists…").color(theme::secondary()));
                 }
                 return;
             }
@@ -69,7 +69,7 @@ impl App {
             } else {
                 "No matching artists"
             };
-            ui.label(RichText::new(message).color(theme::SECONDARY));
+            ui.label(RichText::new(message).color(theme::secondary()));
             return;
         }
         let mut scroll = egui::ScrollArea::vertical().id_salt("artists-grid");
@@ -130,9 +130,9 @@ impl App {
             result => {
                 page_title(ui, name);
                 if let Some(Err(error)) = result {
-                    ui.label(RichText::new(error).color(theme::ERROR));
+                    ui.label(RichText::new(error).color(theme::error()));
                 } else if self.model.connected {
-                    ui.label(RichText::new("Loading artist…").color(theme::SECONDARY));
+                    ui.label(RichText::new("Loading artist…").color(theme::secondary()));
                 }
                 return;
             }
@@ -140,7 +140,7 @@ impl App {
         let cover = details.cover.as_ref();
         let top = cover
             .and_then(|key| self.covers.get(key))
-            .map_or(theme::SURFACE, |cover| cover.gradient_top);
+            .map_or(theme::surface(), |cover| cover.gradient_top);
         let album_count = details.albums.len();
         let albums = if album_count == 1 { "album" } else { "albums" };
         let song_count = details.songs;

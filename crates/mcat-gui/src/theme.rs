@@ -2,14 +2,12 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, RichText, Stroke,
 };
 
-pub const BACKGROUND: Color32 = Color32::from_rgb(0x14, 0x16, 0x1B);
-pub const SURFACE: Color32 = Color32::from_rgb(0x1C, 0x1F, 0x26);
-pub const ELEVATED: Color32 = Color32::from_rgb(0x25, 0x29, 0x33);
-pub const TEXT: Color32 = Color32::from_rgb(0xF2, 0xF3, 0xF5);
-pub const SECONDARY: Color32 = Color32::from_rgb(0x9A, 0xA0, 0xAA);
-pub const ERROR: Color32 = Color32::from_rgb(0xFF, 0x6B, 0x6B);
-pub const ERROR_FILL: Color32 = Color32::from_rgb(0xC9, 0x3C, 0x3C);
-pub const ACCENT: Color32 = Color32::from_rgb(0xFF, 0x8A, 0x3D);
+mod palette;
+
+pub use palette::{
+    accent, background, elevated, error, error_fill, on_accent, secondary, surface, text,
+};
+
 pub const CARD: CornerRadius = CornerRadius::same(8);
 // egui stores radii as u8 and clamps them to fit the shape.
 pub const PILL: CornerRadius = CornerRadius::same(u8::MAX);
@@ -90,10 +88,6 @@ pub const TABLE_ROW_GAP: f32 = 2.0;
 pub const TAG_PREVIEW_ROW_HEIGHT: f32 = 44.0;
 pub const TAG_UNDO_DETAILS_HEIGHT: f32 = 220.0;
 pub const TAG_PREVIEW_NOW_SHARE: f32 = 0.4;
-pub const DIVIDER: Stroke = Stroke {
-    width: 1.0,
-    color: ELEVATED,
-};
 pub const CHIP_FONT_SIZE: f32 = 11.0;
 pub const CHIP_PADDING: [f32; 2] = [8.0, 3.0];
 pub const CHIP_INSET: f32 = 6.0;
@@ -160,19 +154,19 @@ pub fn apply(ctx: &egui::Context) {
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
         style.spacing.button_padding = egui::vec2(8.0, 4.0);
         let visuals = &mut style.visuals;
-        visuals.override_text_color = Some(TEXT);
-        visuals.weak_text_color = Some(SECONDARY);
-        visuals.panel_fill = BACKGROUND;
-        visuals.window_fill = SURFACE;
-        visuals.window_stroke = Stroke::new(1.0, ELEVATED);
+        visuals.override_text_color = Some(text());
+        visuals.weak_text_color = Some(secondary());
+        visuals.panel_fill = background();
+        visuals.window_fill = surface();
+        visuals.window_stroke = Stroke::new(1.0, elevated());
         visuals.window_corner_radius = CARD;
         visuals.menu_corner_radius = CARD;
-        visuals.extreme_bg_color = BACKGROUND;
-        visuals.faint_bg_color = ELEVATED;
-        visuals.selection.bg_fill = ACCENT;
-        visuals.selection.stroke = Stroke::new(1.0, BACKGROUND);
-        visuals.hyperlink_color = ACCENT;
-        visuals.text_cursor.stroke = Stroke::new(2.0, ACCENT);
+        visuals.extreme_bg_color = background();
+        visuals.faint_bg_color = elevated();
+        visuals.selection.bg_fill = accent();
+        visuals.selection.stroke = Stroke::new(1.0, on_accent());
+        visuals.hyperlink_color = accent();
+        visuals.text_cursor.stroke = Stroke::new(2.0, accent());
         visuals.slider_trailing_fill = true;
         visuals.handle_shape = egui::style::HandleShape::Circle;
         for widget in [
@@ -183,10 +177,10 @@ pub fn apply(ctx: &egui::Context) {
             &mut visuals.widgets.open,
         ] {
             widget.corner_radius = CARD;
-            widget.bg_fill = ELEVATED;
-            widget.weak_bg_fill = ELEVATED;
+            widget.bg_fill = elevated();
+            widget.weak_bg_fill = elevated();
             widget.bg_stroke = Stroke::NONE;
-            widget.fg_stroke = Stroke::new(1.0, TEXT);
+            widget.fg_stroke = Stroke::new(1.0, text());
             widget.expansion = 0.0;
         }
     });
@@ -216,7 +210,7 @@ pub fn icon(glyph: &str, size: f32) -> RichText {
 pub fn album_gradient_top(average: [u8; 3]) -> Color32 {
     let [r, g, b] = average;
     let color = Color32::from_rgb(r, g, b);
-    let max_luminance = (luminance(SECONDARY) + 0.05) / 4.5 - 0.05;
+    let max_luminance = (luminance(secondary()) + 0.05) / 4.5 - 0.05;
     if luminance(color) <= max_luminance {
         return color;
     }
@@ -225,13 +219,13 @@ pub fn album_gradient_top(average: [u8; 3]) -> Color32 {
     let mut light = 1.0;
     for _ in 0..10 {
         let fraction = (dark + light) / 2.0;
-        if luminance(BACKGROUND.lerp_to_gamma(color, fraction)) <= max_luminance {
+        if luminance(background().lerp_to_gamma(color, fraction)) <= max_luminance {
             dark = fraction;
         } else {
             light = fraction;
         }
     }
-    BACKGROUND.lerp_to_gamma(color, dark)
+    background().lerp_to_gamma(color, dark)
 }
 
 fn luminance(color: Color32) -> f32 {
@@ -260,7 +254,7 @@ fn album_gradient_preserves_text_contrast() {
         [40, 100, 255],
     ] {
         let top = album_gradient_top(average);
-        for color in [TEXT, SECONDARY] {
+        for color in [text(), secondary()] {
             assert!((luminance(color) + 0.05) / (luminance(top) + 0.05) >= 4.5);
         }
     }
@@ -310,8 +304,12 @@ pub fn semibold(text: impl Into<String>) -> RichText {
     weighted(text, "Inter SemiBold")
 }
 
+pub fn divider() -> Stroke {
+    Stroke::new(1.0, elevated())
+}
+
 pub fn accent_hover() -> Color32 {
-    ACCENT.lerp_to_gamma(Color32::WHITE, 0.18)
+    accent().lerp_to_gamma(Color32::WHITE, 0.18)
 }
 
 pub fn bold(text: impl Into<String>) -> RichText {

@@ -109,7 +109,7 @@ impl App {
             ui.label(
                 RichText::new(error)
                     .size(theme::SMALL_FONT_SIZE)
-                    .color(theme::ERROR),
+                    .color(theme::error()),
             );
         }
         if !response.lost_focus() {
@@ -195,7 +195,7 @@ impl App {
         let top = keys
             .iter()
             .find_map(|key| self.covers.get(key).map(|cover| cover.gradient_top))
-            .unwrap_or(theme::SURFACE);
+            .unwrap_or(theme::surface());
         let header = Header {
             top,
             eyebrow: "PLAYLIST",
@@ -237,7 +237,7 @@ impl App {
         let (rect, _) = art.allocate_exact_size(Vec2::splat(size), Sense::hover());
         let painter = art.painter();
         painter.add(theme::ALBUM_CARD_SHADOW.as_shape(rect, theme::CARD));
-        painter.rect_filled(rect, theme::CARD, theme::SURFACE);
+        painter.rect_filled(rect, theme::CARD, theme::surface());
         let half = size / 2.0;
         let outer = theme::CARD;
         for index in 0..4 {
@@ -375,7 +375,7 @@ impl App {
                         ui.painter().hline(
                             ui.max_rect().x_range(),
                             y,
-                            egui::Stroke::new(theme::DROP_LINE_WIDTH, theme::ACCENT),
+                            egui::Stroke::new(theme::DROP_LINE_WIDTH, theme::accent()),
                         );
                     }
                 });
@@ -596,7 +596,7 @@ fn new_playlist_id() -> egui::Id {
 }
 
 fn loading(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).color(theme::SECONDARY));
+    ui.label(RichText::new(text).color(theme::secondary()));
 }
 
 /// A name box with its validation message; returns whether the name can be used.
@@ -613,7 +613,7 @@ fn name_field(ui: &mut Ui, name: &mut String, existing: &[String]) -> bool {
         ui.label(
             RichText::new(error)
                 .size(theme::SMALL_FONT_SIZE)
-                .color(theme::ERROR),
+                .color(theme::error()),
         );
     }
     valid_name(name, existing)
@@ -642,10 +642,10 @@ pub(super) fn track_table_header(ui: &mut Ui, show_album: bool, show_remove: boo
         ),
     ] {
         if shown {
-            painter.text(position, align, label, font.clone(), theme::SECONDARY);
+            painter.text(position, align, label, font.clone(), theme::secondary());
         }
     }
-    painter.hline(header.x_range(), header.bottom(), theme::DIVIDER);
+    painter.hline(header.x_range(), header.bottom(), theme::divider());
 }
 
 fn track_columns(rect: Rect, show_album: bool, show_remove: bool) -> [Rect; 5] {
@@ -697,7 +697,8 @@ pub(super) fn track_row(
     });
     let hot = ui.rect_contains_pointer(rect) && !state.drag_active;
     if hot || state.dragging || response.has_focus() {
-        ui.painter().rect_filled(rect, theme::CARD, theme::ELEVATED);
+        ui.painter()
+            .rect_filled(rect, theme::CARD, theme::elevated());
     }
     let [number, title, album, duration, action] =
         track_columns(rect, state.show_album, state.show_remove);
@@ -716,7 +717,7 @@ pub(super) fn track_row(
             Align2::CENTER_CENTER,
             index + 1,
             font.clone(),
-            theme::SECONDARY,
+            theme::secondary(),
         );
     }
     ui.painter().text(
@@ -724,7 +725,7 @@ pub(super) fn track_row(
         Align2::RIGHT_CENTER,
         format_time(track.duration),
         font,
-        theme::SECONDARY,
+        theme::secondary(),
     );
 
     let has_artist = !track.artist.is_empty();
@@ -749,9 +750,9 @@ pub(super) fn track_row(
     text.spacing_mut().item_spacing.y = theme::TABLE_ROW_GAP;
     text.style_mut().interaction.selectable_labels = false;
     let color = if state.current {
-        theme::ACCENT
+        theme::accent()
     } else {
-        theme::TEXT
+        theme::text()
     };
     text.add(egui::Label::new(RichText::new(&track.title).color(color)).truncate());
     if has_artist {
@@ -759,7 +760,7 @@ pub(super) fn track_row(
             egui::Label::new(
                 RichText::new(&track.artist)
                     .size(theme::SMALL_FONT_SIZE)
-                    .color(theme::SECONDARY),
+                    .color(theme::secondary()),
             )
             .truncate(),
         );
@@ -773,7 +774,9 @@ pub(super) fn track_row(
         );
         label.shrink_clip_rect(album);
         label.style_mut().interaction.selectable_labels = false;
-        label.add(egui::Label::new(RichText::new(&track.album).color(theme::SECONDARY)).truncate());
+        label.add(
+            egui::Label::new(RichText::new(&track.album).color(theme::secondary())).truncate(),
+        );
     }
 
     let removed = state.show_remove && state.editable && hot && {

@@ -47,7 +47,7 @@ impl App {
                             batch.label.clone()
                         };
                         ui.label(theme::semibold(label));
-                        ui.label(RichText::new(&batch.status).color(theme::SECONDARY));
+                        ui.label(RichText::new(&batch.status).color(theme::secondary()));
                         for (action, label) in [
                             (TagBatchAction::Stop, "Stop"),
                             (TagBatchAction::Resume, "Resume"),
@@ -69,7 +69,7 @@ impl App {
                     done as f32 / total as f32
                 };
                 ui.scope(|ui| {
-                    ui.visuals_mut().extreme_bg_color = theme::SURFACE;
+                    ui.visuals_mut().extreme_bg_color = theme::surface();
                     ui.add(ProgressBar::new(fraction).desired_height(6.0));
                 });
                 ui.label(format!(

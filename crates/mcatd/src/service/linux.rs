@@ -244,6 +244,7 @@ mod tests {
         assert!(t.contains("WantedBy=default.target\n"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn unit_origin() {
         let dir = tempfile::tempdir().unwrap();

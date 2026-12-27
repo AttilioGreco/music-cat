@@ -516,7 +516,7 @@ fn search_button(ui: &mut Ui, state: DupeState, blocked: bool, idle_label: &str)
 
 pub(super) fn group_card(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
     Frame::new()
-        .fill(theme::SURFACE)
+        .fill(theme::surface())
         .corner_radius(theme::CARD)
         .inner_margin(theme::NOTICE_MARGIN)
         .show(ui, |ui| {
@@ -529,7 +529,7 @@ pub(super) fn group_card(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
 pub(super) fn radio_style(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
     ui.scope(|ui| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-        ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0, theme::SECONDARY);
+        ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0, theme::secondary());
         contents(ui);
     });
 }
@@ -562,7 +562,7 @@ pub(super) fn destructive_confirmation_buttons(
 }
 
 fn trash_button(label: &str) -> Button<'_> {
-    Button::new(RichText::new(label).color(egui::Color32::WHITE)).fill(theme::ERROR_FILL)
+    Button::new(RichText::new(label).color(egui::Color32::WHITE)).fill(theme::error_fill())
 }
 
 pub(super) fn moving_text(done: u64, total: u64) -> String {
@@ -584,7 +584,7 @@ pub(super) fn progress(
         };
         ui.scope(|ui| {
             // The default track has the page color.
-            ui.visuals_mut().extreme_bg_color = theme::SURFACE;
+            ui.visuals_mut().extreme_bg_color = theme::surface();
             ui.add(egui::ProgressBar::new(fraction).desired_height(theme::PLAYER_GAP));
         });
     }
