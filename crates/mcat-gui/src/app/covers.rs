@@ -110,7 +110,7 @@ impl Widget for CoverImage<'_> {
             theme::CARD
         };
         painter.add(theme::ALBUM_CARD_SHADOW.as_shape(rect, radius));
-        painter.rect_filled(rect, radius, theme::SURFACE);
+        painter.rect_filled(rect, radius, theme::surface());
         if opacity < 1.0 {
             let size = self.size * theme::ALBUM_COVER_ICON_SCALE;
             let (placeholder, font) = match self.initial {
@@ -122,7 +122,7 @@ impl Widget for CoverImage<'_> {
                 Align2::CENTER_CENTER,
                 placeholder,
                 font,
-                theme::SECONDARY.gamma_multiply(1.0 - opacity),
+                theme::secondary().gamma_multiply(1.0 - opacity),
             );
         }
         if let Some(cover) = self.cover {

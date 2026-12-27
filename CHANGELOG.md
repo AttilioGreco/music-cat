@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The window reads its colours from `~/.config/music-cat/theme.json`, or from `~/.config/desktop-theme.json`, shared with other apps. Missing colours keep the built-in ones.
+
 ## 0.2.0 - 2026-12-22
 
 - A Nix package, with modules for NixOS (`programs.music-cat`) and home-manager (`services.music-cat`). The programs from the other Linux packages do not start on NixOS.

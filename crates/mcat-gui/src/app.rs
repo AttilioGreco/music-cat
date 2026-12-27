@@ -280,7 +280,7 @@ impl App {
             ui.label(
                 theme::bold("cat")
                     .size(theme::BRAND_SIZE)
-                    .color(theme::ACCENT),
+                    .color(theme::accent()),
             );
         });
         ui.add_space(theme::BRAND_GAP);
@@ -454,7 +454,8 @@ impl App {
 
     fn track(&mut self, ui: &mut Ui) {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(theme::COVER_SIZE), Sense::hover());
-        ui.painter().rect_filled(rect, theme::CARD, theme::ELEVATED);
+        ui.painter()
+            .rect_filled(rect, theme::CARD, theme::elevated());
         let key = self
             .current_index()
             .map(|index| self.model.queue[index].cover.clone());
@@ -468,7 +469,7 @@ impl App {
                 Align2::CENTER_CENTER,
                 icon::MUSIC_NOTE,
                 theme::icon_font(theme::COVER_ICON_SIZE),
-                theme::SECONDARY,
+                theme::secondary(),
             );
         }
         ui.add_space(theme::PLAYER_GAP);
@@ -507,7 +508,7 @@ impl App {
                     ui.add(
                         egui::Label::new(
                             RichText::new(&self.model.song.artist)
-                                .color(theme::SECONDARY)
+                                .color(theme::secondary())
                                 .size(theme::SMALL_FONT_SIZE),
                         )
                         .truncate(),
@@ -516,7 +517,7 @@ impl App {
                 if let Some((text, view)) = from {
                     let label = egui::Label::new(
                         RichText::new(text)
-                            .color(theme::SECONDARY)
+                            .color(theme::secondary())
                             .size(theme::SMALL_FONT_SIZE),
                     )
                     .truncate();
@@ -661,7 +662,7 @@ impl App {
         } else {
             icon::VOLUME
         };
-        ui.label(theme::icon(speaker, theme::OUTPUT_ICON_SIZE).color(theme::SECONDARY));
+        ui.label(theme::icon(speaker, theme::OUTPUT_ICON_SIZE).color(theme::secondary()));
         ui.add_space(theme::CONTROL_PADDING);
 
         let outputs = self.model.outputs.as_deref().unwrap_or_default();
@@ -775,7 +776,7 @@ impl App {
             .resizable(false)
             .frame(
                 Frame::new()
-                    .fill(theme::SURFACE)
+                    .fill(theme::surface())
                     .inner_margin(theme::PLAYER_MARGIN),
             )
             .show(ui, |ui| self.player_bar(ui));
@@ -784,7 +785,7 @@ impl App {
             .resizable(false)
             .frame(
                 Frame::new()
-                    .fill(theme::SURFACE)
+                    .fill(theme::surface())
                     .inner_margin(theme::SIDEBAR_MARGIN),
             )
             .show(ui, |ui| self.sidebar(ui));
@@ -794,14 +795,14 @@ impl App {
             .resizable(false)
             .frame(
                 Frame::new()
-                    .fill(theme::SURFACE)
+                    .fill(theme::surface())
                     .inner_margin(theme::QUEUE_MARGIN),
             )
             .show_collapsible(ui, &mut open, |ui| self.queue_panel(ui));
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(theme::BACKGROUND)
+                    .fill(theme::background())
                     .inner_margin(theme::PAGE_MARGIN),
             )
             .show(ui, |ui| {
@@ -814,23 +815,23 @@ impl App {
                 }
                 if !self.model.connected {
                     Frame::new()
-                        .fill(theme::ELEVATED)
+                        .fill(theme::elevated())
                         .corner_radius(theme::CARD)
                         .inner_margin(theme::NOTICE_MARGIN)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     theme::icon(icon::PLUG, theme::CONTROL_ICON_SIZE)
-                                        .color(theme::SECONDARY),
+                                        .color(theme::secondary()),
                                 );
                                 let notice = match self.service_startup {
                                     ServiceStartup::Starting(_) => "Starting the music service…",
                                     _ => "Disconnected — retrying",
                                 };
-                                ui.label(RichText::new(notice).color(theme::SECONDARY));
+                                ui.label(RichText::new(notice).color(theme::secondary()));
                             });
                             if let ServiceStartup::Failed(error) = &self.service_startup {
-                                ui.label(RichText::new(error).color(theme::ERROR));
+                                ui.label(RichText::new(error).color(theme::error()));
                                 if ui.button("Try again").clicked() {
                                     self.start_service(ui.ctx());
                                 }
@@ -1147,9 +1148,9 @@ fn nav_item(ui: &mut Ui, glyph: &str, title: &str, active: bool) -> bool {
     let painter = ui.painter();
     if active || response.hovered() || response.has_focus() {
         let fill = if active {
-            theme::ELEVATED
+            theme::elevated()
         } else {
-            theme::ELEVATED.gamma_multiply(0.6)
+            theme::elevated().gamma_multiply(0.6)
         };
         painter.rect_filled(rect, theme::CARD, fill);
     }
@@ -1157,11 +1158,15 @@ fn nav_item(ui: &mut Ui, glyph: &str, title: &str, active: bool) -> bool {
         painter.rect_stroke(
             rect,
             theme::CARD,
-            egui::Stroke::new(1.0, theme::SECONDARY),
+            egui::Stroke::new(1.0, theme::secondary()),
             egui::StrokeKind::Inside,
         );
     }
-    let color = if active { theme::ACCENT } else { theme::TEXT };
+    let color = if active {
+        theme::accent()
+    } else {
+        theme::text()
+    };
     let padding = theme::NAV_ICON_GAP;
     let icon_rect = Rect::from_center_size(
         pos2(
@@ -1201,9 +1206,9 @@ impl<'a> IconButton<'a> {
     fn with_angle(self, angle: f32) -> impl Widget + 'a {
         let Self(glyph, label, active) = self;
         let color = if active {
-            theme::ACCENT
+            theme::accent()
         } else {
-            theme::SECONDARY
+            theme::secondary()
         };
         move |ui: &mut Ui| {
             round_icon_button(
@@ -1242,8 +1247,8 @@ impl Widget for PlayButton {
             glyph,
             label,
             (self.size, theme::PLAY_ICON_SIZE),
-            theme::BACKGROUND,
-            Some(theme::ACCENT),
+            theme::on_accent(),
+            Some(theme::accent()),
             0.0,
         )
     }
@@ -1268,7 +1273,7 @@ fn round_icon_button(
         let background = match (fill, hot) {
             (Some(_), true) => Some(theme::accent_hover()),
             (Some(fill), false) => Some(fill),
-            (None, true) => Some(theme::ELEVATED),
+            (None, true) => Some(theme::elevated()),
             (None, false) => None,
         };
         let fade = if enabled { 1.0 } else { 0.4 };
@@ -1280,7 +1285,7 @@ fn round_icon_button(
             painter.circle_stroke(
                 rect.center(),
                 size / 2.0,
-                egui::Stroke::new(1.0, theme::SECONDARY),
+                egui::Stroke::new(1.0, theme::secondary()),
             );
         }
         let galley = painter.layout_no_wrap(
@@ -1328,7 +1333,7 @@ impl Widget for NowPlayingBars {
                 pos2(left, rect.bottom() - height),
                 pos2(left + width, rect.bottom()),
             );
-            ui.painter().rect_filled(bar, theme::PILL, theme::ACCENT);
+            ui.painter().rect_filled(bar, theme::PILL, theme::accent());
         }
         response
     }
@@ -1338,7 +1343,8 @@ fn empty_track(ui: &mut Ui, width: f32) {
     let (rect, _) =
         ui.allocate_exact_size(vec2(width, ui.spacing().interact_size.y), Sense::hover());
     let rail = Rect::from_center_size(rect.center(), vec2(width, ui.spacing().slider_rail_height));
-    ui.painter().rect_filled(rail, theme::PILL, theme::ELEVATED);
+    ui.painter()
+        .rect_filled(rail, theme::PILL, theme::elevated());
 }
 
 struct PlayerSlider<'a> {
@@ -1369,7 +1375,7 @@ impl Widget for TimeLabel {
             egui::Label::new(
                 RichText::new(format_time(self.0))
                     .size(theme::TIME_FONT_SIZE)
-                    .color(theme::SECONDARY),
+                    .color(theme::secondary()),
             )
             .truncate(),
         )

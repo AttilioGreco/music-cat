@@ -115,11 +115,11 @@ impl App {
         match &self.model.albums {
             Some(albums) if !albums.is_empty() => return Some(albums.clone()),
             Some(_) if self.model.connected && self.model.status.updating_db.is_none() => {
-                ui.label(RichText::new("No music found yet.").color(theme::SECONDARY));
+                ui.label(RichText::new("No music found yet.").color(theme::secondary()));
                 if let Some(directory) = &self.model.music_directory {
                     ui.label(
                         RichText::new(format!("music-cat looks in {directory}"))
-                            .color(theme::SECONDARY),
+                            .color(theme::secondary()),
                     );
                     if let Some(config) = self.model.daemon.as_ref().and_then(|d| d.config.as_ref())
                     {
@@ -127,13 +127,13 @@ impl App {
                             RichText::new(format!(
                                 "To use another folder, set music_dir in {config}"
                             ))
-                            .color(theme::SECONDARY),
+                            .color(theme::secondary()),
                         );
                     }
                 }
             }
             None if self.model.connected => {
-                ui.label(RichText::new("Loading library…").color(theme::SECONDARY));
+                ui.label(RichText::new("Loading library…").color(theme::secondary()));
             }
             _ => {}
         }
@@ -180,7 +180,7 @@ impl App {
             egui::Label::new(
                 RichText::new(album_credit(album, " · "))
                     .size(theme::SMALL_FONT_SIZE)
-                    .color(theme::SECONDARY),
+                    .color(theme::secondary()),
             )
             .truncate()
             .selectable(false),
@@ -285,7 +285,7 @@ impl App {
         let top = self
             .covers
             .get(&key)
-            .map_or(theme::SURFACE, |cover| cover.gradient_top);
+            .map_or(theme::surface(), |cover| cover.gradient_top);
         let count = count_text(album.tracks.len(), album.duration);
         let credit = album_credit(album, " • ");
         let details = if credit.is_empty() {
@@ -321,9 +321,9 @@ impl App {
             (columns[1].left_center(), Align2::LEFT_CENTER, "Title"),
             (columns[2].right_center(), Align2::RIGHT_CENTER, "Duration"),
         ] {
-            painter.text(position, align, label, font.clone(), theme::SECONDARY);
+            painter.text(position, align, label, font.clone(), theme::secondary());
         }
-        painter.hline(header.x_range(), header.bottom(), theme::DIVIDER);
+        painter.hline(header.x_range(), header.bottom(), theme::divider());
 
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = theme::TABLE_ROW_GAP;
@@ -457,12 +457,12 @@ pub(super) fn card_response(
         .ctx()
         .animate_bool_with_time(id.with("hover"), active, ui.style().animation_time);
     ui.painter()
-        .rect_filled(rect, theme::CARD, theme::ELEVATED.gamma_multiply(fade));
+        .rect_filled(rect, theme::CARD, theme::elevated().gamma_multiply(fade));
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect,
             theme::CARD,
-            egui::Stroke::new(1.0, theme::SECONDARY),
+            egui::Stroke::new(1.0, theme::secondary()),
             egui::StrokeKind::Inside,
         );
     }
@@ -506,7 +506,7 @@ pub(super) fn page_header(
     info.label(
         RichText::new(header.details)
             .size(theme::ALBUM_META_SIZE)
-            .color(theme::SECONDARY),
+            .color(theme::secondary()),
     );
     info.add(egui::Label::new(theme::bold(header.title).size(theme::ALBUM_TITLE_SIZE)).truncate());
     info.horizontal(|ui| {
@@ -537,7 +537,7 @@ impl Widget for Chip<'_> {
         let mut job = egui::text::LayoutJob::simple_singleline(
             self.0.to_owned(),
             egui::FontId::proportional(theme::CHIP_FONT_SIZE),
-            theme::SECONDARY,
+            theme::secondary(),
         );
         job.wrap.max_width = (ui.available_width() - 2.0 * x).max(0.0);
         job.wrap.max_rows = 1;
@@ -545,11 +545,12 @@ impl Widget for Chip<'_> {
         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
         let (rect, response) =
             ui.allocate_exact_size(galley.size() + vec2(2.0 * x, 2.0 * y), Sense::hover());
-        ui.painter().rect_filled(rect, theme::PILL, theme::ELEVATED);
+        ui.painter()
+            .rect_filled(rect, theme::PILL, theme::elevated());
         ui.painter().galley(
             rect.center() - galley.size() / 2.0,
             galley,
-            theme::SECONDARY,
+            theme::secondary(),
         );
         response
     }
@@ -571,8 +572,8 @@ fn gradient(ui: &Ui, rect: Rect, top: Color32) {
     let mut mesh = egui::Mesh::default();
     mesh.colored_vertex(rect.left_top(), top);
     mesh.colored_vertex(rect.right_top(), top);
-    mesh.colored_vertex(rect.right_bottom(), theme::BACKGROUND);
-    mesh.colored_vertex(rect.left_bottom(), theme::BACKGROUND);
+    mesh.colored_vertex(rect.right_bottom(), theme::background());
+    mesh.colored_vertex(rect.left_bottom(), theme::background());
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(0, 2, 3);
     ui.painter().add(egui::Shape::mesh(mesh));
@@ -612,7 +613,7 @@ impl Widget for TrackRow<'_> {
         });
         let painter = ui.painter().clone();
         if response.hovered() || response.has_focus() {
-            painter.rect_filled(rect, theme::CARD, theme::ELEVATED);
+            painter.rect_filled(rect, theme::CARD, theme::elevated());
         }
         let [number, title, duration] = track_columns(rect);
         let font = egui::FontId::proportional(theme::SMALL_FONT_SIZE);
@@ -630,7 +631,7 @@ impl Widget for TrackRow<'_> {
                 Align2::CENTER_CENTER,
                 self.index + 1,
                 font.clone(),
-                theme::SECONDARY,
+                theme::secondary(),
             );
         }
         painter.text(
@@ -638,7 +639,7 @@ impl Widget for TrackRow<'_> {
             Align2::RIGHT_CENTER,
             format_time(self.track.duration),
             font,
-            theme::SECONDARY,
+            theme::secondary(),
         );
         let artist = &self.track.artist;
         let show_artist = !artist.is_empty() && *artist != self.album.key.artist;
@@ -662,9 +663,9 @@ impl Widget for TrackRow<'_> {
         text.spacing_mut().item_spacing.y = theme::TABLE_ROW_GAP;
         text.style_mut().interaction.selectable_labels = false;
         let color = if self.current {
-            theme::ACCENT
+            theme::accent()
         } else {
-            theme::TEXT
+            theme::text()
         };
         text.add(egui::Label::new(RichText::new(&self.track.title).color(color)).truncate());
         if show_artist {
@@ -672,7 +673,7 @@ impl Widget for TrackRow<'_> {
                 egui::Label::new(
                     RichText::new(artist)
                         .size(theme::SMALL_FONT_SIZE)
-                        .color(theme::SECONDARY),
+                        .color(theme::secondary()),
                 )
                 .truncate(),
             );

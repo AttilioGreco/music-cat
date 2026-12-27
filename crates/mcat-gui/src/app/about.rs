@@ -70,7 +70,7 @@ impl App {
                         .max_col_width(theme::ABOUT_WIDTH - theme::ABOUT_LABEL_WIDTH)
                         .show(ui, |ui| {
                             for (label, value) in &details.rows {
-                                ui.label(RichText::new(*label).color(theme::SECONDARY));
+                                ui.label(RichText::new(*label).color(theme::secondary()));
                                 ui.add(egui::Label::new(value).wrap().selectable(true));
                                 ui.end_row();
                             }

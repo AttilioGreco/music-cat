@@ -108,17 +108,17 @@ impl App {
             Some(Ok(_)) => {
                 ui.label(
                     RichText::new(format!("No results for “{}”", self.search.input.trim()))
-                        .color(theme::SECONDARY),
+                        .color(theme::secondary()),
                 );
             }
             Some(Err(error)) => {
-                ui.label(RichText::new(error).color(theme::ERROR));
+                ui.label(RichText::new(error).color(theme::error()));
             }
             None if self.search.query().is_none() => {
-                ui.label(RichText::new("Search your library").color(theme::SECONDARY));
+                ui.label(RichText::new("Search your library").color(theme::secondary()));
             }
             None if self.model.connected => {
-                ui.label(RichText::new("Searching…").color(theme::SECONDARY));
+                ui.label(RichText::new("Searching…").color(theme::secondary()));
             }
             None => {}
         }
@@ -141,7 +141,7 @@ impl App {
                     );
                     let chip = egui::Button::new(egui::WidgetText::from(label))
                         .corner_radius(theme::PILL)
-                        .fill(theme::ELEVATED);
+                        .fill(theme::elevated());
                     if ui.add(chip).on_hover_text(artist).clicked() {
                         self.navigate(View::Artist(artist.clone()));
                     }
@@ -179,7 +179,7 @@ impl App {
                         results.songs.len(),
                         results.total
                     ))
-                    .color(theme::SECONDARY),
+                    .color(theme::secondary()),
                 );
             }
         });
@@ -201,7 +201,7 @@ impl App {
 /// Pill-shaped text field with a clear button; returns whether the text changed.
 pub(super) fn search_field(ui: &mut Ui, text: &mut String, id: egui::Id, hint: &str) -> bool {
     egui::Frame::new()
-        .fill(theme::ELEVATED)
+        .fill(theme::elevated())
         .corner_radius(theme::PILL)
         .inner_margin(theme::SEARCH_FIELD_MARGIN)
         .show(ui, |ui| {
@@ -209,7 +209,8 @@ pub(super) fn search_field(ui: &mut Ui, text: &mut String, id: egui::Id, hint: &
                 ui.add_sized(
                     egui::Vec2::splat(theme::CONTROL_SIZE),
                     egui::Label::new(
-                        theme::icon(icon::SEARCH, theme::CONTROL_ICON_SIZE).color(theme::SECONDARY),
+                        theme::icon(icon::SEARCH, theme::CONTROL_ICON_SIZE)
+                            .color(theme::secondary()),
                     ),
                 );
                 let show_clear = !text.is_empty();

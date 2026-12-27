@@ -220,7 +220,7 @@ impl App {
         let items = self.queue_items();
         if items.is_empty() {
             ui.add_space(theme::PLAYER_GAP);
-            ui.label(RichText::new("The queue is empty").color(theme::SECONDARY));
+            ui.label(RichText::new("The queue is empty").color(theme::secondary()));
             return;
         }
         ui.add_space(theme::PLAYER_GAP);
@@ -319,7 +319,7 @@ impl App {
         ui.painter().hline(
             ui.max_rect().x_range(),
             y,
-            egui::Stroke::new(theme::DROP_LINE_WIDTH, theme::ACCENT),
+            egui::Stroke::new(theme::DROP_LINE_WIDTH, theme::accent()),
         );
     }
 
@@ -366,7 +366,8 @@ impl App {
         });
         let hot = ui.rect_contains_pointer(rect) && !state.drag_active;
         if hot || state.dragging || response.has_focus() {
-            ui.painter().rect_filled(rect, theme::CARD, theme::ELEVATED);
+            ui.painter()
+                .rect_filled(rect, theme::CARD, theme::elevated());
         }
 
         let cover = Rect::from_center_size(
@@ -380,7 +381,7 @@ impl App {
         let (title, artist, duration) = (song.title.clone(), song.artist.clone(), song.duration);
         self.request_cover(ui, cover, &key);
         let painter = ui.painter();
-        painter.rect_filled(cover, theme::QUEUE_COVER_RADIUS, theme::BACKGROUND);
+        painter.rect_filled(cover, theme::QUEUE_COVER_RADIUS, theme::background());
         if !self
             .covers
             .paint(ui, &key, cover, theme::QUEUE_COVER_RADIUS)
@@ -390,7 +391,7 @@ impl App {
                 Align2::CENTER_CENTER,
                 icon::MUSIC_NOTE,
                 theme::icon_font(theme::CONTROL_ICON_SIZE),
-                theme::SECONDARY,
+                theme::secondary(),
             );
         }
 
@@ -418,7 +419,7 @@ impl App {
                 Align2::RIGHT_CENTER,
                 format_time(duration),
                 font,
-                theme::SECONDARY,
+                theme::secondary(),
             );
         }
 
@@ -449,9 +450,9 @@ impl App {
         text.spacing_mut().item_spacing.y = theme::TABLE_ROW_GAP;
         text.style_mut().interaction.selectable_labels = false;
         let color = if state.current {
-            theme::ACCENT
+            theme::accent()
         } else {
-            theme::TEXT
+            theme::text()
         };
         text.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = theme::CONTROL_PADDING;
@@ -467,7 +468,7 @@ impl App {
                 egui::Label::new(
                     RichText::new(&artist)
                         .size(theme::SMALL_FONT_SIZE)
-                        .color(theme::SECONDARY),
+                        .color(theme::secondary()),
                 )
                 .truncate(),
             );
@@ -493,7 +494,7 @@ fn header_row(ui: &mut Ui, title: &str, clearable: bool) -> bool {
         Align2::LEFT_BOTTOM,
         title,
         egui::FontId::proportional(theme::SECTION_FONT_SIZE),
-        theme::TEXT,
+        theme::text(),
     );
     if !clearable {
         return false;
@@ -501,7 +502,7 @@ fn header_row(ui: &mut Ui, title: &str, clearable: bool) -> bool {
     let galley = ui.painter().layout_no_wrap(
         "Clear".into(),
         egui::FontId::proportional(theme::SMALL_FONT_SIZE),
-        theme::SECONDARY,
+        theme::secondary(),
     );
     let area = Rect::from_min_max(
         pos2(
@@ -519,9 +520,9 @@ fn header_row(ui: &mut Ui, title: &str, clearable: bool) -> bool {
         .on_hover_cursor(CursorIcon::PointingHand);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Clear queue"));
     let color = if response.hovered() {
-        theme::TEXT
+        theme::text()
     } else {
-        theme::SECONDARY
+        theme::secondary()
     };
     ui.painter().galley(
         pos2(

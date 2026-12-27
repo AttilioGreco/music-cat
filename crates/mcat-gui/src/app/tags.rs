@@ -507,7 +507,7 @@ impl App {
                 if let Some((origin, error)) = &tags.journal.error
                     && origin == key
                 {
-                    ui.label(RichText::new(error).color(theme::ERROR));
+                    ui.label(RichText::new(error).color(theme::error()));
                 }
                 let result_undo = if let Some((id, _)) = tags.result_page() {
                     tags.change_card(ui, model, key, id)
@@ -557,7 +557,7 @@ impl App {
                         ui.label("Loading…");
                     }
                     Some(Err(error)) => {
-                        ui.label(RichText::new(error).color(theme::ERROR));
+                        ui.label(RichText::new(error).color(theme::error()));
                     }
                     Some(Ok(detail)) => {
                         egui::ScrollArea::vertical()
@@ -588,8 +588,8 @@ impl App {
                 let accepted = ui
                     .add_enabled(
                         can_confirm,
-                        Button::new(RichText::new(confirm).color(theme::BACKGROUND))
-                            .fill(theme::ACCENT),
+                        Button::new(RichText::new(confirm).color(theme::on_accent()))
+                            .fill(theme::accent()),
                     )
                     .clicked();
                 let cancel = ui.button("Cancel");
@@ -792,7 +792,7 @@ impl State {
                 ui.label(format!("Writing tags… {} of {}", change.done, change.total));
                 let fraction = change.done as f32 / change.total.max(1) as f32;
                 ui.scope(|ui| {
-                    ui.visuals_mut().extreme_bg_color = theme::SURFACE;
+                    ui.visuals_mut().extreme_bg_color = theme::surface();
                     ui.add(egui::ProgressBar::new(fraction).desired_height(theme::PLAYER_GAP));
                 });
                 return;
@@ -1426,7 +1426,7 @@ fn preview(
                         RichText::new(&song.old.title)
                     };
                     let new = if title_changes(song) && song.changes != Some(0) {
-                        theme::bold(&song.new.title).color(theme::ACCENT)
+                        theme::bold(&song.new.title).color(theme::accent())
                     } else {
                         RichText::new(&song.old.title).weak()
                     };
