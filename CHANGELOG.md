@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0 - 2026-12-27
+
 - The window reads its colours from `~/.config/music-cat/theme.json`, or from `~/.config/desktop-theme.json`, shared with other apps. Missing colours keep the built-in ones.
 
 ## 0.2.0 - 2026-12-22
